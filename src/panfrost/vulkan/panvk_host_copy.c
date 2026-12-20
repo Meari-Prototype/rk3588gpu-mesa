@@ -235,8 +235,9 @@ mmap_plane(struct panvk_image *img, uint8_t p, int prot,
 
    if (plane_ptrs[p] == MAP_FAILED) {
       plane_ptrs[p] = NULL;
-      return panvk_errorf(img->vk.base.device, VK_ERROR_MEMORY_MAP_FAILED,
-                          "Failed to CPU map image");
+      return panvk_kmod_errorf(to_panvk_device(img->vk.base.device),
+                               VK_ERROR_MEMORY_MAP_FAILED,
+                               "Failed to CPU map image");
    }
 
    /* In case of a multi-planar and !disjoint image (or disjoint but with some
@@ -262,7 +263,8 @@ munmap_planes(struct panvk_image *img,
       /* No need to call pan_kmod_flush_bo_map_syncs() even if we've written to
        * the image. This will be done just before the next submit. */
       ASSERTED int ret =
-         os_munmap(plane_ptrs[i], pan_kmod_bo_size(img->planes[i].mem->bo));
+         pan_kmod_bo_munmap(img->planes[i].mem->bo, plane_ptrs[i],
+                            pan_kmod_bo_size(img->planes[i].mem->bo));
       assert(!ret);
 
       /* Make sure we reset all mapping entries pointing to the same virtual

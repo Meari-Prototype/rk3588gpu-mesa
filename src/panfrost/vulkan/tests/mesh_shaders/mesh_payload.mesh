@@ -1,0 +1,64 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：带任务段的那一份网格着色器。
+ *
+ * 用例 I：与 vkgeom 的 task-payload 一项同一形状。读 taskPayloadSharedEXT 里的一个字
+ * 算颜色（下标由组号决定，是运行时的值），再读 gl_WorkGroupID 的 y 与
+ * gl_NumWorkGroups；4 个顶点、2 个三角。读 gl_DrawID 与 gl_ViewIndex 并算进颜色：这两
+ * 个值在 v10 上编成 preload，网格主段以计算作业派发时取不到，降低之后要从控制块读。
+ * 降低时这一份按"接任务段"编：组号与组数从命中的任务记录还原，payload 从记录里读。
+ *
+ * gl_DrawID 只在 GLSL 4.60 的核心里有声明，项目里其余的网格着色器用 4.50 不读它，
+ * 因此这一份的版本是 460。gl_ViewIndex 要 GL_EXT_multiview。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_payload.spv mesh_payload.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_payload.spv mesh_payload_spv.h mesh_payload_spv
+ */
+// 文档：VK-GTS-MESH
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_multiview : require
+
+layout(local_size_x = 4) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+layout(location = 0) out vec3 v_col[];
+
+taskPayloadSharedEXT uint pl_task[4];
+
+const vec2 corner[4] = vec2[](vec2(0.0, 0.0), vec2(8.0, 0.0), vec2(8.0, 8.0), vec2(0.0, 8.0));
+
+void
+main()
+{
+   SetMeshOutputsEXT(4u, 2u);
+
+   const uvec3 wg = gl_WorkGroupID;
+   const uint t = pl_task[wg.x & 3u];
+   const float x0 = float((wg.x & 7u) * 8u);
+   const float y0 = float(((t + wg.y) & 7u) * 8u);
+   vec3 col = vec3((40.0 + 50.0 * float(wg.x)) / 255.0, (40.0 + 60.0 * float(t)) / 255.0,
+                   (40.0 + 70.0 * float(wg.z)) / 255.0);
+
+   if (gl_NumWorkGroups != uvec3(1u, 1u, 1u))
+      col = vec3(1.0, 0.0, 0.0);
+
+   /* 绘制号与视图号：各加进一个颜色分量，确保两条读不被优化掉。 */
+   col.r = col.r + float(gl_DrawID) / 255.0;
+   col.b = col.b + float(gl_ViewIndex) / 255.0;
+
+   const uint i = gl_LocalInvocationIndex;
+
+   gl_MeshVerticesEXT[i].gl_Position =
+      vec4((x0 + corner[i].x) / 32.0 - 1.0, (y0 + corner[i].y) / 32.0 - 1.0, 0.0, 1.0);
+   v_col[i] = col;
+
+   if (i == 0u) {
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+      gl_PrimitiveTriangleIndicesEXT[1] = uvec3(0, 2, 3);
+   }
+}

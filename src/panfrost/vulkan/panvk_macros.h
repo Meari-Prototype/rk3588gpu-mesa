@@ -30,6 +30,13 @@ panvk_catch_indirect_alloc_failure(VkResult error)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
+   /* 池分配因内核设备已移除而失败时 errno 是 -ENODEV（panvk_mempool.c 的
+    * panvk_pool_alloc_backing）：设备丢失同样优先于调用方给的错误码。 */
+   if (errno == -ENODEV) {
+      errno = 0;
+      return VK_ERROR_DEVICE_LOST;
+   }
+
    return error;
 }
 
@@ -43,6 +50,29 @@ panvk_catch_indirect_alloc_failure(VkResult error)
 
 #define panvk_arch_name(name, version) panvk_##version##_##name
 
+#ifdef PAN_V10_ONLY
+#define panvk_arch_dispatch(arch, name, ...)                                   \
+   do {                                                                        \
+      switch (arch) {                                                          \
+      case 10:                                                                 \
+         panvk_arch_name(name, v10)(__VA_ARGS__);                              \
+         break;                                                                \
+      default:                                                                 \
+         UNREACHABLE("Unsupported architecture");                              \
+      }                                                                        \
+   } while (0)
+
+#define panvk_arch_dispatch_ret(arch, name, ret, ...)                          \
+   do {                                                                        \
+      switch (arch) {                                                          \
+      case 10:                                                                 \
+         ret = panvk_arch_name(name, v10)(__VA_ARGS__);                        \
+         break;                                                                \
+      default:                                                                 \
+         UNREACHABLE("Unsupported architecture");                              \
+      }                                                                        \
+   } while (0)
+#else
 #define panvk_arch_dispatch(arch, name, ...)                                   \
    do {                                                                        \
       switch (arch) {                                                          \
@@ -88,6 +118,7 @@ panvk_catch_indirect_alloc_failure(VkResult error)
          UNREACHABLE("Unsupported architecture");                              \
       }                                                                        \
    } while (0)
+#endif
 
 #ifdef PAN_ARCH
 #if PAN_ARCH == 6

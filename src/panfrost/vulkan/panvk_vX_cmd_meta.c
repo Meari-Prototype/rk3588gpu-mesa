@@ -4,6 +4,14 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <inttypes.h>
+#include <string.h>
+
+#include "util/log.h"
+#include "util/os_misc.h"
+#include "util/u_atomic.h"
+
+#include "panvk_buffer.h"
 #include "panvk_cmd_meta.h"
 #include "panvk_entrypoints.h"
 #include "panvk_meta.h"
@@ -15,6 +23,10 @@
 #include "panvk_cmd_precomp.h"
 #include "libpan.h"
 #include "libpan_dgc.h"
+
+#if PAN_ARCH >= 10
+#include "csf/panvk_copy_mem_indirect.h"
+#endif
 
 static bool
 copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
@@ -31,10 +43,81 @@ copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
    return false;
 }
 
+/* rk3588gpu-win：RK_VK_COPY_DIAG=1 时，目标是 AFBC 图像的缓冲到图像拷贝（走图形管线）
+ * 每个区域写一行：区域、缓冲的 GPU 地址区间、图像各平面的 GPU 地址区间，供与内核
+ * 驱动日志里的页错误地址对照。进程内只写前 64 行，写满时说明一次。缺省不写。 */
+#define COPY_DIAG_MAX_LINES 64
+
+static void
+copy_diag_buffer_to_afbc(const struct panvk_cmd_buffer *cmdbuf,
+                         const struct panvk_image *img,
+                         const VkCopyBufferToImageInfo2 *info)
+{
+   static int enabled = -1;
+   static uint32_t lines;
+
+   /* 两个线程同时第一次进来时各读一次环境变量，取到的值相同。 */
+   if (enabled < 0) {
+      const char *env = os_get_option("RK_VK_COPY_DIAG");
+
+      enabled = env != NULL && strcmp(env, "1") == 0;
+   }
+
+   if (!enabled)
+      return;
+
+   VK_FROM_HANDLE(panvk_buffer, buf, info->srcBuffer);
+   const uint64_t buf_start = panvk_buffer_gpu_ptr(buf, 0);
+
+   for (uint32_t i = 0; i < info->regionCount; i++) {
+      const VkBufferImageCopy2 *r = &info->pRegions[i];
+      const uint32_t n = p_atomic_inc_return(&lines);
+
+      if (n > COPY_DIAG_MAX_LINES) {
+         if (n == COPY_DIAG_MAX_LINES + 1)
+            mesa_logi("panvk: copy diag: %u lines written, further copies "
+                      "are not logged", COPY_DIAG_MAX_LINES);
+         return;
+      }
+
+      char planes[PANVK_MAX_PLANES * 48] = "";
+      size_t len = 0;
+
+      for (uint8_t p = 0; p < img->plane_count && len < sizeof(planes); p++) {
+         const struct pan_image_plane *plane = &img->planes[p].plane;
+
+         len += snprintf(planes + len, sizeof(planes) - len,
+                         " plane%u [0x%" PRIx64 ", 0x%" PRIx64 ")", p,
+                         plane->base, plane->base + plane->layout.data_size_B);
+      }
+
+      mesa_logi("panvk: copy diag: cmdbuf %p buffer-to-AFBC region %u/%u: "
+                "image offset (%d,%d,%d) extent %ux%ux%u mip %u layers %u+%u "
+                "of %ux%ux%u; buffer offset %" PRIu64 " row length %u image "
+                "height %u; buffer [0x%" PRIx64 ", 0x%" PRIx64 ");%s",
+                (void *)cmdbuf, i, info->regionCount, r->imageOffset.x,
+                r->imageOffset.y, r->imageOffset.z, r->imageExtent.width,
+                r->imageExtent.height, r->imageExtent.depth,
+                r->imageSubresource.mipLevel,
+                r->imageSubresource.baseArrayLayer,
+                r->imageSubresource.layerCount, img->vk.extent.width,
+                img->vk.extent.height, img->vk.extent.depth,
+                (uint64_t)r->bufferOffset, r->bufferRowLength,
+                r->bufferImageHeight, buf_start, buf_start + buf->vk.size,
+                planes);
+   }
+}
+
 static void
 meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
-                   struct panvk_cmd_meta_compute_save_ctx *save_ctx)
+                   struct panvk_cmd_meta_compute_save_ctx *save_ctx,
+                   struct panvk_cmd_meta_cond_render_save *cond_save)
 {
+#if PAN_ARCH < 10
+   (void)cond_save;
+#else
+   panvk_per_arch(cmd_flush_pending_sync)(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+#endif
    const struct panvk_descriptor_set *set0 =
       cmdbuf->state.compute.desc_state.sets[0];
    struct panvk_descriptor_set *push_set0 =
@@ -53,6 +136,17 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    save_ctx->cs.desc = cmdbuf->state.compute.cs.desc;
 
 #if PAN_ARCH >= 10
+   /* meta 的操作不受条件渲染控制：开始前保存谓词状态并关掉，结束时恢复。
+    * 谓词覆盖 meta 时（cond_render_cover_meta 为真）不关：计算 meta 的作业同样
+    * 按谓词跳过，解析出的谓词为零时它们不执行。 */
+   cond_save->state = cmdbuf->state.cond_render;
+   if (!cmdbuf->state.cond_render_cover_meta) {
+      cmdbuf->state.cond_render.enabled = false;
+      cmdbuf->state.cond_render.inherited = false;
+   }
+#endif
+
+#if PAN_ARCH >= 10
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_COMPUTE, cmdbuf,
                                           PANVK_INSTR_WORK_TYPE_META);
 #endif
@@ -60,8 +154,12 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
 
 static void
 meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
-                 const struct panvk_cmd_meta_compute_save_ctx *save_ctx)
+                 const struct panvk_cmd_meta_compute_save_ctx *save_ctx,
+                 const struct panvk_cmd_meta_cond_render_save *cond_save)
 {
+#if PAN_ARCH < 10
+   (void)cond_save;
+#endif
    struct panvk_descriptor_set *push_set0 =
       cmdbuf->state.compute.desc_state.push_sets[0];
 
@@ -85,14 +183,45 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.compute.shader = save_ctx->cs.shader;
    cmdbuf->state.compute.cs.desc = save_ctx->cs.desc;
+#if PAN_ARCH >= 10
+   cmdbuf->state.cond_render = cond_save->state;
+#endif
    compute_state_set_dirty(cmdbuf, CS);
    compute_state_set_dirty(cmdbuf, DESC_STATE);
 }
 
+/* 计算状态的保存与恢复，导出给录制内部计算作业的文件用。两者只转发到本文件的
+ * meta_compute_start 与 meta_compute_end，行为与各 meta 入口逐项相同。 */
+void
+panvk_per_arch(cmd_meta_compute_save)(
+   struct panvk_cmd_buffer *cmdbuf,
+   struct panvk_cmd_meta_compute_save_ctx *save_ctx,
+   struct panvk_cmd_meta_cond_render_save *cond_save)
+{
+   meta_compute_start(cmdbuf, save_ctx, cond_save);
+}
+
+void
+panvk_per_arch(cmd_meta_compute_restore)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_cmd_meta_compute_save_ctx *save_ctx,
+   const struct panvk_cmd_meta_cond_render_save *cond_save)
+{
+   meta_compute_end(cmdbuf, save_ctx, cond_save);
+}
+
 static void
 meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
-               struct panvk_cmd_meta_graphics_save_ctx *save_ctx)
+               struct panvk_cmd_meta_graphics_save_ctx *save_ctx,
+               struct panvk_cmd_meta_cond_render_save *cond_save)
 {
+#if PAN_ARCH < 10
+   (void)cond_save;
+#else
+   panvk_per_arch(cmd_flush_pending_sync)(cmdbuf,
+                                          PANVK_SUBQUEUE_VERTEX_TILER);
+   panvk_per_arch(cmd_flush_pending_sync)(cmdbuf, PANVK_SUBQUEUE_FRAGMENT);
+#endif
    const struct panvk_descriptor_set *set0 =
       cmdbuf->state.gfx.desc_state.sets[0];
    struct panvk_descriptor_set *push_set0 =
@@ -125,6 +254,25 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.vk_meta = true;
 
+   /* rk3588gpu-win：网格着色器在元操作期间视为未绑。绘制入口取网格着色器的函数遇到
+    * vk_meta 一律返回 NULL，元操作内部的图形管线没有网格阶段；绑定处也跳过网格
+    * 阶段（见 panvk_cmd_bind_shader 的 MESH 分支），所以应用的指针在整个元操作期间
+    * 不会被改动。因此这里不保存网格指针，结束时也无须恢复。
+    */
+
+#if PAN_ARCH >= 10
+   /* meta 的操作不受条件渲染控制：开始前保存谓词状态并关掉，结束时恢复。
+    * CmdClearAttachments 例外，它在恢复之后才发（见该入口）。
+    * 谓词覆盖 meta 时（cond_render_cover_meta 为真）不关：图形 meta 的作业同样
+    * 按谓词跳过，开通道时把 DONT_CARE 提为 LOAD（panvk_vX_cmd_draw.c 的
+    * att_set_clear_preload），跳过时内容原样写回。 */
+   cond_save->state = cmdbuf->state.cond_render;
+   if (!cmdbuf->state.cond_render_cover_meta) {
+      cmdbuf->state.cond_render.enabled = false;
+      cmdbuf->state.cond_render.inherited = false;
+   }
+#endif
+
 #if PAN_ARCH >= 10
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
                                           PANVK_INSTR_WORK_TYPE_META);
@@ -135,8 +283,12 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
 
 static void
 meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
-             const struct panvk_cmd_meta_graphics_save_ctx *save_ctx)
+             const struct panvk_cmd_meta_graphics_save_ctx *save_ctx,
+             const struct panvk_cmd_meta_cond_render_save *cond_save)
 {
+#if PAN_ARCH < 10
+   (void)cond_save;
+#endif
    struct panvk_descriptor_set *push_set0 =
       cmdbuf->state.gfx.desc_state.push_sets[0];
 
@@ -194,7 +346,16 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    gfx_state_set_dirty(cmdbuf, DESC_STATE);
    gfx_state_set_dirty(cmdbuf, RENDER_STATE);
 
+#if PAN_ARCH >= 10
+   cmdbuf->state.cond_render = cond_save->state;
+#endif
+
    cmdbuf->state.gfx.vk_meta = false;
+
+   /* rk3588gpu-win：网格的绑定在元操作期间没有改动（见 meta_gfx_start），这里不恢复。
+    * 上面置脏的 DESC_STATE 让下一次网格绘制重建主段的资源表与驱动集，光栅段的
+    * 寄存器在同一处按光栅段重发。
+    */
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -204,10 +365,11 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_gfx_start(cmdbuf, &save);
+   meta_gfx_start(cmdbuf, &save, &cond_save);
    vk_meta_blit_image2(&cmdbuf->vk, &dev->meta, pBlitImageInfo);
-   meta_gfx_end(cmdbuf, &save);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -217,10 +379,11 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_gfx_start(cmdbuf, &save);
+   meta_gfx_start(cmdbuf, &save, &cond_save);
    vk_meta_resolve_image2(&cmdbuf->vk, &dev->meta, pResolveImageInfo);
-   meta_gfx_end(cmdbuf, &save);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -233,6 +396,7 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
    struct vk_meta_rendering_info render = {
       .view_mask = cmdbuf->state.gfx.render.view_mask,
       .samples = cmdbuf->state.gfx.render.fb.nr_samples,
@@ -248,10 +412,15 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
           VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
    }
 
-   meta_gfx_start(cmdbuf, &save);
+   meta_gfx_start(cmdbuf, &save, &cond_save);
+#if PAN_ARCH >= 10
+   /* CmdClearAttachments 本身受条件渲染控制：恢复 meta_gfx_start 关掉的谓词
+    * 状态，区间里的绘制由条件跳过包住。 */
+   cmdbuf->state.cond_render = cond_save.state;
+#endif
    vk_meta_clear_attachments(&cmdbuf->vk, &dev->meta, &render, attachmentCount,
                              pAttachments, rectCount, pRects);
-   meta_gfx_end(cmdbuf, &save);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -264,12 +433,13 @@ panvk_per_arch(CmdClearDepthStencilImage)(
    VK_FROM_HANDLE(panvk_image, img, image);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_gfx_start(cmdbuf, &save);
+   meta_gfx_start(cmdbuf, &save, &cond_save);
    vk_meta_clear_depth_stencil_image(&cmdbuf->vk, &dev->meta, &img->vk,
                                      imageLayout, pDepthStencil, rangeCount,
                                      pRanges);
-   meta_gfx_end(cmdbuf, &save);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -283,11 +453,18 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
    VK_FROM_HANDLE(panvk_image, img, image);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_gfx_start(cmdbuf, &save);
+   /* Mali 不能渲染到 R64；清除按两路 32 位整数的视图格式走 vk_meta。 */
+   VkFormat view_format = img->vk.format;
+   if (img->vk.format == VK_FORMAT_R64_UINT ||
+       img->vk.format == VK_FORMAT_R64_SINT)
+      view_format = VK_FORMAT_R32G32_UINT;
+
+   meta_gfx_start(cmdbuf, &save, &cond_save);
    vk_meta_clear_color_image(&cmdbuf->vk, &dev->meta, &img->vk, imageLayout,
-                             img->vk.format, pColor, rangeCount, pRanges);
-   meta_gfx_end(cmdbuf, &save);
+                             view_format, pColor, rangeCount, pRanges);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -297,10 +474,11 @@ panvk_per_arch(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   meta_compute_start(cmdbuf, &save, &cond_save);
    vk_meta_copy_buffer(&cmdbuf->vk, &dev->meta, pCopyBufferInfo);
-   meta_compute_end(cmdbuf, &save);
+   meta_compute_end(cmdbuf, &save, &cond_save);
 }
 
 static bool
@@ -396,20 +574,25 @@ panvk_per_arch(CmdCopyBufferToImage2)(
 
    if (use_gfx_pipeline) {
       struct panvk_cmd_meta_graphics_save_ctx save = {0};
+      struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-      meta_gfx_start(cmdbuf, &save);
+      if (drm_is_afbc(img->vk.drm_format_mod))
+         copy_diag_buffer_to_afbc(cmdbuf, img, pCopyBufferToImageInfo);
+
+      meta_gfx_start(cmdbuf, &save, &cond_save);
       vk_meta_copy_buffer_to_image(&cmdbuf->vk, &dev->meta,
                                    pCopyBufferToImageInfo, &img_props,
                                    VK_PIPELINE_BIND_POINT_GRAPHICS);
-      meta_gfx_end(cmdbuf, &save);
+      meta_gfx_end(cmdbuf, &save, &cond_save);
    } else {
       struct panvk_cmd_meta_compute_save_ctx save = {0};
+      struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-      meta_compute_start(cmdbuf, &save);
+      meta_compute_start(cmdbuf, &save, &cond_save);
       vk_meta_copy_buffer_to_image(&cmdbuf->vk, &dev->meta,
                                    pCopyBufferToImageInfo, &img_props,
                                    VK_PIPELINE_BIND_POINT_COMPUTE);
-      meta_compute_end(cmdbuf, &save);
+      meta_compute_end(cmdbuf, &save, &cond_save);
    }
 }
 
@@ -424,11 +607,12 @@ panvk_per_arch(CmdCopyImageToBuffer2)(
    struct vk_meta_copy_image_properties img_props =
       panvk_meta_copy_get_image_properties(img, false, false);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   meta_compute_start(cmdbuf, &save, &cond_save);
    vk_meta_copy_image_to_buffer(&cmdbuf->vk, &dev->meta, pCopyImageToBufferInfo,
                                 &img_props);
-   meta_compute_end(cmdbuf, &save);
+   meta_compute_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -439,11 +623,12 @@ panvk_per_arch(CmdFillBuffer)(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   meta_compute_start(cmdbuf, &save, &cond_save);
    vk_meta_fill_buffer(&cmdbuf->vk, &dev->meta, dstBuffer, dstOffset, fillSize,
                        data);
-   meta_compute_end(cmdbuf, &save);
+   meta_compute_end(cmdbuf, &save, &cond_save);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -454,11 +639,12 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_compute_start(cmdbuf, &save);
+   meta_compute_start(cmdbuf, &save, &cond_save);
    vk_meta_update_buffer(&cmdbuf->vk, &dev->meta, dstBuffer, dstOffset,
                          dataSize, pData);
-   meta_compute_end(cmdbuf, &save);
+   meta_compute_end(cmdbuf, &save, &cond_save);
 }
 
 static bool
@@ -555,20 +741,22 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 
    if (use_gfx_pipeline) {
       struct panvk_cmd_meta_graphics_save_ctx save = {0};
+      struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-      meta_gfx_start(cmdbuf, &save);
+      meta_gfx_start(cmdbuf, &save, &cond_save);
       vk_meta_copy_image(&cmdbuf->vk, &dev->meta, pCopyImageInfo,
                          &src_img_props, &dst_img_props,
                          VK_PIPELINE_BIND_POINT_GRAPHICS);
-      meta_gfx_end(cmdbuf, &save);
+      meta_gfx_end(cmdbuf, &save, &cond_save);
    } else {
       struct panvk_cmd_meta_compute_save_ctx save = {0};
+      struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-      meta_compute_start(cmdbuf, &save);
+      meta_compute_start(cmdbuf, &save, &cond_save);
       vk_meta_copy_image(&cmdbuf->vk, &dev->meta, pCopyImageInfo,
                          &src_img_props, &dst_img_props,
                          VK_PIPELINE_BIND_POINT_COMPUTE);
-      meta_compute_end(cmdbuf, &save);
+      meta_compute_end(cmdbuf, &save, &cond_save);
    }
 }
 
@@ -755,8 +943,60 @@ panvk_per_arch(cmd_meta_resolve_attachments)(struct panvk_cmd_buffer *cmdbuf)
 
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+   struct panvk_cmd_meta_cond_render_save cond_save = {0};
 
-   meta_gfx_start(cmdbuf, &save);
+   meta_gfx_start(cmdbuf, &save, &cond_save);
    vk_meta_resolve_rendering(&cmdbuf->vk, &dev->meta, &render_info);
-   meta_gfx_end(cmdbuf, &save);
+   meta_gfx_end(cmdbuf, &save, &cond_save);
 }
+
+#if PAN_ARCH >= 10
+/* 每条间接拷贝命令派发一次 libpan 的拷贝内核。组数由命令流从命令里的 64 位大小
+ * 算出（csf/panvk_copy_mem_indirect.h），内核自己按整条大小循环，命令流算出的组数
+ * 偏少时也能搬完。 */
+static void
+emit_copy_mem_indirect_wg_count(struct panvk_cmd_buffer *cmdbuf,
+                                uint64_t size_addr)
+{
+   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+
+   /* 命令流写计算状态寄存器，必须在这条子队列的写权限上下文里。暂存 0～3 号在
+    * 此处不承载别的值：0、1 号存大小的地址，2、3 号存读回的大小。 */
+   cs_update_compute_ctx(b) {
+      panvk_copy_mem_indirect_emit_wg_count(b, size_addr,
+                                            cs_scratch_reg64(b, 0),
+                                            cs_scratch_reg64(b, 2));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdCopyMemoryIndirectKHR)(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo)
+{
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+   struct panvk_precomp_ctx ctx = panvk_per_arch(precomp_cs)(cmdbuf);
+
+   /* 每条命令先算组数，再派发一次内核。命令的步长不小于命令结构的大小（规范
+    * chapters/commonvalidity/indirect_memory_copy_common.adoc），各条命令不重叠。 */
+   for (uint32_t i = 0; i < pCopyMemoryIndirectInfo->copyCount; i++) {
+      uint64_t cmd_addr = pCopyMemoryIndirectInfo->copyAddressRange.address +
+                          i * pCopyMemoryIndirectInfo->copyAddressRange.stride;
+
+      emit_copy_mem_indirect_wg_count(
+         cmdbuf, cmd_addr + offsetof(VkCopyMemoryIndirectCommandKHR, size));
+      panlib_copy_mem_indirect(&ctx, panlib_dynamic_csf(),
+                               PANLIB_BARRIER_CSF_SYNC, cmd_addr);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(CmdCopyMemoryToImageIndirectKHR)(
+   VkCommandBuffer commandBuffer,
+   const VkCopyMemoryToImageIndirectInfoKHR *pCopyMemoryToImageIndirectInfo)
+{
+   /* 不报 indirectMemoryToImageCopy，规范不允许应用调用这个入口；留空实现。 */
+   (void)commandBuffer;
+   (void)pCopyMemoryToImageIndirectInfo;
+}
+#endif /* PAN_ARCH >= 10 */

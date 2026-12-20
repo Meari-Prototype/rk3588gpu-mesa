@@ -1,0 +1,32 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 任务着色器降低的离线单测用例：不调 EmitMeshTasksEXT。
+ *
+ * 规范：没调 EmitMeshTasksEXT 的任务工作组不派生任何网格工作组。降低在这里仍然
+ * 要写记录头（三个组数与组数都是 0），网格段的前缀和因此不会读到上一批留下的
+ * 值。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=task -o task_noemit.spv task_noemit.task
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py task_noemit.spv task_noemit_spv.h task_noemit_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32) in;
+
+struct Payload {
+   uint linear;
+};
+
+taskPayloadSharedEXT Payload payload;
+
+void main()
+{
+   payload.linear = gl_WorkGroupID.x;
+}

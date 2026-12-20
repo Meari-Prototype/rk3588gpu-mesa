@@ -1,0 +1,57 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 头部一遍：把编码一遍算出的结点占用换成加速结构头部里的四个大小，并写出实例
+ * 个数。派发一组、一个调用者。
+ *
+ * 照 RADV 的 mesa:src/amd/vulkan/bvh/header.comp 移植，去掉只有 GFX12 使用的
+ * update_dispatch_size 一段。序列化大小照规范算作"结构本体 + 56 字节序列化头 +
+ * 后记"：顶层结构的后记是 8 字节一项的底层指针数组（个数取 instance_count），
+ * 引用 OMM 数组的底层结构的后记是一个块（16 + 8·几何数 字节，见 pan_bvh.h 的
+ * pan_bvh_serialization_extra）；不做 RADV 的 128 字节对齐，理由见 pan_bvh.h 的
+ * 文件头。size 仍是结构本体的大小（compacted_size），与公共运行时报告的
+ * accelerationStructureSize 相同。
+ */
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_bvh.h"
+#include "pan_build_interface.h"
+
+layout(push_constant) uniform CONSTS {
+   header_args args;
+};
+
+void
+main(void)
+{
+   /* 编码一遍把 dst_node_offset 从第一个内部结点的偏移起累加每个儿子结点，结束
+    * 时它等于整个 BVH 的大小（根结点与叶结点都已算在里面）。 */
+   uint32_t compacted_size = args.bvh_offset + DEREF(args.src).dst_node_offset;
+
+   /* omm_geometry_count 为 0 表示没有几何带 OMM 链接（不写后记的块）。 */
+   const bool has_omm_link = args.omm_geometry_count != 0u;
+
+   uint32_t serialization_size =
+      compacted_size + uint32_t(pan_bvh_serialization_extra(
+                          has_omm_link, args.omm_geometry_count, args.instance_count));
+
+   DEREF(args.dst).compacted_size = compacted_size;
+
+   /* 拷贝一遍每个调用者搬 16 字节，一组 64 个调用者，所以 x 维按 16 * 64 字节算。 */
+   DEREF(args.dst).copy_dispatch_size[0] = DIV_ROUND_UP(compacted_size, 16 * 64);
+   DEREF(args.dst).copy_dispatch_size[1] = 1;
+   DEREF(args.dst).copy_dispatch_size[2] = 1;
+
+   DEREF(args.dst).serialization_size = serialization_size;
+
+   DEREF(args.dst).size = compacted_size;
+
+   DEREF(args.dst).instance_count = args.instance_count;
+}

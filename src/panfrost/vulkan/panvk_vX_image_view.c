@@ -10,6 +10,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/log.h"
+#include "util/u_atomic.h"
+
 #include "vk_format.h"
 #include "vk_log.h"
 
@@ -20,6 +23,7 @@
 #include "panvk_priv_bo.h"
 
 #include "pan_afbc.h"
+#include "pan_min_lod.h"
 #include "pan_texture.h"
 
 #include "genxml/gen_macros.h"
@@ -181,6 +185,7 @@ prepare_tex_descs(struct panvk_image_view *view)
                                            &ptr);
 #if PAN_ARCH >= 9
             if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+               /* 多平面格式不能多重采样，这里交出的描述符总是单采样。 */
                GENX(pan_storage_texture_emit)(
                   &pview, &view->descs.storage_tex[plane], &storage_ptr);
                storage_ptr.cpu += tex_payload_size;
@@ -194,9 +199,38 @@ prepare_tex_descs(struct panvk_image_view *view)
       } else {
          GENX(pan_sampled_texture_emit)(&pview, &view->descs.tex[0], &ptr);
 #if PAN_ARCH >= 9
-         if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)
-            GENX(pan_storage_texture_emit)(&pview, &view->descs.storage_tex[0],
+         if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
+            /* rk3588gpu-win：三维视图的存储描述按 vk.storage 的 z 片范围取片
+             * （VkImageViewSlicedCreateInfoEXT，D3D12 三维 UAV 的
+             * FirstWSlice/WSize 经 panvk_d3d12_view.c 交来）：面的基址从第
+             * z_slice_offset 片起，描述的深度改成 z_slice_count。没有这一结构时
+             * 范围就是这一级的全部 z 片，描述逐字节不变。 */
+            struct pan_image_view storage_pview = pview;
+            const bool sliced =
+               view->vk.view_type == VK_IMAGE_VIEW_TYPE_3D &&
+               (view->vk.storage.z_slice_offset != 0 ||
+                view->vk.storage.z_slice_count != view->vk.extent.depth);
+
+            if (sliced) {
+               storage_pview.first_layer = view->vk.storage.z_slice_offset;
+               storage_pview.last_layer = view->vk.storage.z_slice_offset;
+            }
+            /* 多重采样的存储图像也走这一支：描述符的 sample_count 由
+             * pan_storage_texture_emit 按图像的 props->nr_samples 写，与纹理
+             * 描述符同一个来源；多重采样视图的类型是二维，映射到
+             * MALI_TEXTURE_DIMENSION_2D，采样号由编译器放进坐标
+             * （bifrost_compile.c 的 va_emit_image_coord）。 */
+            GENX(pan_storage_texture_emit)(&storage_pview,
+                                           &view->descs.storage_tex[0],
                                            &storage_ptr);
+            if (sliced) {
+               pan_unpack(&view->descs.storage_tex[0], TEXTURE, storage_desc);
+               storage_desc.depth = view->vk.storage.z_slice_count;
+               pan_pack(&view->descs.storage_tex[0], TEXTURE, cfg) {
+                  cfg = storage_desc;
+               }
+            }
+         }
 #endif
       }
 
@@ -333,6 +367,32 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
    struct panvk_image_view *view;
    VkResult result;
 
+   /* 视图用途超出图像用途是应用的错误（VUID-VkImageViewCreateInfo-pNext-02662），
+    * 公共层 vk_image_view_init 对它只有 assert；发布包的 assert 生效，会以
+    * 0xC0000409 结束应用进程。这里先核一遍：写一行原因（同一原因只写第一次），
+    * 按规范"发现违反有效用法时任何返回 VkResult 的命令都可以返回
+    * VK_ERROR_VALIDATION_FAILED"（fundamentals.adoc 的 Return Codes 一节）回错误码。 */
+   const VkImageUsageFlags excess =
+      panvk_image_view_usage_excess(&image->vk, pCreateInfo);
+   if (excess != 0) {
+      static uint32_t refusals;
+
+      if (p_atomic_inc_return(&refusals) == 1) {
+         mesa_logw("panvk: image view create refused (object=image 0x%p, "
+                   "format=%d, field=VkImageViewUsageCreateInfo::usage, "
+                   "value=0x%x, image usage=0x%x, image stencil usage=0x%x, "
+                   "aspectMask=0x%x, bits outside the image usage=0x%x, "
+                   "result=VK_ERROR_VALIDATION_FAILED); later refusals are "
+                   "counted",
+                   (void *)image, (int)pCreateInfo->format,
+                   (unsigned)panvk_image_view_requested_usage(pCreateInfo),
+                   (unsigned)image->vk.usage, (unsigned)image->vk.stencil_usage,
+                   (unsigned)pCreateInfo->subresourceRange.aspectMask,
+                   (unsigned)excess);
+      }
+      return VK_ERROR_VALIDATION_FAILED;
+   }
+
    view = vk_image_view_create(&device->vk, pCreateInfo,
                                pAllocator, sizeof(*view));
    if (view == NULL)
@@ -362,6 +422,12 @@ panvk_per_arch(CreateImageView)(VkDevice _device,
          : view->vk.base_mip_level + view->vk.level_count - 1,
       .first_layer = view->vk.base_array_layer,
       .last_layer = view->vk.base_array_layer + view->vk.layer_count - 1,
+      /* rk3588gpu-win：VkImageViewMinLodCreateInfoEXT 的最小 LOD（D3D12 SRV 的
+       * ResourceMinLODClamp，经 panvk_d3d12_view.c 交来，按图像的 mip 号计）
+       * 换成视图空间，由 pan_sampled_texture_emit 写进纹理描述的 Minimum
+       * LOD，与 D3D11 路径同一字段。没有这一结构时 vk.min_lod 为 0，描述不变。 */
+      .min_lod = pan_min_lod_view_space(view->vk.min_lod,
+                                        view->vk.base_mip_level),
    };
    panvk_convert_swizzle(&view->vk.swizzle, view->pview.swizzle);
 

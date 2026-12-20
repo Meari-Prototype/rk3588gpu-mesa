@@ -1,0 +1,34 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 任务着色器降低的离线单测用例：payload 上做一次原子加。
+ *
+ * 载荷只有一个 uint 计数器，每个调用加 1，派发一组网格工作组。任务段的 payload
+ * 在 heap 的任务记录里，因此这一次原子加降低之后是全局内存的原子加，不是共享
+ * 内存的原子。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=task -o task_atomic.spv task_atomic.task
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py task_atomic.spv task_atomic_spv.h task_atomic_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32) in;
+
+struct Payload {
+   uint counter;
+};
+
+taskPayloadSharedEXT Payload payload;
+
+void main()
+{
+   atomicAdd(payload.counter, 1u);
+
+   EmitMeshTasksEXT(1, 1, 1);
+}

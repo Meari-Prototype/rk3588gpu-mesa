@@ -16,16 +16,33 @@
 #include "libpan_shaders.h"
 #include "panvk_macros.h"
 
+#include <stdbool.h>
+
 struct panvk_cmd_buffer;
 
 struct panvk_precomp_ctx {
    struct panvk_cmd_buffer *cmdbuf;
+
+   /* rk3588gpu-win：置 true 时内核发到顶点/分块命令流（几何各段之间用的
+    * libpan 内核）；false 是计算子队列，原有的调用点行为不变。不用子队列的枚举
+    * 是因为这个头文件在 JM 与 CSF 两个架构目录下都要能编。 */
+   bool use_vt_stream;
 };
 
 static inline struct panvk_precomp_ctx
 panvk_per_arch(precomp_cs)(struct panvk_cmd_buffer *cmdbuf)
 {
    return (struct panvk_precomp_ctx){.cmdbuf = cmdbuf};
+}
+
+/* rk3588gpu-win：发到顶点/分块命令流上。 */
+static inline struct panvk_precomp_ctx
+panvk_per_arch(precomp_vt)(struct panvk_cmd_buffer *cmdbuf)
+{
+   return (struct panvk_precomp_ctx){
+      .cmdbuf = cmdbuf,
+      .use_vt_stream = true,
+   };
 }
 
 enum libpan_shaders_program;

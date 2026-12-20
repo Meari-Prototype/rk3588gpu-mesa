@@ -11,6 +11,7 @@
  */
 
 #include "panvk_device.h"
+#include "panvk_nir_lod_query.h"
 #include "panvk_shader.h"
 
 #include "vk_graphics_state.h"
@@ -71,6 +72,11 @@ addr_format_for_desc_type(VkDescriptorType desc_type,
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
       return ctx->ssbo_addr_format;
+
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      /* 加速结构描述符取出的是 64 位 GPU 地址，与 spirv_to_nir 给这个描述符
+       * 类型的地址格式（nir_address_format_64bit_global）一致。 */
+      return nir_address_format_64bit_global;
 
    default:
       UNREACHABLE("Unsupported descriptor type");
@@ -429,6 +435,69 @@ build_buffer_addr_for_res_index(nir_builder *b, nir_def *res_index,
    }
 }
 
+/* 加速结构描述符的地址。资源索引里放两半：低 32 位是描述符在集内的字节偏移，
+ * 高 32 位是集号。资源索引、重新索引与取描述符三处都按这个编码走，取描述符时
+ * 读第 0～7 字节，就是加速结构头部的 GPU 地址。取描述符的做法照 RADV 的
+ * radv_nir_apply_pipeline_layout.c（visit_load_vulkan_descriptor 的加速结构一支），
+ * 差别是本驱动的描述符槽是 32 字节、集基址按各架构的取法来。 */
+static nir_def *
+build_accel_res_index(nir_builder *b, uint32_t set, uint32_t binding,
+                      nir_def *array_index, const struct lower_desc_ctx *ctx)
+{
+   const struct panvk_descriptor_set_binding_layout *bind_layout =
+      &get_set_layout(set, ctx)->bindings[binding];
+   const unsigned desc_stride = panvk_get_desc_stride(bind_layout);
+
+   nir_def *offset =
+      nir_imul_imm(b, array_index, desc_stride * PANVK_DESCRIPTOR_SIZE);
+   offset = nir_iadd_imm(b, offset,
+                         bind_layout->desc_idx * PANVK_DESCRIPTOR_SIZE);
+
+   return nir_pack_64_2x32_split(b, offset, nir_imm_int(b, set));
+}
+
+static nir_def *
+build_accel_res_reindex(nir_builder *b, nir_def *orig, nir_def *delta)
+{
+   nir_def *offset = nir_unpack_64_2x32_split_x(b, orig);
+
+   /* 加速结构描述符的步长固定是一个槽，重新索引只改集内的字节偏移。 */
+   offset = nir_iadd(b, offset, nir_imul_imm(b, delta, PANVK_DESCRIPTOR_SIZE));
+
+   return nir_pack_64_2x32_split(b, offset,
+                                 nir_unpack_64_2x32_split_y(b, orig));
+}
+
+static nir_def *
+load_accel_desc_addr(nir_builder *b, nir_def *res_index,
+                     const struct lower_desc_ctx *ctx)
+{
+   nir_def *offset = nir_unpack_64_2x32_split_x(b, res_index);
+   nir_def *set = nir_unpack_64_2x32_split_y(b, res_index);
+
+#if PAN_ARCH < 9
+   nir_def *set_base_addr =
+      b->shader->info.stage == MESA_SHADER_COMPUTE
+         ? load_sysval_entry(b, compute, 64, desc.sets, set)
+         : load_sysval_entry(b, graphics, 64, desc.sets, set);
+
+   return nir_load_global(b, 1, 64,
+                          nir_iadd(b, set_base_addr, nir_u2u64(b, offset)),
+                          .align_mul = PANVK_DESCRIPTOR_SIZE);
+#else
+   /* 用户集在资源表里从 1 起排，描述符内存本身是资源表的一项；这里用资源表
+    * 的句柄读描述符，与 load_resource_deref_desc 读其它描述符字段同一做法。 */
+   nir_def *set_handle =
+      nir_iadd_imm(b, set, pan_res_handle(VALHALL_RESOURCE_TABLE_IDX, 1));
+   nir_def *desc =
+      nir_load_ubo(b, 2, 32, set_handle, offset, .range = ~0u,
+                   .align_mul = PANVK_DESCRIPTOR_SIZE);
+
+   return nir_pack_64_2x32_split(b, nir_channel(b, desc, 0),
+                                 nir_channel(b, desc, 1));
+#endif
+}
+
 static bool
 lower_res_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin,
                     const struct lower_desc_ctx *ctx)
@@ -436,24 +505,41 @@ lower_res_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin,
    b->cursor = nir_before_instr(&intrin->instr);
 
    const VkDescriptorType desc_type = nir_intrinsic_desc_type(intrin);
+   const bool is_accel =
+      desc_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
    nir_address_format addr_format = addr_format_for_desc_type(desc_type, ctx);
 
    nir_def *res;
    switch (intrin->intrinsic) {
    case nir_intrinsic_vulkan_resource_index:
-      res = build_res_index(b, nir_intrinsic_desc_set(intrin),
-                            nir_intrinsic_binding(intrin), intrin->src[0].ssa,
-                            addr_format, ctx);
+      if (is_accel) {
+         res = build_accel_res_index(b, nir_intrinsic_desc_set(intrin),
+                                     nir_intrinsic_binding(intrin),
+                                     intrin->src[0].ssa, ctx);
+      } else {
+         res = build_res_index(b, nir_intrinsic_desc_set(intrin),
+                               nir_intrinsic_binding(intrin), intrin->src[0].ssa,
+                               addr_format, ctx);
+      }
       break;
 
    case nir_intrinsic_vulkan_resource_reindex:
-      res = build_res_reindex(b, intrin->src[0].ssa, intrin->src[1].ssa,
-                              addr_format);
+      if (is_accel) {
+         res = build_accel_res_reindex(b, intrin->src[0].ssa,
+                                       intrin->src[1].ssa);
+      } else {
+         res = build_res_reindex(b, intrin->src[0].ssa, intrin->src[1].ssa,
+                                 addr_format);
+      }
       break;
 
    case nir_intrinsic_load_vulkan_descriptor:
-      res = build_buffer_addr_for_res_index(b, intrin->src[0].ssa, addr_format,
-                                            ctx);
+      if (is_accel) {
+         res = load_accel_desc_addr(b, intrin->src[0].ssa, ctx);
+      } else {
+         res = build_buffer_addr_for_res_index(b, intrin->src[0].ssa,
+                                               addr_format, ctx);
+      }
       break;
 
    default:
@@ -738,12 +824,79 @@ get_desc_array_stride(const struct panvk_descriptor_set_binding_layout *layout,
    }
 }
 
+/* LOD 查询改写分量 0 要用的描述符内容。纹理与采样器的 deref 随后被换成下标，
+ * 因此在换之前读出。 */
+struct lod_query_descs {
+   nir_def *samp;     /* 采样器描述符第 0、1 字 */
+   nir_def *levels;   /* 纹理级数，空描述符为 0 */
+   nir_def *tex_w3;   /* 纹理描述符第 3 字（[0:12] 是视图的最小 LOD） */
+   nir_def *nulldesc; /* 纹理是空描述符；不支持空描述符时为 NULL */
+};
+
+static struct lod_query_descs
+load_lod_query_descs(nir_builder *b, nir_tex_instr *tex,
+                     const struct lower_desc_ctx *ctx)
+{
+   struct lod_query_descs descs = {0};
+   int tex_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   int samp_src_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+
+   /* SPIR-V 的 OpImageQueryLod 总带采样器；没有时保留硬件的结果 */
+   if (tex_src_idx < 0 || samp_src_idx < 0)
+      return descs;
+
+   nir_deref_instr *tex_deref = nir_src_as_deref(tex->src[tex_src_idx].src);
+   nir_deref_instr *samp_deref = nir_src_as_deref(tex->src[samp_src_idx].src);
+
+   descs.samp = load_resource_deref_desc(b, samp_deref,
+                                         VK_DESCRIPTOR_TYPE_SAMPLER, 0, 2, 32,
+                                         ctx);
+   descs.levels = load_tex_levels(b, tex_deref, tex->sampler_dim, ctx);
+   /* 与 load_tex_samples 读同一字：第 3 字 [0:12] 是 Minimum LOD，v7 与 v9 起
+    * 位置相同 */
+   descs.tex_w3 = load_resource_deref_desc(
+      b, tex_deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12, 1, 32, ctx);
+   if (PAN_ARCH >= 9 && ctx->null_descriptor_support)
+      descs.nulldesc =
+         is_nulldesc(b, tex_deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, ctx);
+
+   return descs;
+}
+
+/* 后端对 nir_texop_lod 给出 (硬件钳位并取整的 LOD, 不钳位的 λ')。硬件钳位不看纹理
+ * 级数，分量 0 因此改由 λ' 按 Vulkan 的规则（含视图的最小 LOD）算出，见
+ * panvk_nir_lod_query.h。
+ * 分量 1 不变；空描述符按规范返回 (0, 0)。 */
+static void
+rewrite_lod_query(nir_builder *b, nir_tex_instr *tex,
+                  const struct lod_query_descs *descs)
+{
+   assert(tex->def.num_components == 2 && tex->def.bit_size == 32);
+
+   b->cursor = nir_after_instr(&tex->instr);
+
+   nir_def *lambda_prime = nir_channel(b, &tex->def, 1);
+   nir_def *lod = panvk_nir_lod_query_clamped(
+      b, lambda_prime, nir_channel(b, descs->samp, 0),
+      nir_channel(b, descs->samp, 1), descs->levels, descs->tex_w3);
+   nir_def *res = nir_vec2(b, lod, lambda_prime);
+
+   if (descs->nulldesc)
+      res = nir_bcsel(b, descs->nulldesc, nir_imm_vec2(b, 0.0f, 0.0f), res);
+
+   nir_def_rewrite_uses_after(&tex->def, res);
+}
+
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
 {
    bool progress = false;
 
    b->cursor = nir_before_instr(&tex->instr);
+
+   struct lod_query_descs lod_descs = {0};
+   if (tex->op == nir_texop_lod)
+      lod_descs = load_lod_query_descs(b, tex, ctx);
 
    if (tex->op == nir_texop_txs || tex->op == nir_texop_query_levels ||
        tex->op == nir_texop_texture_samples) {
@@ -839,6 +992,11 @@ lower_tex(nir_builder *b, nir_tex_instr *tex, const struct lower_desc_ctx *ctx)
       } else {
          tex->texture_index = texture_index;
       }
+      progress = true;
+   }
+
+   if (lod_descs.samp) {
+      rewrite_lod_query(b, tex, &lod_descs);
       progress = true;
    }
 
@@ -954,6 +1112,11 @@ record_binding(struct lower_desc_ctx *ctx, unsigned set, unsigned binding,
 
    assert(desc_stride >= 1 && desc_stride <= max_desc_stride);
    ctx->desc_info.used_set_mask |= BITFIELD_BIT(set);
+
+   /* 加速结构描述符在降低时直接从描述符内存读，不进 Bifrost 那几张按类型的
+    * 描述符表。 */
+   if (binding_layout->type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+      return;
 
    /* On valhall, we only record dynamic bindings, others are accessed directly
     * from the set. */
@@ -1073,14 +1236,25 @@ create_copy_table(nir_shader *nir, struct lower_desc_ctx *ctx)
    uint32_t dummy_sampler_idx;
    switch (nir->info.stage) {
    case MESA_SHADER_VERTEX:
-      /* Dummy sampler comes after the vertex attributes. */
-      dummy_sampler_idx = 16;
+      /* Dummy sampler comes after the vertex attributes. rk3588gpu-win：属性个数取
+       * MAX_VS_ATTRIBS，与绘制一侧排驱动描述符表的口径相同。 */
+      dummy_sampler_idx = MAX_VS_ATTRIBS;
       break;
    case MESA_SHADER_FRAGMENT:
       /* Dummy sampler comes after the varyings. */
       dummy_sampler_idx = desc_info->num_varying_attr_descs;
       break;
    case MESA_SHADER_COMPUTE:
+   case MESA_SHADER_GEOMETRY:
+   case MESA_SHADER_TESS_CTRL:
+   case MESA_SHADER_TESS_EVAL:
+   case MESA_SHADER_MESH:
+   case MESA_SHADER_TASK:
+      /* rk3588gpu-win：哑采样器的下标按该阶段驱动描述符集的排法确定，不按是否为图形
+       * 阶段确定。这几个阶段没有顶点属性或 varying 描述符；网格与任务阶段的驱动集
+       * 由命令录制按计算作业的排法建：第 0 个是哑采样器，动态缓冲从第 1 个起。几何、
+       * 细分、网格与任务阶段在 Mali 上都以计算作业模拟（几何与细分同上游）；描述符
+       * 在 API 阶段上降低，所以网格与任务阶段也要列在这里。 */
       dummy_sampler_idx = 0;
       break;
    default:

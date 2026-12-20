@@ -1,0 +1,52 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：多工作组派发、三维组号与 gl_NumWorkGroups。
+ *
+ * 用例 H：与 mesa/tests/vkgeom/mesh_grid.mesh（vkgeom 的 mesh-grid 一项，开发板
+ * 按 DispatchMesh(4,2,3) 派发）的着色器主体逐行相同，编出的 SPIR-V 也逐字节相同。
+ * 组 (x,y,z) 画第 x + 4y + 8z 个 8×8 格，颜色 (40+50x, 40+100y, 40+70z)/255；
+ * gl_NumWorkGroups 不是 (4,2,3) 时整格写红色。4 个顶点、2 个三角，每个调用按本地
+ * 调用号写一个顶点，0 号调用写两个三角的索引。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_grid.spv mesh_grid.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_grid.spv mesh_grid_spv.h mesh_grid_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 4) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+layout(location = 0) out vec3 v_col[];
+
+vec4
+ndc(vec2 p)
+{
+   return vec4(p.x / 32.0 - 1.0, p.y / 32.0 - 1.0, 0.0, 1.0);
+}
+
+void
+main()
+{
+   SetMeshOutputsEXT(4, 2);
+   const uvec3 wg = gl_WorkGroupID;
+   const uint idx = wg.x + 4u * wg.y + 8u * wg.z;
+   const float x0 = float((idx % 8u) * 8u);
+   const float y0 = float((idx / 8u) * 8u);
+   const vec2 corner[4] = vec2[](vec2(0.0, 0.0), vec2(8.0, 0.0), vec2(8.0, 8.0), vec2(0.0, 8.0));
+   vec3 col = vec3((40.0 + 50.0 * float(wg.x)) / 255.0, (40.0 + 100.0 * float(wg.y)) / 255.0,
+                   (40.0 + 70.0 * float(wg.z)) / 255.0);
+   if (gl_NumWorkGroups != uvec3(4u, 2u, 3u))
+      col = vec3(1.0, 0.0, 0.0);
+   gl_MeshVerticesEXT[gl_LocalInvocationIndex].gl_Position = ndc(vec2(x0, y0) + corner[gl_LocalInvocationIndex]);
+   v_col[gl_LocalInvocationIndex] = col;
+   if (gl_LocalInvocationIndex == 0u) {
+      gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+      gl_PrimitiveTriangleIndicesEXT[1] = uvec3(0, 2, 3);
+   }
+}

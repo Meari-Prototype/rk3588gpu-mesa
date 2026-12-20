@@ -1,0 +1,24 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+// 文档：VK-CMD-CMAT
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 16) in;
+layout(set = 0, binding = 0) buffer A { float a[]; };
+layout(set = 0, binding = 1) buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+void main() {
+  coopmat<float, gl_ScopeSubgroup, 4, 4, gl_MatrixUseA> ma;
+  coopmat<float, gl_ScopeSubgroup, 4, 4, gl_MatrixUseB> mb;
+  coopmat<float, gl_ScopeSubgroup, 4, 4, gl_MatrixUseAccumulator> mc;
+  coopMatLoad(ma, a, 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(mb, b, 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+  coopMatLoad(mc, c, 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+  mc = coopMatMulAdd(ma, mb, mc);
+  coopMatStore(mc, c, 0, 4, gl_CooperativeMatrixLayoutRowMajor);
+}

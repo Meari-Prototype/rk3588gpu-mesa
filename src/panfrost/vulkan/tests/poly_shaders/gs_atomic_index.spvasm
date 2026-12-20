@@ -1,0 +1,138 @@
+; Copyright (c) 2015 The Khronos Group Inc.
+; Copyright (c) 2015 Samsung Electronics Co., Ltd.
+; Copyright (c) 2016 The Android Open Source Project
+; SPDX-License-Identifier: Apache-2.0
+
+; 几何着色器把四次存储缓冲原子加的返回值经 flat 输出交给片元着色器。CTS 用例
+; dEQP-VK.glsl.opaque_type_indexing.atomic_counter.uniform_geometry 的几何着色器（Program: geom），
+; 原样取自开发板单条重新运行这条用例的 qpa 日志的 SpirVAssemblySource 一段，未改动。
+;
+; 着色器对 counter[index0..3] 各做一次 atomicAdd(…, 1)，下标来自 uniform 块；返回值写到
+; location 0～3 的 flat 输出，用例要求 64 次调用在同一个计数器上取得的返回值互不相同。
+;
+; 汇编（在 poly_shaders 目录下执行，Vulkan SDK 1.4.363.0）：
+;   spirv-as --target-env spv1.0 gs_atomic_index.spvasm -o gs_atomic_index.spv
+;   python ../../../../../../../tests/tools/spv2h.py gs_atomic_index.spv gs_atomic_index_spv.h gs_atomic_index_spv
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 69
+; Schema: 0
+OpCapability Geometry
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %4 "main" %13 %19 %61 %63 %65 %67
+OpExecutionMode %4 InputPoints
+OpExecutionMode %4 Invocations 1
+OpExecutionMode %4 OutputPoints
+OpExecutionMode %4 OutputVertices 1
+OpDecorate %11 Block
+OpMemberDecorate %11 0 BuiltIn Position
+OpMemberDecorate %11 1 BuiltIn PointSize
+OpMemberDecorate %11 2 BuiltIn ClipDistance
+OpMemberDecorate %11 3 BuiltIn CullDistance
+OpDecorate %16 Block
+OpMemberDecorate %16 0 BuiltIn Position
+OpMemberDecorate %16 1 BuiltIn PointSize
+OpMemberDecorate %16 2 BuiltIn ClipDistance
+OpMemberDecorate %16 3 BuiltIn CullDistance
+OpDecorate %28 ArrayStride 4
+OpDecorate %29 BufferBlock
+OpMemberDecorate %29 0 Offset 0
+OpDecorate %31 Binding 0
+OpDecorate %31 DescriptorSet 1
+OpDecorate %32 Block
+OpMemberDecorate %32 0 Offset 0
+OpMemberDecorate %32 1 Offset 4
+OpMemberDecorate %32 2 Offset 8
+OpMemberDecorate %32 3 Offset 12
+OpDecorate %34 Binding 1
+OpDecorate %34 DescriptorSet 1
+OpDecorate %61 Flat
+OpDecorate %61 Location 0
+OpDecorate %63 Flat
+OpDecorate %63 Location 1
+OpDecorate %65 Flat
+OpDecorate %65 Location 2
+OpDecorate %67 Flat
+OpDecorate %67 Location 3
+%2 = OpTypeVoid
+%3 = OpTypeFunction %2
+%6 = OpTypeFloat 32
+%7 = OpTypeVector %6 4
+%8 = OpTypeInt 32 0
+%9 = OpConstant %8 1
+%10 = OpTypeArray %6 %9
+%11 = OpTypeStruct %7 %6 %10 %10
+%12 = OpTypePointer Output %11
+%13 = OpVariable %12 Output
+%14 = OpTypeInt 32 1
+%15 = OpConstant %14 0
+%16 = OpTypeStruct %7 %6 %10 %10
+%17 = OpTypeArray %16 %9
+%18 = OpTypePointer Input %17
+%19 = OpVariable %18 Input
+%20 = OpTypePointer Input %7
+%23 = OpTypePointer Output %7
+%25 = OpTypePointer Function %8
+%27 = OpConstant %8 4
+%28 = OpTypeArray %8 %27
+%29 = OpTypeStruct %28
+%30 = OpTypePointer Uniform %29
+%31 = OpVariable %30 Uniform
+%32 = OpTypeStruct %14 %14 %14 %14
+%33 = OpTypePointer Uniform %32
+%34 = OpVariable %33 Uniform
+%35 = OpTypePointer Uniform %14
+%38 = OpTypePointer Uniform %8
+%40 = OpConstant %8 0
+%43 = OpConstant %14 1
+%49 = OpConstant %14 2
+%55 = OpConstant %14 3
+%60 = OpTypePointer Output %8
+%61 = OpVariable %60 Output
+%63 = OpVariable %60 Output
+%65 = OpVariable %60 Output
+%67 = OpVariable %60 Output
+%4 = OpFunction %2 None %3
+%5 = OpLabel
+%26 = OpVariable %25 Function
+%42 = OpVariable %25 Function
+%48 = OpVariable %25 Function
+%54 = OpVariable %25 Function
+%21 = OpAccessChain %20 %19 %15 %15
+%22 = OpLoad %7 %21
+%24 = OpAccessChain %23 %13 %15
+OpStore %24 %22
+%36 = OpAccessChain %35 %34 %15
+%37 = OpLoad %14 %36
+%39 = OpAccessChain %38 %31 %15 %37
+%41 = OpAtomicIAdd %8 %39 %9 %40 %9
+OpStore %26 %41
+%44 = OpAccessChain %35 %34 %43
+%45 = OpLoad %14 %44
+%46 = OpAccessChain %38 %31 %15 %45
+%47 = OpAtomicIAdd %8 %46 %9 %40 %9
+OpStore %42 %47
+%50 = OpAccessChain %35 %34 %49
+%51 = OpLoad %14 %50
+%52 = OpAccessChain %38 %31 %15 %51
+%53 = OpAtomicIAdd %8 %52 %9 %40 %9
+OpStore %48 %53
+%56 = OpAccessChain %35 %34 %55
+%57 = OpLoad %14 %56
+%58 = OpAccessChain %38 %31 %15 %57
+%59 = OpAtomicIAdd %8 %58 %9 %40 %9
+OpStore %54 %59
+%62 = OpLoad %8 %26
+OpStore %61 %62
+%64 = OpLoad %8 %42
+OpStore %63 %64
+%66 = OpLoad %8 %48
+OpStore %65 %66
+%68 = OpLoad %8 %54
+OpStore %67 %68
+OpEmitVertex
+OpEndPrimitive
+OpReturn
+OpFunctionEnd

@@ -1,0 +1,57 @@
+; Copyright © 2026 Meari
+; SPDX-License-Identifier: MIT
+
+; 阶段之间 16 位输入输出的离线编译用例：顶点着色器写 i16vec2 输出（location 1）。
+; 与 io16_vs_f16vec4.spvasm 配对，用来核对一种形状：顶点着色器写 16 位整数向量输出
+; 时，varying 表把 16 位一律记成浮点格式，计算出的掩码与写 16 位浮点向量的那份相同。
+; CTS 的
+; dEQP-VK.spirv_assembly.instruction.graphics.16bit_storage.input_output_int_16_to_16
+; 向量子组就是这种形状（16 位整数向量输出），本文件按同一形状手写成最小汇编，
+; 只保留位置与一个 16 位向量输出。
+;
+; 汇编（在 poly_shaders 目录下执行；Vulkan SDK 1.4.363.0）：
+;   spirv-as --target-env vulkan1.1 io16_vs_i16vec2.spvasm -o io16_vs_i16vec2.spv
+;   python ../../../../../../../tests/tools/spv2h.py io16_vs_i16vec2.spv io16_vs_i16vec2_spv.h io16_vs_i16vec2_spv
+OpCapability Shader
+OpCapability StorageInputOutput16
+OpExtension "SPV_KHR_16bit_storage"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %BP_main "main" %BP_stream %BP_out_i16vec2
+OpMemberDecorate %BP_gl_PerVertex 0 BuiltIn Position
+OpDecorate %BP_gl_PerVertex Block
+OpDecorate %BP_out_i16vec2 Location 1
+
+%void = OpTypeVoid
+%u32 = OpTypeInt 32 0
+%i32 = OpTypeInt 32 1
+%i16 = OpTypeInt 16 1
+%f32 = OpTypeFloat 32
+%v4f32 = OpTypeVector %f32 4
+%v2i32 = OpTypeVector %i32 2
+%v2i16 = OpTypeVector %i16 2
+%voidf = OpTypeFunction %void
+%BP_gl_PerVertex = OpTypeStruct %v4f32
+%BP_op_gl_PerVertex = OpTypePointer Output %BP_gl_PerVertex
+%op_v4f32 = OpTypePointer Output %v4f32
+%op_v2i16 = OpTypePointer Output %v2i16
+
+%c_u32_0 = OpConstant %u32 0
+%c_f32_n1 = OpConstant %f32 -1.0
+%c_f32_0 = OpConstant %f32 0.0
+%c_f32_1 = OpConstant %f32 1.0
+%c_i32_n3 = OpConstant %i32 -3
+%c_i32_7 = OpConstant %i32 7
+%c_pos = OpConstantComposite %v4f32 %c_f32_n1 %c_f32_n1 %c_f32_0 %c_f32_1
+%c_pair = OpConstantComposite %v2i32 %c_i32_n3 %c_i32_7
+
+%BP_stream = OpVariable %BP_op_gl_PerVertex Output
+%BP_out_i16vec2 = OpVariable %op_v2i16 Output
+
+%BP_main = OpFunction %void None %voidf
+%BP_label = OpLabel
+%BP_pos = OpAccessChain %op_v4f32 %BP_stream %c_u32_0
+OpStore %BP_pos %c_pos
+%BP_pair16 = OpSConvert %v2i16 %c_pair
+OpStore %BP_out_i16vec2 %BP_pair16
+OpReturn
+OpFunctionEnd

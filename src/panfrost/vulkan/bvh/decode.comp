@@ -1,0 +1,777 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 工具可视化的解码一遍：把本驱动的 BVH 解码成 DXR 的加速结构可视化格式，写进应用
+ * 给的缓冲（D3D12 的拷贝模式 VISUALIZATION_DECODE_FOR_TOOLS）。
+ *
+ * 格式：头 8 字节（Type、NumDescs，分别是加速结构的类型与描述份数）；底层结构其后
+ * 是每份几何一份 56 字节的几何描述，顶层结构其后是每个实例一份 64 字节的实例描述；
+ * 再其后是本驱动自己放的数据区：三角形每个 36 字节（三个 float3 顶点，顶点格式写
+ * R32G32B32_FLOAT、不带索引、Transform3x4 写 0，变换已折进顶点），AABB 每个 24 字节
+ * （min 与 max 各三个 float）。几何描述里的地址指向目的缓冲自己的数据区，即目的
+ * 缓冲的 GPU 地址加数据区的偏移。带 OMM 链接的三角形几何另占 80 字节：几何描述表
+ * 之后是 48 字节的三角形描述与 32 字节的链接描述，Type=2 的几何描述只写指向这两段
+ * 的两个地址（见下面的 PAN_VIS_OMM_* 注释），不带链接的几何与改动前逐字节相同。
+ * 规范只规定头与两份描述的类型
+ * （[参考: ext-src/DirectX-Specs/d3d/Raytracing.md:4850] 与
+ * :4976-4995），数据区的排法与解码大小是本驱动定的，见模块文档
+ * rk3588gpu-win/docs/d3d12/advanced/raytracing/design.md"拷贝模式、构建后信息与序列化"。
+ *
+ * 两遍由推常量的 stage 区分：
+ *   - fill 写头、全部几何描述（顶层结构是全部实例描述）与整个数据区的预填值
+ *     （三角形与 AABB 的每个浮点写 NaN 0x7fc00000，实例描述全写 0）；
+ *   - leaves 只解码被内部结点引用的叶。
+ * 两遍之间由录制方补一条"着色器写 → 着色器读写"的屏障（leaves 覆盖 fill 写下的
+ * 预填值），见 panvk_vX_acceleration_structure.c 的解码入口。
+ *
+ * 为什么只从内部结点出发：未启用的三角形与 AABB 叶在 BVH 里是没写过的内存（编码
+ * 一遍只写启用的叶，见 encode.comp），按叶的顺序扫会读到垃圾；未启用的实例根本不
+ * 编码。而每个启用的叶恰好被一个内部结点的儿子引用，因此从根结点与
+ * [第一个内部结点, internal_node_end) 的每个 box32 出发，只解码儿子是叶的那些。
+ * RADV 的 RRA 解码（mesa:src/amd/vulkan/radv_rra_gfx10_3.c）按叶的顺序读，本驱动
+ * 不能照它。
+ *
+ * 第一个内部结点的偏移由头部推出：根结点占一个 box32，其后是全部叶结点（三角形与
+ * AABB 各 64 字节、实例 128 字节），内部结点再排在叶结点之后（布局见
+ * panvk_acceleration_structure.h 的 panvk_as_layout）。叶结点的个数按几何表各份的
+ * primitive_count 之和（底层结构）或头部的 instance_count（顶层结构）算，两者都含
+ * 未启用的；internal_node_end 是编码一遍分配内部儿子结点的计数器的终值，两个数都
+ * 相对 bvh_offset。
+ *
+ * 两次派发之前都先核头部记的解码大小不大于目的缓冲余下的字节数，不够时什么也不写：
+ * 录制时在 CPU 上读不到加速结构头部（加速结构缓冲没有主机侧可读的映射），解码大小
+ * 只有这张表里的着色器读得到。
+ *
+ * D3D12 的 OMM 数组（T88）走同一份着色器的另一条路：源头部第一个双字是 OMM 魔数时
+ * 按 OMM 数组解码（8 字节头、40 字节的数组描述、26 项直方图、逐项描述与数据区），
+ * 解码大小同样只有着色器算得出（见 pan_omm_vis_decoded_size）。
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_bvh.h"
+#include "pan_build_interface.h"
+#include "pan_omm.h"
+
+layout(push_constant) uniform CONSTS {
+   decode_args args;
+};
+
+/* OMM 数组（D12-ADV-RT 的 T88）：D3D12 的拷贝模式 VISUALIZATION_DECODE_FOR_TOOLS
+ * 对 OMM 数组与加速结构共用，入口只给地址，源是哪一种由头部第一个双字区分（OMM 的
+ * 头以魔数 0x314d4d4f 开头，加速结构的头以 64 字节对齐的 bvh_offset 开头）。OMM
+ * 数组的输出照 DXR 的规定：8 字节的头（Type 2 与 NumDescs 1）之后是
+ * D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC，直方图的指针换成目的缓冲里的
+ * GPU 地址，其后是 26 项直方图、逐项描述与数据区。描述与数据区按本驱动的格式原样
+ * 搬（逐项描述的字节偏移相对数据区，与 D3D12 的 ByteOffset 相对 InputBuffer
+ * 同义），数据区从 128 字节对齐处开始（输入缓冲要 128 字节对齐）。 */
+#define PAN_OMM_VIS_HEADER_SIZE     8u
+#define PAN_OMM_VIS_DESC_SIZE       40u
+#define PAN_OMM_VIS_HISTOGRAM_COUNT 26u
+#define PAN_OMM_VIS_HISTOGRAM_SIZE  (PAN_OMM_VIS_HISTOGRAM_COUNT * 12u)
+/* 直方图在头与数组描述之后，逐项描述在直方图之后。 */
+#define PAN_OMM_VIS_HISTOGRAM_OFFSET \
+   (PAN_OMM_VIS_HEADER_SIZE + PAN_OMM_VIS_DESC_SIZE)
+#define PAN_OMM_VIS_DESC_OFFSET \
+   (PAN_OMM_VIS_HISTOGRAM_OFFSET + PAN_OMM_VIS_HISTOGRAM_SIZE)
+
+/* 数据区的起点与解码总大小。与 copy.comp 的 pan_omm_vis_decoded_size 同一算式
+ * （构建后信息 TOOLS_VISUALIZATION 报的就是这个值）。 */
+uint64_t
+pan_omm_vis_data_offset(REF(pan_omm_header) header)
+{
+   return (uint64_t(PAN_OMM_VIS_DESC_OFFSET) +
+           uint64_t(DEREF(header).triangle_count) * 8u + 127u) &
+          ~uint64_t(127u);
+}
+
+uint64_t
+pan_omm_vis_decoded_size(REF(pan_omm_header) header)
+{
+   return pan_omm_vis_data_offset(header) + DEREF(header).data_size;
+}
+
+/* 可视化格式的固定大小与字段偏移。前两个结构是 D3D12 的
+ * D3D12_RAYTRACING_GEOMETRY_DESC 与 D3D12_RAYTRACING_INSTANCE_DESC，本驱动这一侧
+ * 没有它们的定义，按字段偏移写。 */
+#define PAN_VIS_HEADER_SIZE        8
+#define PAN_VIS_HEADER_TYPE        0
+#define PAN_VIS_HEADER_DESC_COUNT  4
+#define PAN_VIS_GEOMETRY_DESC_SIZE 56
+#define PAN_VIS_GEOMETRY_TYPE      0
+#define PAN_VIS_GEOMETRY_FLAGS     4
+/* 三角形：Transform3x4 是一个地址（不是矩阵本体），本驱动写 0。 */
+#define PAN_VIS_TRIANGLE_TRANSFORM        8
+#define PAN_VIS_TRIANGLE_INDEX_FORMAT     16
+#define PAN_VIS_TRIANGLE_VERTEX_FORMAT    20
+#define PAN_VIS_TRIANGLE_INDEX_COUNT      24
+#define PAN_VIS_TRIANGLE_VERTEX_COUNT     28
+#define PAN_VIS_TRIANGLE_INDEX_BUFFER     32
+#define PAN_VIS_TRIANGLE_VERTEX_BUFFER    40
+#define PAN_VIS_TRIANGLE_VERTEX_STRIDE    48
+/* AABB：计数与地址跟三角形的字段同位（两者是同一个联合体）；描述末尾的三项不属于
+ * AABB 一支，写 0 使整份描述的内容确定。 */
+#define PAN_VIS_AABB_COUNT        8
+#define PAN_VIS_AABB_PADDING      12
+#define PAN_VIS_AABB_START        16
+#define PAN_VIS_AABB_STRIDE       24
+#define PAN_VIS_GEOMETRY_DESC_TAIL 32
+#define PAN_VIS_INSTANCE_DESC_SIZE 64
+#define PAN_VIS_INSTANCE_TRANSFORM 0
+#define PAN_VIS_INSTANCE_CUSTOM    48
+#define PAN_VIS_INSTANCE_HIT_GROUP 52
+#define PAN_VIS_INSTANCE_BLAS      56
+
+/* OMM 三角形几何（D12-ADV-RT 的 T89）：D3D12_RAYTRACING_GEOMETRY_TYPE 的第三项
+ * （2，前两项 TRIANGLES 0、AABBS 1），联合体只有两个地址——pTriangles @8 与
+ * pOmmLinkage @16，24～55 不属于这一支。规范没写这两个指针指向何处（只对 OMM
+ * 数组描述明说 pOmmHistogram 由 CPU 指针换成 GPU 地址），本驱动让它们指向解码缓冲
+ * 里另写的两段：48 字节的 D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC 与 32 字节的
+ * D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC。两段按几何序紧排在几何描述表之后、
+ * 图元数据之前，只有带 OMM 链接的几何占 80 字节（不带链接的几何与改动前逐字节
+ * 相同）。这样工具从解码结果里就能读到两份描述，不必指回应用的缓冲——那些缓冲在
+ * 解码时可能已经释放（Vulkan 一侧构建之后即可释放 OMM 下标缓冲）。 */
+#define PAN_VIS_GEOMETRY_TYPE_OMM_TRIANGLES 2
+#define PAN_VIS_OMM_TRIANGLES_POINTER       8
+#define PAN_VIS_OMM_LINKAGE_POINTER         16
+#define PAN_VIS_OMM_TRIANGLES_DESC_SIZE     48
+#define PAN_VIS_OMM_LINKAGE_DESC_SIZE       32
+#define PAN_VIS_OMM_BLOCK_SIZE \
+   (PAN_VIS_OMM_TRIANGLES_DESC_SIZE + PAN_VIS_OMM_LINKAGE_DESC_SIZE)
+
+/* 三角形一段的字段偏移，与几何描述里联合体 @8 之后的同一段逐项同位（少 8 字节的
+ * 描述头），字段与大小照 D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC（48 字节）。 */
+#define PAN_VIS_TRI_DESC_TRANSFORM     0
+#define PAN_VIS_TRI_DESC_INDEX_FORMAT  8
+#define PAN_VIS_TRI_DESC_VERTEX_FORMAT 12
+#define PAN_VIS_TRI_DESC_INDEX_COUNT   16
+#define PAN_VIS_TRI_DESC_VERTEX_COUNT  20
+#define PAN_VIS_TRI_DESC_INDEX_BUFFER  24
+#define PAN_VIS_TRI_DESC_VERTEX_BUFFER 32
+#define PAN_VIS_TRI_DESC_VERTEX_STRIDE 40
+
+/* 链接一段的字段偏移，照 D3D12_RAYTRACING_GEOMETRY_OMM_LINKAGE_DESC（32 字节）。 */
+#define PAN_VIS_OMM_LINK_START         0
+#define PAN_VIS_OMM_LINK_STRIDE        8
+#define PAN_VIS_OMM_LINK_INDEX_FORMAT  16
+#define PAN_VIS_OMM_LINK_BASE_LOCATION 20
+#define PAN_VIS_OMM_LINK_ARRAY         24
+
+/* 数据区每个元素的大小。 */
+#define PAN_VIS_TRIANGLE_DATA_SIZE 36
+#define PAN_VIS_AABB_DATA_SIZE     24
+
+/* 未启用的三角形与 AABB 的预填值：规范把任一分量为 NaN 的三角形与 AABB 定为未启用
+ * （[参考: ext-src/DirectX-Specs/d3d/Raytracing.md:2173-2176]），
+ * 并且可视化可以把这些图元的坐标换成 NaN
+ * （[参考: ext-src/DirectX-Specs/d3d/Raytracing.md:2238-2240]），
+ * 与 BVH 里"这个叶没有写"的语义相同。 */
+#define PAN_VIS_NAN_BITS 0x7fc00000u
+
+/* 顶点格式与索引格式的取值：R32G32B32_FLOAT 是 DXGI_FORMAT 的 6，UNKNOWN 是 0，
+ * R8_UINT、R16_UINT、R32_UINT 是 62、57、42
+ * （[SDK: shared/dxgiformat.h]，与本驱动 panvk_ext_mem_win32.h 的格式表同值）。 */
+#define PAN_VIS_VERTEX_FORMAT_R32G32B32_FLOAT 6
+#define PAN_VIS_INDEX_FORMAT_UNKNOWN          0
+#define PAN_VIS_INDEX_FORMAT_R8_UINT          62
+#define PAN_VIS_INDEX_FORMAT_R16_UINT         57
+#define PAN_VIS_INDEX_FORMAT_R32_UINT         42
+
+/* 叶里几何号的掩码：geometry_id_and_flags 的低 28 位是几何号（见 pan_bvh.h）。 */
+#define PAN_VIS_GEOMETRY_INDEX_MASK 0x0fffffffu
+/* 实例的 sbt_offset_and_flags 的低 24 位是 SBT 偏移（DXR 的
+ * InstanceContributionToHitGroupIndex），高 8 位是实例标志。 */
+#define PAN_VIS_INSTANCE_INDEX_MASK 0x00ffffffu
+
+void
+write_u32(uint64_t addr, uint32_t value)
+{
+   DEREF(REF(uint32_t)(addr)) = value;
+}
+
+void
+write_u64(uint64_t addr, uint64_t value)
+{
+   DEREF(REF(uint64_t)(addr)) = value;
+}
+
+void
+write_float(uint64_t addr, float value)
+{
+   DEREF(REF(float)(addr)) = value;
+}
+
+/* 底层结构的几何表：紧跟在头部之后，每份几何一项（pan_accel_struct_geometry_info）。
+ * 顶层结构没有这张表。 */
+REF(pan_accel_struct_geometry_info)
+geometry_info(uint32_t geometry_index)
+{
+   return REF(pan_accel_struct_geometry_info)(
+      args.src_addr + SIZEOF(pan_accel_struct_header) +
+      uint64_t(geometry_index) * SIZEOF(pan_accel_struct_geometry_info));
+}
+
+/* 底层结构的 OMM 链接表在不在：链接表的偏移存在头部的 instance_offset（底层结构
+ * 专用，0 表示没有几何带 OMM 链接）。与 copy.comp 的 pan_as_has_omm_link 同一条
+ * 判据。 */
+bool
+has_omm_link_table(void)
+{
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(args.src_addr);
+
+   return DEREF(header).geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR &&
+          DEREF(header).instance_offset != 0u;
+}
+
+/* 第 geometry_index 份几何的链接表项（bvh/pan_bvh.h 的
+ * struct pan_accel_struct_omm_link，每份几何 16 字节）。表在结构本体里，偏移是头部
+ * 的 instance_offset。 */
+REF(pan_accel_struct_omm_link)
+omm_link(uint32_t geometry_index)
+{
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(args.src_addr);
+
+   return REF(pan_accel_struct_omm_link)(
+      args.src_addr + DEREF(header).instance_offset +
+      uint64_t(geometry_index) * SIZEOF(pan_accel_struct_omm_link));
+}
+
+/* 这份几何带不带 OMM 链接：链接表在，且这一项的 PAN_OMM_LINK_LINKED 位是 1。 */
+bool
+has_omm_link(uint32_t geometry_index, uint32_t geometry_count)
+{
+   if (geometry_index >= geometry_count || !has_omm_link_table())
+      return false;
+
+   return (DEREF(omm_link(geometry_index)).flags & PAN_OMM_LINK_LINKED) != 0;
+}
+
+/* 几何号小于 geometry_index 的几何里带 OMM 链接的份数：OMM 的两段描述按这个前缀
+ * 数排在几何描述表之后，与 C 一侧 tools_decoded_size 的算式同一口径。 */
+uint32_t
+omm_link_count_before(uint32_t geometry_index, uint32_t geometry_count)
+{
+   uint32_t count = 0;
+
+   if (!has_omm_link_table())
+      return 0;
+
+   for (uint32_t g = 0; g < geometry_index; ++g) {
+      if ((DEREF(omm_link(g)).flags & PAN_OMM_LINK_LINKED) != 0)
+         count++;
+   }
+
+   return count;
+}
+
+/* 整份结构里带 OMM 链接的几何份数，即两段描述占的 80 字节块数。 */
+uint32_t
+omm_link_count(uint32_t geometry_count)
+{
+   return omm_link_count_before(geometry_count, geometry_count);
+}
+
+/* OMM 两段描述的起点：紧跟几何描述表之后。 */
+uint64_t
+omm_block_start(uint32_t geometry_count)
+{
+   return PAN_VIS_HEADER_SIZE +
+          uint64_t(PAN_VIS_GEOMETRY_DESC_SIZE) * geometry_count;
+}
+
+/* 底层结构的数据区起点：头、全部几何描述与 OMM 的两段描述之后。 */
+uint64_t
+bottom_data_start(uint32_t geometry_count)
+{
+   return omm_block_start(geometry_count) +
+          uint64_t(PAN_VIS_OMM_BLOCK_SIZE) * omm_link_count(geometry_count);
+}
+
+/* 一份几何描述的三角形一支：不带索引、每个顶点三个 float、步长 12，数据区的地址
+ * 指向本份几何的第一个图元。 */
+void
+fill_triangle_desc(uint64_t desc, uint64_t data_start, uint32_t primitive_base)
+{
+   write_u32(desc + PAN_VIS_GEOMETRY_TYPE, 0);
+   write_u64(desc + PAN_VIS_TRIANGLE_TRANSFORM, 0);
+   write_u32(desc + PAN_VIS_TRIANGLE_INDEX_FORMAT, PAN_VIS_INDEX_FORMAT_UNKNOWN);
+   write_u32(desc + PAN_VIS_TRIANGLE_VERTEX_FORMAT,
+             PAN_VIS_VERTEX_FORMAT_R32G32B32_FLOAT);
+   write_u32(desc + PAN_VIS_TRIANGLE_INDEX_COUNT, 0);
+   write_u32(desc + PAN_VIS_TRIANGLE_VERTEX_COUNT, 3);
+   write_u64(desc + PAN_VIS_TRIANGLE_INDEX_BUFFER, 0);
+   write_u64(desc + PAN_VIS_TRIANGLE_VERTEX_BUFFER,
+             data_start + uint64_t(primitive_base) * PAN_VIS_TRIANGLE_DATA_SIZE);
+   write_u64(desc + PAN_VIS_TRIANGLE_VERTEX_STRIDE, 12);
+}
+
+/* 一份几何描述的 AABB 一支：不带索引与顶点，地址指向本份几何的第一个包围盒，
+ * 三角形的字段（联合体的同一段）留 0。 */
+void
+fill_aabb_desc(uint64_t desc, uint64_t data_start, uint32_t primitive_base,
+               uint32_t primitive_count)
+{
+   write_u32(desc + PAN_VIS_GEOMETRY_TYPE, 1);
+   write_u32(desc + PAN_VIS_AABB_COUNT, primitive_count);
+   write_u32(desc + PAN_VIS_AABB_PADDING, 0);
+   write_u64(desc + PAN_VIS_AABB_START,
+             data_start + uint64_t(primitive_base) * PAN_VIS_AABB_DATA_SIZE);
+   write_u64(desc + PAN_VIS_AABB_STRIDE, PAN_VIS_AABB_DATA_SIZE);
+   write_u64(desc + PAN_VIS_GEOMETRY_DESC_TAIL, 0);
+   write_u64(desc + PAN_VIS_GEOMETRY_DESC_TAIL + 8, 0);
+   write_u64(desc + PAN_VIS_GEOMETRY_DESC_TAIL + 16, 0);
+}
+
+/* 链接表的 index format 两位（PAN_OMM_LINK_INDEX_FORMAT_*）换成 DXGI_FORMAT：
+ * NONE 是没有下标缓冲，写 UNKNOWN；U8/U16/U32 是 R8_UINT/R16_UINT/R32_UINT。 */
+uint32_t
+pan_visualization_omm_index_format(uint32_t link_flags)
+{
+   uint32_t format =
+      (link_flags & PAN_OMM_LINK_INDEX_FORMAT_MASK) >>
+      PAN_OMM_LINK_INDEX_FORMAT_SHIFT;
+
+   if (format == PAN_OMM_INDEX_U8)
+      return PAN_VIS_INDEX_FORMAT_R8_UINT;
+   if (format == PAN_OMM_INDEX_U16)
+      return PAN_VIS_INDEX_FORMAT_R16_UINT;
+   if (format == PAN_OMM_INDEX_U32)
+      return PAN_VIS_INDEX_FORMAT_R32_UINT;
+
+   return PAN_VIS_INDEX_FORMAT_UNKNOWN;
+}
+
+/* 一份带 OMM 链接的三角形几何：描述写 Type 2 与两个指针，指针指向 block 处的两段。
+ * 三角形一段沿用 Type 0 一支的内容（不带索引、三个 float 的顶点、步长 12、地址指向
+ * 本份几何的第一个图元）。链接一段只写格式与 OMM 数组地址：下标缓冲的地址、步长与
+ * BaseLocation 三项写 0，因为本驱动在构建时已把下标（加过 baseTriangle，特殊下标
+ * 原样）折进三角形叶结点（bvh/pan_bvh.h 的 pan_bvh_triangle_node.reserved），可视化
+ * 的解码结果里没有必要再指回应用的下标缓冲。 */
+void
+fill_omm_triangle_desc(uint64_t desc, uint64_t block, uint64_t data_start,
+                       uint32_t primitive_base, uint32_t link_flags,
+                       uint64_t omm_addr)
+{
+   uint64_t linkage = block + PAN_VIS_OMM_TRIANGLES_DESC_SIZE;
+
+   write_u32(desc + PAN_VIS_GEOMETRY_TYPE, PAN_VIS_GEOMETRY_TYPE_OMM_TRIANGLES);
+   write_u64(desc + PAN_VIS_OMM_TRIANGLES_POINTER, block);
+   write_u64(desc + PAN_VIS_OMM_LINKAGE_POINTER, linkage);
+   /* 联合体余下的三角形字段（24～55）不属于 OMM 一支，写 0 使整份描述的内容确定，
+    * 与 AABB 一支写描述末尾三项同一个做法。 */
+   for (uint32_t offset = PAN_VIS_OMM_LINKAGE_POINTER + 8;
+        offset < PAN_VIS_GEOMETRY_DESC_SIZE; offset += 8)
+      write_u64(desc + offset, 0);
+
+   write_u64(block + PAN_VIS_TRI_DESC_TRANSFORM, 0);
+   write_u32(block + PAN_VIS_TRI_DESC_INDEX_FORMAT,
+             PAN_VIS_INDEX_FORMAT_UNKNOWN);
+   write_u32(block + PAN_VIS_TRI_DESC_VERTEX_FORMAT,
+             PAN_VIS_VERTEX_FORMAT_R32G32B32_FLOAT);
+   write_u32(block + PAN_VIS_TRI_DESC_INDEX_COUNT, 0);
+   write_u32(block + PAN_VIS_TRI_DESC_VERTEX_COUNT, 3);
+   write_u64(block + PAN_VIS_TRI_DESC_INDEX_BUFFER, 0);
+   write_u64(block + PAN_VIS_TRI_DESC_VERTEX_BUFFER,
+             data_start + uint64_t(primitive_base) * PAN_VIS_TRIANGLE_DATA_SIZE);
+   write_u64(block + PAN_VIS_TRI_DESC_VERTEX_STRIDE, 12);
+
+   write_u64(linkage + PAN_VIS_OMM_LINK_START, 0);
+   write_u64(linkage + PAN_VIS_OMM_LINK_STRIDE, 0);
+   write_u32(linkage + PAN_VIS_OMM_LINK_INDEX_FORMAT,
+             pan_visualization_omm_index_format(link_flags));
+   write_u32(linkage + PAN_VIS_OMM_LINK_BASE_LOCATION, 0);
+   write_u64(linkage + PAN_VIS_OMM_LINK_ARRAY, omm_addr);
+}
+
+/* fill 一遍：头、全部描述与整个数据区的预填值。 */
+void
+fill_stage(uint32_t global_id, uint32_t lanes)
+{
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(args.src_addr);
+   uint64_t dst = args.dst_addr;
+
+   if (DEREF(header).geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
+      uint64_t instance_count = DEREF(header).instance_count;
+
+      /* 头：类型 0 是顶层结构，描述份数是实例个数。实例描述先全写 0，leaves 一遍
+       * 只覆盖启用的那些；未启用的实例留在全 0 的描述上，规范把全 0 的实例当作与
+       * 任何光线都不相交。 */
+      if (global_id == 0) {
+         write_u32(dst + PAN_VIS_HEADER_TYPE, 0);
+         write_u32(dst + PAN_VIS_HEADER_DESC_COUNT, uint32_t(instance_count));
+      }
+
+      /* 头 8 字节之后是实例描述，起点只按 8 字节对齐，一次写 8 字节。 */
+      uint64_t desc_size = instance_count * PAN_VIS_INSTANCE_DESC_SIZE;
+      uint64_t step = uint64_t(lanes) * 8;
+
+      for (uint64_t offset = uint64_t(global_id) * 8; offset < desc_size;
+           offset += step)
+         write_u64(dst + PAN_VIS_HEADER_SIZE + offset, 0);
+      return;
+   }
+
+   uint32_t geometry_count = DEREF(header).geometry_count;
+   uint64_t data_start = bottom_data_start(geometry_count);
+
+   /* 头：类型 1 是底层结构，描述份数是几何份数。 */
+   if (global_id == 0) {
+      write_u32(dst + PAN_VIS_HEADER_TYPE, 1);
+      write_u32(dst + PAN_VIS_HEADER_DESC_COUNT, geometry_count);
+   }
+
+   /* 几何描述：每份几何一个调用者。类型与标志取自几何表，取值与 D3D12 的同值。带
+    * OMM 链接的三角形几何写 Type 2，两个指针指向按几何序排的两段描述。 */
+   for (uint32_t g = global_id; g < geometry_count; g += lanes) {
+      REF(pan_accel_struct_geometry_info) info = geometry_info(g);
+      uint64_t desc = dst + PAN_VIS_HEADER_SIZE +
+                      uint64_t(g) * PAN_VIS_GEOMETRY_DESC_SIZE;
+      uint32_t primitive_base = DEREF(info).primitive_base;
+
+      write_u32(desc + PAN_VIS_GEOMETRY_FLAGS, DEREF(info).flags);
+
+      if (DEREF(info).type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+         fill_aabb_desc(desc, dst + data_start, primitive_base,
+                        DEREF(info).primitive_count);
+      } else if (has_omm_link(g, geometry_count)) {
+         fill_omm_triangle_desc(
+            desc,
+            dst + omm_block_start(geometry_count) +
+               uint64_t(omm_link_count_before(g, geometry_count)) *
+                  PAN_VIS_OMM_BLOCK_SIZE,
+            dst + data_start, primitive_base, DEREF(omm_link(g)).flags,
+            DEREF(omm_link(g)).omm_addr);
+      } else {
+         fill_triangle_desc(desc, dst + data_start, primitive_base);
+      }
+   }
+
+   /* 数据区的预填值：整个数据区逐个浮点写 NaN，一个调用者一次写一个。数据区的大小
+    * 是解码大小减去头、几何描述与 OMM 的两段描述（后者由上面同一个循环写好，不在
+    * 预填的范围里），两者都由构建时写下的 tools_decoded_size 给出。 */
+   uint64_t decoded_size = DEREF(header).tools_decoded_size;
+   if (decoded_size <= data_start)
+      return;
+
+   uint64_t data_size = decoded_size - data_start;
+   uint64_t step = uint64_t(lanes) * 4;
+
+   for (uint64_t offset = uint64_t(global_id) * 4; offset < data_size;
+        offset += step)
+      write_u32(dst + data_start + offset, PAN_VIS_NAN_BITS);
+}
+
+/* 三角形叶：按叶里的几何号与图元号写到数据区的对应元素。几何号或图元号越界时
+ * 跳过（未写过的叶里那两项是任意值）。 */
+void
+decode_triangle(uint64_t leaf_addr, uint32_t geometry_count,
+                uint64_t data_start)
+{
+   REF(pan_bvh_triangle_node) leaf = REF(pan_bvh_triangle_node)(leaf_addr);
+   uint32_t geometry_index =
+      DEREF(leaf).geometry_id_and_flags & PAN_VIS_GEOMETRY_INDEX_MASK;
+
+   if (geometry_index >= geometry_count)
+      return;
+
+   REF(pan_accel_struct_geometry_info) info = geometry_info(geometry_index);
+   uint32_t primitive = DEREF(leaf).triangle_id;
+
+   if (primitive >= DEREF(info).primitive_count)
+      return;
+
+   uint64_t element = uint64_t(DEREF(info).primitive_base) + primitive;
+   uint64_t element_addr = args.dst_addr + data_start +
+                           element * PAN_VIS_TRIANGLE_DATA_SIZE;
+
+   /* 三个顶点各三个 float，写完整个 36 字节。coords 是标量布局的两维数组，逐个
+    * 分量取。 */
+   for (uint32_t v = 0; v < 3; ++v) {
+      for (uint32_t c = 0; c < 3; ++c)
+         write_float(element_addr + v * 12 + c * 4, DEREF(leaf).coords[v][c]);
+   }
+}
+
+/* AABB 叶：包围盒不在叶里，而在引用它的内部结点为这个儿子写的 coords[i] 里
+ * （AABB 叶只记图元号与几何号）。 */
+void
+decode_aabb(uint64_t leaf_addr, vk_aabb bounds, uint32_t geometry_count,
+            uint64_t data_start)
+{
+   REF(pan_bvh_aabb_node) leaf = REF(pan_bvh_aabb_node)(leaf_addr);
+   uint32_t geometry_index =
+      DEREF(leaf).geometry_id_and_flags & PAN_VIS_GEOMETRY_INDEX_MASK;
+
+   if (geometry_index >= geometry_count)
+      return;
+
+   REF(pan_accel_struct_geometry_info) info = geometry_info(geometry_index);
+   uint32_t primitive = DEREF(leaf).primitive_id;
+
+   if (primitive >= DEREF(info).primitive_count)
+      return;
+
+   uint64_t element = uint64_t(DEREF(info).primitive_base) + primitive;
+   uint64_t element_addr = args.dst_addr + data_start +
+                           element * PAN_VIS_AABB_DATA_SIZE;
+
+   write_float(element_addr + 0, bounds.min.x);
+   write_float(element_addr + 4, bounds.min.y);
+   write_float(element_addr + 8, bounds.min.z);
+   write_float(element_addr + 12, bounds.max.x);
+   write_float(element_addr + 16, bounds.max.y);
+   write_float(element_addr + 20, bounds.max.z);
+}
+
+/* 实例的标志：BVH 的高 8 位是 PAN_INSTANCE_*，换成 D3D12 的四个实例标志——两者
+ * 的取值与 Vulkan 的 VK_GEOMETRY_INSTANCE_* 逐位相同，只有"强制非不透明"在 BVH
+ * 里存的是它的反面（PAN_INSTANCE_NO_FORCE_NOT_OPAQUE 为真表示没有要求强制非
+ * 不透明），这一位要取反。换算的来处是 encode.comp 的
+ * pan_encode_sbt_offset_and_flags。 */
+uint32_t
+pan_visualization_instance_flags(uint32_t sbt_offset_and_flags)
+{
+   uint32_t flags = 0;
+
+   if ((sbt_offset_and_flags & PAN_INSTANCE_TRIANGLE_FACING_CULL_DISABLE) != 0)
+      flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+   if ((sbt_offset_and_flags & PAN_INSTANCE_TRIANGLE_FLIP_FACING) != 0)
+      flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+   if ((sbt_offset_and_flags & PAN_INSTANCE_FORCE_OPAQUE) != 0)
+      flags |= VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR;
+   if ((sbt_offset_and_flags & PAN_INSTANCE_NO_FORCE_NOT_OPAQUE) == 0)
+      flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
+
+   return flags;
+}
+
+/* 实例叶：按叶里的 instance_id 写第 i 份描述。变换取 otw_matrix（行主序的 3x4，
+ * 与 D3D12 的 Transform[3][4] 逐元素同位）；底层结构的地址是 bvh_ptr 换算的根结点
+ * 地址减去底层结构头部的 bvh_offset，即底层结构自己的起点（与 copy.comp 序列化
+ * 一支的换算互逆）。 */
+void
+decode_instance(uint64_t leaf_addr, uint32_t instance_count)
+{
+   REF(pan_bvh_instance_node) leaf = REF(pan_bvh_instance_node)(leaf_addr);
+   uint32_t index = DEREF(leaf).instance_id;
+
+   if (index >= instance_count)
+      return;
+
+   uint64_t element_addr = args.dst_addr + PAN_VIS_HEADER_SIZE +
+                           uint64_t(index) * PAN_VIS_INSTANCE_DESC_SIZE;
+
+   for (uint32_t row = 0; row < 3; ++row) {
+      vec4 r = DEREF(leaf).otw_matrix[row];
+
+      write_float(element_addr + PAN_VIS_INSTANCE_TRANSFORM + row * 16, r.x);
+      write_float(element_addr + PAN_VIS_INSTANCE_TRANSFORM + row * 16 + 4, r.y);
+      write_float(element_addr + PAN_VIS_INSTANCE_TRANSFORM + row * 16 + 8, r.z);
+      write_float(element_addr + PAN_VIS_INSTANCE_TRANSFORM + row * 16 + 12, r.w);
+   }
+
+   /* 低 24 位是应用的实例号、高 8 位是可见性掩码，BVH 的同一个字段与 DXR 同布局，
+    * 原样写。 */
+   write_u32(element_addr + PAN_VIS_INSTANCE_CUSTOM,
+             DEREF(leaf).custom_instance_and_mask);
+   write_u32(element_addr + PAN_VIS_INSTANCE_HIT_GROUP,
+             (DEREF(leaf).sbt_offset_and_flags & PAN_VIS_INSTANCE_INDEX_MASK) |
+                (pan_visualization_instance_flags(
+                    DEREF(leaf).sbt_offset_and_flags) << 24));
+
+   uint64_t blas_address =
+      uint64_t(PAN_BVH_NODE_TO_ADDR(DEREF(leaf).bvh_ptr)) -
+      uint64_t(DEREF(leaf).bvh_offset);
+
+   write_u64(element_addr + PAN_VIS_INSTANCE_BLAS, blas_address);
+}
+
+/* 一个内部结点：只解码儿子是叶的那些。无效的儿子写 PAN_BVH_INVALID_NODE，它的
+ * 低 3 位是 7（与 AABB 的结点类型同值），因此先判无效、再取类型；内部儿子
+ * （box32）由别的一轮处理。bvh 是根结点的地址，儿子的结点号相对它换算。 */
+void
+decode_node(uint64_t bvh, uint64_t node_addr, uint32_t geometry_count,
+            uint32_t instance_count, uint64_t data_start)
+{
+   REF(pan_bvh_box32_node) node = REF(pan_bvh_box32_node)(node_addr);
+
+   for (uint32_t i = 0; i < 4; ++i) {
+      uint32_t child = DEREF(node).children[i];
+
+      if (child == PAN_BVH_INVALID_NODE)
+         continue;
+
+      uint32_t type = PAN_BVH_ID_TO_TYPE(child);
+      uint64_t leaf_addr = bvh + PAN_BVH_ID_TO_OFFSET(child);
+
+      if (type == pan_bvh_node_triangle)
+         decode_triangle(leaf_addr, geometry_count, data_start);
+      else if (type == pan_bvh_node_aabb)
+         decode_aabb(leaf_addr, DEREF(node).coords[i], geometry_count,
+                     data_start);
+      else if (type == pan_bvh_node_instance)
+         decode_instance(leaf_addr, instance_count);
+   }
+}
+
+/* leaves 一遍：从根结点与 [第一个内部结点, internal_node_end) 的每个 box32 出发
+ * 解码。结点个数与第一个内部结点的偏移由头部与几何表推出，见文件头。 */
+void
+leaves_stage(uint32_t global_id, uint32_t lanes)
+{
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(args.src_addr);
+   uint32_t geometry_type = DEREF(header).geometry_type;
+   bool top_level = geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   uint32_t geometry_count = DEREF(header).geometry_count;
+   uint64_t instance_count = DEREF(header).instance_count;
+
+   /* 叶结点的个数与大小：底层结构按几何表各份的 primitive_count 之和，顶层结构按
+    * instance_count；都含未启用的。 */
+   uint64_t leaf_count = instance_count;
+   uint64_t leaf_size = SIZEOF(pan_bvh_instance_node);
+
+   if (!top_level) {
+      leaf_size = SIZEOF(pan_bvh_triangle_node);
+      leaf_count = 0;
+      for (uint32_t g = 0; g < geometry_count; ++g)
+         leaf_count += DEREF(geometry_info(g)).primitive_count;
+   }
+
+   uint64_t first_internal = SIZEOF(pan_bvh_box32_node) + leaf_size * leaf_count;
+   uint64_t internal_node_end = DEREF(header).internal_node_end;
+
+   /* 根结点之外已分配的 box32 从 first_internal 起连续排列，到 internal_node_end
+    * 为止；没有分配过内部儿子时两者相等。 */
+   uint64_t node_count = 1;
+   if (internal_node_end > first_internal)
+      node_count +=
+         (internal_node_end - first_internal) / SIZEOF(pan_bvh_box32_node);
+
+   uint64_t bvh = args.src_addr + DEREF(header).bvh_offset;
+   uint64_t data_start = bottom_data_start(geometry_count);
+   uint64_t step = uint64_t(lanes);
+
+   for (uint64_t k = global_id; k < node_count; k += step) {
+      uint64_t offset = 0;
+      if (k > 0)
+         offset = first_internal + (k - 1) * SIZEOF(pan_bvh_box32_node);
+
+      decode_node(bvh, bvh + offset, geometry_count, uint32_t(instance_count),
+                  data_start);
+   }
+}
+
+/* OMM 数组的 fill 一遍：头、数组描述、清零的直方图、逐项描述与数据区。描述与数据
+ * 区按 4 字节字搬（描述每项 8 字节，按字搬同样对；数据区按 4 字节对齐）。 */
+void
+omm_fill_stage(uint32_t global_id, uint32_t lanes)
+{
+   REF(pan_omm_header) header = REF(pan_omm_header)(args.src_addr);
+   uint64_t dst = args.dst_addr;
+   uint32_t count = DEREF(header).triangle_count;
+   uint64_t data_offset = pan_omm_vis_data_offset(header);
+   uint64_t desc_size = uint64_t(count) * 8u;
+   uint64_t data_size = DEREF(header).data_size;
+
+   if (global_id == 0) {
+      write_u32(dst + PAN_VIS_HEADER_TYPE, 2);
+      write_u32(dst + PAN_VIS_HEADER_DESC_COUNT, 1);
+
+      /* D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC：直方图指针是目的缓冲里的
+       * GPU 地址，InputBuffer 指向数据区、PerOmmDescs 指向描述区、步长 8。 */
+      write_u32(dst + PAN_OMM_VIS_HEADER_SIZE, PAN_OMM_VIS_HISTOGRAM_COUNT);
+      write_u64(dst + PAN_OMM_VIS_HEADER_SIZE + 8,
+                dst + PAN_OMM_VIS_HISTOGRAM_OFFSET);
+      write_u64(dst + PAN_OMM_VIS_HEADER_SIZE + 16, dst + data_offset);
+      write_u64(dst + PAN_OMM_VIS_HEADER_SIZE + 24,
+                dst + PAN_OMM_VIS_DESC_OFFSET);
+      write_u64(dst + PAN_OMM_VIS_HEADER_SIZE + 32, 8);
+
+      /* 直方图先清零并写好细分级与格式，leaves 一遍按描述原子加。 */
+      for (uint32_t i = 0; i < PAN_OMM_VIS_HISTOGRAM_COUNT; ++i) {
+         uint64_t entry =
+            dst + PAN_OMM_VIS_HISTOGRAM_OFFSET + uint64_t(i) * 12u;
+
+         write_u32(entry + 0, 0);
+         write_u32(entry + 4, i / 2u);
+         write_u32(entry + 8, (i & 1u) != 0u ? 2u : 1u);
+      }
+   }
+
+   uint64_t step = uint64_t(lanes) * 4u;
+   uint64_t src_desc = args.src_addr + DEREF(header).desc_offset;
+
+   for (uint64_t o = uint64_t(global_id) * 4u; o < desc_size; o += step)
+      write_u32(dst + PAN_OMM_VIS_DESC_OFFSET + o,
+                DEREF(REF(uint32_t)(src_desc + o)));
+
+   uint64_t src_data = args.src_addr + DEREF(header).data_offset;
+
+   for (uint64_t o = uint64_t(global_id) * 4u; o < data_size; o += step)
+      write_u32(dst + data_offset + o, DEREF(REF(uint32_t)(src_data + o)));
+}
+
+/* OMM 数组的 leaves 一遍：按逐项描述的细分级与格式给 26 项直方图计数（一项一个
+ * 原子加）。fill 一遍已把直方图清零，两遍之间有一条带写的屏障。 */
+void
+omm_histogram_stage(uint32_t global_id, uint32_t lanes)
+{
+   REF(pan_omm_header) header = REF(pan_omm_header)(args.src_addr);
+   uint32_t count = DEREF(header).triangle_count;
+   uint64_t src_desc = args.src_addr + DEREF(header).desc_offset;
+   uint64_t histogram = args.dst_addr + PAN_OMM_VIS_HISTOGRAM_OFFSET;
+
+   for (uint32_t i = global_id; i < count; i += lanes) {
+      REF(pan_omm_triangle) desc =
+         REF(pan_omm_triangle)(src_desc + uint64_t(i) * 8u);
+      uint32_t group =
+         pan_omm_group_index(DEREF(desc).subdivision_level, DEREF(desc).format);
+
+      if (group >= PAN_OMM_GROUP_COUNT)
+         continue;
+
+      atomicAdd(DEREF(REF(uint32_t)(histogram + uint64_t(group) * 12u)), 1u);
+   }
+}
+
+void
+main(void)
+{
+   /* 源是 OMM 数组时走 OMM 的一条路：解码大小按 OMM 头部算，两遍各写描述与数据区、
+    * 直方图。 */
+   if (DEREF(REF(uint32_t)(args.src_addr)) == PAN_OMM_MAGIC) {
+      REF(pan_omm_header) omm = REF(pan_omm_header)(args.src_addr);
+
+      if (pan_omm_vis_decoded_size(omm) > args.dst_remaining)
+         return;
+
+      uint32_t global_id = gl_GlobalInvocationID.x;
+      uint32_t lanes = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+      if (args.stage == PAN_DECODE_STAGE_FILL)
+         omm_fill_stage(global_id, lanes);
+      else
+         omm_histogram_stage(global_id, lanes);
+      return;
+   }
+
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(args.src_addr);
+
+   /* 目的缓冲余下的字节数不够头部记的解码大小时两遍都什么也不写。 */
+   if (DEREF(header).tools_decoded_size > args.dst_remaining)
+      return;
+
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t lanes = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+   if (args.stage == PAN_DECODE_STAGE_FILL)
+      fill_stage(global_id, lanes);
+   else
+      leaves_stage(global_id, lanes);
+}

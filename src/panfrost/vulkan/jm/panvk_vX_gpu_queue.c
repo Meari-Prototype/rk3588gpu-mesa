@@ -29,6 +29,7 @@
 
 #include "drm-uapi/panfrost_drm.h"
 
+#ifndef PAN_WDDM
 static void
 panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
                          struct panvk_cmd_buffer *cmdbuf,
@@ -402,3 +403,60 @@ panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
 
    return VK_SUCCESS;
 }
+#else
+/* rk3588gpu-win：JM 提交路径整体依赖 panfrost DRM UAPI（pan_kmod_ioctl →
+ * drmIoctl、drmSyncobj*、vk_drm_syncobj_*）——旧平台退役后
+ * Windows 无实现。Windows/WDDM 只走 CSF（RK3588 = v10；v6/v7 还要
+ * PAN_I_WANT_A_BROKEN_VULKAN_DRIVER 才能过 panvk_physical_device_init，且
+ * vkCreateDevice 会在下面的 create_gpu_queue 桩处失败），JM 桩掉。 */
+VkResult
+panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue,
+                                 struct vk_queue_submit *submit)
+{
+   return VK_ERROR_DEVICE_LOST;
+}
+
+VkResult
+panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
+                                 const VkDeviceQueueCreateInfo *create_info,
+                                 uint32_t queue_idx,
+                                 struct vk_queue **out_queue)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+void
+panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
+{
+}
+
+VkResult
+panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
+{
+   return VK_SUCCESS;
+}
+
+/* D3D12 只建 CSF 队列（Windows 下 JM 的 v6/v7 无法创建队列），这两项是让
+ * panvk_arch_dispatch 的 v6/v7 分支能链接的桩，不会被调用。 */
+void
+panvk_per_arch(gpu_queue_set_submit_markers)(
+   struct vk_queue *vk_queue, const struct pan_wddm_submit_markers *markers)
+{
+   (void)vk_queue;
+   (void)markers;
+}
+
+uint32_t
+panvk_per_arch(gpu_queue_submit_markers_dropped_for_test)(
+   struct vk_queue *vk_queue)
+{
+   (void)vk_queue;
+   return 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(QueueWaitIdle)(VkQueue _queue)
+{
+   return VK_ERROR_DEVICE_LOST;
+}
+#endif /* PAN_WDDM */

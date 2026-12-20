@@ -1,0 +1,153 @@
+; Copyright © 2026 Meari
+; SPDX-License-Identifier: MIT
+
+; SPIR-V
+; Version: 1.6
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 93
+; Schema: 0
+               OpCapability RayTracingKHR
+               OpExtension "SPV_KHR_ray_tracing"
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint ClosestHitKHR %main "main" %payload %gl_InstanceCustomIndexEXT %gl_InstanceID %gl_PrimitiveID %gl_GeometryIndexEXT %gl_RayTmaxEXT %gl_HitKindEXT %sbt %g_tlas %gl_WorldRayOriginEXT %gl_WorldRayDirectionEXT
+               OpSource GLSL 460
+               OpSourceExtension "GL_EXT_ray_tracing"
+               OpName %main "main"
+               OpName %level "level"
+               OpName %Payload "Payload"
+               OpMemberName %Payload 0 "rec"
+               OpMemberName %Payload 1 "depth"
+               OpName %payload "payload"
+               OpName %gl_InstanceCustomIndexEXT "gl_InstanceCustomIndexEXT"
+               OpName %gl_InstanceID "gl_InstanceID"
+               OpName %gl_PrimitiveID "gl_PrimitiveID"
+               OpName %gl_GeometryIndexEXT "gl_GeometryIndexEXT"
+               OpName %gl_RayTmaxEXT "gl_RayTmaxEXT"
+               OpName %gl_HitKindEXT "gl_HitKindEXT"
+               OpName %ShaderRecord "ShaderRecord"
+               OpMemberName %ShaderRecord 0 "tag"
+               OpName %sbt "sbt"
+               OpName %g_tlas "g_tlas"
+               OpName %gl_WorldRayOriginEXT "gl_WorldRayOriginEXT"
+               OpName %gl_WorldRayDirectionEXT "gl_WorldRayDirectionEXT"
+               OpDecorate %Payload Block
+               OpDecorate %gl_InstanceCustomIndexEXT BuiltIn InstanceCustomIndexKHR
+               OpDecorate %gl_InstanceID BuiltIn InstanceId
+               OpDecorate %gl_PrimitiveID BuiltIn PrimitiveId
+               OpDecorate %gl_GeometryIndexEXT BuiltIn RayGeometryIndexKHR
+               OpDecorate %gl_RayTmaxEXT BuiltIn RayTmaxKHR
+               OpDecorate %gl_HitKindEXT BuiltIn HitKindKHR
+               OpDecorate %ShaderRecord Block
+               OpMemberDecorate %ShaderRecord 0 Offset 0
+               OpDecorate %g_tlas Binding 0
+               OpDecorate %g_tlas DescriptorSet 0
+               OpDecorate %gl_WorldRayOriginEXT BuiltIn WorldRayOriginKHR
+               OpDecorate %gl_WorldRayDirectionEXT BuiltIn WorldRayDirectionKHR
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+     %uint_8 = OpConstant %uint 8
+%_arr_uint_uint_8 = OpTypeArray %uint %uint_8
+    %Payload = OpTypeStruct %_arr_uint_uint_8 %uint
+%_ptr_IncomingRayPayloadKHR_Payload = OpTypePointer IncomingRayPayloadKHR %Payload
+    %payload = OpVariable %_ptr_IncomingRayPayloadKHR_Payload IncomingRayPayloadKHR
+        %int = OpTypeInt 32 1
+      %int_1 = OpConstant %int 1
+%_ptr_IncomingRayPayloadKHR_uint = OpTypePointer IncomingRayPayloadKHR %uint
+     %uint_1 = OpConstant %uint 1
+      %int_0 = OpConstant %int 0
+%_ptr_Input_int = OpTypePointer Input %int
+%gl_InstanceCustomIndexEXT = OpVariable %_ptr_Input_int Input
+      %int_2 = OpConstant %int 2
+%gl_InstanceID = OpVariable %_ptr_Input_int Input
+      %int_3 = OpConstant %int 3
+%gl_PrimitiveID = OpVariable %_ptr_Input_int Input
+      %int_4 = OpConstant %int 4
+%gl_GeometryIndexEXT = OpVariable %_ptr_Input_int Input
+      %int_5 = OpConstant %int 5
+      %float = OpTypeFloat 32
+%_ptr_Input_float = OpTypePointer Input %float
+%gl_RayTmaxEXT = OpVariable %_ptr_Input_float Input
+      %int_6 = OpConstant %int 6
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_HitKindEXT = OpVariable %_ptr_Input_uint Input
+%ShaderRecord = OpTypeStruct %uint
+%_ptr_ShaderRecordBufferKHR_ShaderRecord = OpTypePointer ShaderRecordBufferKHR %ShaderRecord
+        %sbt = OpVariable %_ptr_ShaderRecordBufferKHR_ShaderRecord ShaderRecordBufferKHR
+%_ptr_ShaderRecordBufferKHR_uint = OpTypePointer ShaderRecordBufferKHR %uint
+      %int_8 = OpConstant %int 8
+      %int_7 = OpConstant %int 7
+    %uint_14 = OpConstant %uint 14
+       %bool = OpTypeBool
+         %79 = OpTypeAccelerationStructureKHR
+%_ptr_UniformConstant_79 = OpTypePointer UniformConstant %79
+     %g_tlas = OpVariable %_ptr_UniformConstant_79 UniformConstant
+     %uint_0 = OpConstant %uint 0
+   %uint_255 = OpConstant %uint 255
+    %v3float = OpTypeVector %float 3
+%_ptr_Input_v3float = OpTypePointer Input %v3float
+%gl_WorldRayOriginEXT = OpVariable %_ptr_Input_v3float Input
+%float_0_00100000005 = OpConstant %float 0.00100000005
+%gl_WorldRayDirectionEXT = OpVariable %_ptr_Input_v3float Input
+  %float_100 = OpConstant %float 100
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+      %level = OpVariable %_ptr_Function_uint Function
+         %17 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_1
+         %18 = OpLoad %uint %17
+         %20 = OpIAdd %uint %18 %uint_1
+               OpStore %level %20
+         %22 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_0
+               OpStore %22 %uint_1
+         %25 = OpLoad %int %gl_InstanceCustomIndexEXT
+         %26 = OpBitcast %uint %25
+         %27 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_1
+               OpStore %27 %26
+         %30 = OpLoad %int %gl_InstanceID
+         %31 = OpBitcast %uint %30
+         %32 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_2
+               OpStore %32 %31
+         %35 = OpLoad %int %gl_PrimitiveID
+         %36 = OpBitcast %uint %35
+         %37 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_3
+               OpStore %37 %36
+         %40 = OpLoad %int %gl_GeometryIndexEXT
+         %41 = OpBitcast %uint %40
+         %42 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_4
+               OpStore %42 %41
+         %47 = OpLoad %float %gl_RayTmaxEXT
+         %48 = OpBitcast %uint %47
+         %49 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_5
+               OpStore %49 %48
+         %53 = OpLoad %uint %gl_HitKindEXT
+         %58 = OpAccessChain %_ptr_ShaderRecordBufferKHR_uint %sbt %int_0
+         %59 = OpLoad %uint %58
+         %61 = OpShiftLeftLogical %uint %59 %int_8
+         %62 = OpBitwiseOr %uint %53 %61
+         %63 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_6
+               OpStore %63 %62
+         %65 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_7
+         %66 = OpLoad %uint %65
+         %67 = OpLoad %uint %level
+         %68 = OpExtInst %uint %1 UMax %66 %67
+         %69 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_0 %int_7
+               OpStore %69 %68
+         %70 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_1
+         %71 = OpLoad %uint %70
+         %74 = OpULessThan %bool %71 %uint_14
+               OpSelectionMerge %76 None
+               OpBranchConditional %74 %75 %76
+         %75 = OpLabel
+         %77 = OpLoad %uint %level
+         %78 = OpAccessChain %_ptr_IncomingRayPayloadKHR_uint %payload %int_1
+               OpStore %78 %77
+         %82 = OpLoad %79 %g_tlas
+         %88 = OpLoad %v3float %gl_WorldRayOriginEXT
+         %91 = OpLoad %v3float %gl_WorldRayDirectionEXT
+               OpTraceRayKHR %82 %uint_0 %uint_255 %uint_0 %uint_1 %uint_0 %88 %float_0_00100000005 %91 %float_100 %payload
+               OpBranch %76
+         %76 = OpLabel
+               OpReturn
+               OpFunctionEnd

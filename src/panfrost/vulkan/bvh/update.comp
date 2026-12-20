@@ -1,0 +1,330 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 更新一遍：一个调用者重建一个叶结点，再沿父链接自底向上重算内部结点的包围盒。
+ * 拓扑不变：叶结点的位置与父链接都不改，只改叶结点里的坐标、程序化图元的包围盒，
+ * 以及内部结点各儿子的包围盒。
+ *
+ * 结构照 RADV 的 mesa:src/amd/vulkan/bvh/update.comp 与 update.h 的 GFX10 一支移植：
+ * 父链接每 64 字节 BVH 一个 32 位号、紧挨 bvh_offset 之前（encode.comp 的 set_parent
+ * 写它），内部结点的就绪计数放在更新草稿区（布局见 pan_build_interface.h）。与参考
+ * 不同处：
+ *   - 没有 GFX12 一路（RADV 的 update_gfx12_args 从草稿区读每个几何的输入与每个内部
+ *     结点的包围盒、按批次重建叶结点）；本驱动从推常量取几何，父结点的包围盒从目标
+ *     结点已写好的儿子包围盒重算；
+ *   - 叶结点的结点号按几何类型取结点类型。参考固定用 0（三角形），而 AABB 叶结点的
+ *     结点类型是 7（见 encode.comp 的 ir_type_to_bvh_type），固定 0 会在父结点的四个
+ *     儿子里找不到这个叶结点，把它的包围盒写进错的儿子；
+ *   - 参考的派发由 RADV 的不对齐派发按 PARTIAL_TG_EN 屏蔽多余调用者；本驱动的派发
+ *     只能派整工作组，多出的调用者按每几何的图元数判越界后直接返回（见 main）；
+ *   - RADV 的三角形与 AABB 编码函数放在 encode.h 供编码与更新两份着色器共用；本驱动
+ *     的每份着色器是独立源文件、各生成一个 *.spv.h，因此下面重复一份与 encode.comp
+ *     的 pan_encode_triangle、pan_encode_aabb 相同的代码，改动时两处保持一致。
+ *
+ * 公共运行时只在底层结构的更新模式里走这一遍（src/vulkan/runtime/vk_acceleration_
+ * structure.c 只对 BOTTOM_LEVEL 结构把 internal_type 置为 UPDATE），顶层结构的更新
+ * 按重建处理，所以实例叶结点走不到这里；参考同样只在三角形与 AABB 之间分支。
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_bvh.h"
+#include "pan_build_interface.h"
+
+layout(push_constant) uniform CONSTS {
+   update_args args;
+};
+
+/* 读父链接。结点号除以 8 得结点偏移（结点号的低位是类型），偏移除以 64 得父链接的
+ * 下标，再往前一个 32 位；与 encode.comp 的 set_parent 是同一个公式的读法。 */
+uint32_t
+pan_parent_node(VOID_REF bvh, uint32_t node)
+{
+   uint64_t addr = bvh - node / 8 * 4 - 4;
+   return DEREF(REF(uint32_t)(addr));
+}
+
+/* 按几何号从 OMM 链接输入表取这一份几何的项，按三角形序号读 OMM 下标。更新遍的
+ * 三角形序号是几何内的序号（派发按几何分次，调用者号从 0 起）。只有该格式的最大
+ * 四个无符号值（u8 0xFC～0xFF、u16 0xFFFC～0xFFFF、u32 0xFFFFFFFC～0xFFFFFFFF）
+ * 是 VkOpacityMicromapSpecialIndexKHR 的特殊下标，映射到 32 位的 -1～-4 原样返回；
+ * 其余（包括 0x80、0x8000、0x80000000）是普通下标，加 baseTriangle。与
+ * encode.comp 的同一函数逐句相同。 */
+uint32_t
+pan_omm_index(VOID_REF inputs, uint32_t geometry, uint32_t triangle)
+{
+   REF(pan_accel_struct_omm_input) omm_input = REF(pan_accel_struct_omm_input)(
+      OFFSET(inputs, geometry * SIZEOF(pan_accel_struct_omm_input)));
+   uint32_t format = DEREF(omm_input).index_format;
+   uint32_t raw;
+
+   if (format == PAN_OMM_INDEX_NONE) {
+      raw = triangle;
+   } else {
+      uint64_t addr = DEREF(omm_input).index_buffer +
+                      uint64_t(triangle) * DEREF(omm_input).index_stride;
+
+      if (format == PAN_OMM_INDEX_U8)
+         raw = uint32_t(DEREF(REF(uint8_t)(addr)));
+      else if (format == PAN_OMM_INDEX_U16)
+         raw = uint32_t(DEREF(REF(uint16_t)(addr)));
+      else
+         raw = DEREF(REF(uint32_t)(addr));
+   }
+
+   uint32_t special_max;
+   if (format == PAN_OMM_INDEX_U8)
+      special_max = 0xffu;
+   else if (format == PAN_OMM_INDEX_U16)
+      special_max = 0xffffu;
+   else if (format == PAN_OMM_INDEX_U32)
+      special_max = 0xffffffffu;
+   else
+      special_max = 0;
+
+   if (special_max != 0 && raw >= special_max - 3u)
+      return 0xffffffffu - (special_max - raw);
+
+   return raw + DEREF(omm_input).base_triangle;
+}
+
+/* 重建一个三角形叶结点，返回它的包围盒。坐标经物体的变换（有的话），几何号与
+ * 不透明标志取公共运行时填的 geometry_id。reserved[0] 与 reserved[1] 是 OMM 的两个
+ * 字（bvh/pan_bvh.h 的 struct pan_bvh_triangle_node），按构建条件分三种处理，与
+ * panvk_acceleration_structure.h 的 panvk_as_get_update_omm_plan 逐项对应：
+ *   - 带 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_OPACITY_MICROMAP_UPDATE_BIT_EXT 时
+ *     按新的 OMM 链接输入重写；没有几何带链接时（推常量的表地址为 0）写 0，遍历
+ *     因此不会按源结构里残留的下标去读一张已经没有的链接表；
+ *   - 不带这一位、异地更新时，目标叶结点区不从源拷，两个字要从源结构的同一叶结点
+ *     带过来：遍历读它们，留着不定值会让它按不存在的下标去读链接表；
+ *   - 不带这一位、原地更新时源与目标是同一份内存，两个字已经在位，一个也不读不写。
+ *     这一次内存往返会与同一个结点的写抢次序（两条读与随后的写同址，编译时不能
+ *     提前写），没有 OMM 的几何不该付它。 */
+void
+pan_build_triangle(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr,
+                   vk_bvh_geometry_data geom_data, uint32_t global_id)
+{
+   triangle_indices indices =
+      load_indices(geom_data.indices, geom_data.index_format, global_id);
+   triangle_vertices vertices =
+      load_vertices(geom_data.data, indices, geom_data.vertex_format, geom_data.stride);
+
+   if (geom_data.transform != NULL) {
+      mat4 transform = mat4(1.0);
+
+      for (uint32_t col = 0; col < 4; col++)
+         for (uint32_t row = 0; row < 3; row++)
+            transform[col][row] = DEREF(INDEX(float, geom_data.transform, col + row * 4));
+
+      for (uint32_t i = 0; i < 3; i++)
+         vertices.vertex[i] = transform * vertices.vertex[i];
+   }
+
+   vk_ir_triangle_node node;
+
+   bounds.min = vec3(INFINITY);
+   bounds.max = vec3(-INFINITY);
+
+   for (uint32_t coord = 0; coord < 3; coord++) {
+      for (uint32_t comp = 0; comp < 3; comp++) {
+         node.coords[coord][comp] = vertices.vertex[coord][comp];
+         bounds.min[comp] = min(bounds.min[comp], vertices.vertex[coord][comp]);
+         bounds.max[comp] = max(bounds.max[comp], vertices.vertex[coord][comp]);
+      }
+   }
+
+   node.triangle_id = global_id;
+   node.geometry_id_and_flags = geom_data.geometry_id;
+
+   /* 叶结点的编码，同 encode.comp 的 pan_encode_triangle。 */
+   REF(pan_bvh_triangle_node) dst = REF(pan_bvh_triangle_node)(dst_ptr);
+
+   uint32_t barycentrics_control = 9;
+   if (VK_BUILD_FLAG(VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)) {
+      bool opaque = (node.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
+      barycentrics_control |= (opaque ? 128 : 0);
+   }
+
+   DEREF(dst).coords = node.coords;
+   DEREF(dst).triangle_id = node.triangle_id;
+   DEREF(dst).geometry_id_and_flags = node.geometry_id_and_flags;
+   DEREF(dst).id = barycentrics_control;
+
+   if (VK_BUILD_FLAG(PAN_BUILD_FLAG_UPDATE_OMM)) {
+      /* 没有几何带 OMM 链接时推常量里的表地址是 0（panvk_as_get_update_omm_plan 的
+       * write_inputs），没有表可读，这份几何按不带链接处理：两个字都写 0。 */
+      uint32_t geometry = geom_data.geometry_id & 0x0fffffffu;
+      bool linked = false;
+
+      if (args.omm_inputs != 0) {
+         REF(pan_accel_struct_omm_input) omm_input = REF(pan_accel_struct_omm_input)(
+            OFFSET(args.omm_inputs, geometry * SIZEOF(pan_accel_struct_omm_input)));
+
+         linked = (DEREF(omm_input).flags & PAN_OMM_INPUT_LINKED) != 0;
+      }
+
+      DEREF(dst).reserved[0] =
+         linked ? pan_omm_index(args.omm_inputs, geometry, global_id) : 0;
+      DEREF(dst).reserved[1] = linked ? 1 : 0;
+   } else if (!VK_BUILD_FLAG(PAN_BUILD_FLAG_UPDATE_IN_PLACE)) {
+      /* 异地更新的叶结点区不从源拷，两个字要从源结构的同一个叶结点偏移带过来。
+       * 原地更新时源与目标是同一份内存，这里一个字也不读写。 */
+      REF(pan_bvh_triangle_node) src = REF(pan_bvh_triangle_node)(src_ptr);
+
+      DEREF(dst).reserved[0] = DEREF(src).reserved[0];
+      DEREF(dst).reserved[1] = DEREF(src).reserved[1];
+   }
+}
+
+/* 重建一个程序化图元的叶结点，返回它的包围盒。输入是两点的六个坐标，按点 0 的
+ * 三个分量作最小、点 1 的三个分量作最大，与公共运行时填 AABB 的顺序一致。 */
+void
+pan_build_aabb(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_t geometry_id,
+               uint32_t global_id)
+{
+   for (uint32_t vec = 0; vec < 2; vec++)
+      for (uint32_t comp = 0; comp < 3; comp++) {
+         float coord = DEREF(INDEX(float, src_ptr, comp + vec * 3));
+
+         if (vec == 0)
+            bounds.min[comp] = coord;
+         else
+            bounds.max[comp] = coord;
+      }
+
+   /* 叶结点的编码，同 encode.comp 的 pan_encode_aabb。 */
+   REF(pan_bvh_aabb_node) dst = REF(pan_bvh_aabb_node)(dst_ptr);
+
+   DEREF(dst).primitive_id = global_id;
+   DEREF(dst).geometry_id_and_flags = geometry_id;
+}
+
+void
+main(void)
+{
+   /* 派发按几何分次，大小是该几何的图元数，向上取整到工作组的倍数：本驱动没有
+    * RADV 用来屏蔽多余调用者的 PARTIAL_TG_EN，工作组必须整个派发（见
+    * pan_build_interface.h 的 update_args），多出的调用者没有对应的图元，直接返回。
+    * 不判越界时会以不存在的图元号重建叶结点，越过叶结点区写结构之外，并读到应用
+    * 缓冲之外。 */
+   if (gl_GlobalInvocationID.x >= args.primitive_count)
+      return;
+
+   uint32_t bvh_offset = DEREF(args.src).bvh_offset;
+
+   VOID_REF src_bvh = OFFSET(args.src, bvh_offset);
+   VOID_REF dst_bvh = OFFSET(args.dst, bvh_offset);
+
+   uint32_t leaf_node_size;
+   uint32_t leaf_node_type;
+   if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      leaf_node_size = SIZEOF(pan_bvh_triangle_node);
+      leaf_node_type = pan_bvh_node_triangle;
+   } else if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+      leaf_node_size = SIZEOF(pan_bvh_aabb_node);
+      leaf_node_type = pan_bvh_node_aabb;
+   } else {
+      leaf_node_size = SIZEOF(pan_bvh_instance_node);
+      leaf_node_type = pan_bvh_node_instance;
+   }
+
+   uint32_t leaf_node_id = args.geom_data.first_id + gl_GlobalInvocationID.x;
+   uint32_t first_leaf_offset =
+      PAN_BVH_ID_TO_OFFSET(PAN_BVH_ROOT_NODE) + SIZEOF(pan_bvh_box32_node);
+
+   uint32_t dst_offset = leaf_node_id * leaf_node_size + first_leaf_offset;
+   VOID_REF dst_ptr = OFFSET(dst_bvh, dst_offset);
+   uint32_t src_offset = gl_GlobalInvocationID.x * args.geom_data.stride;
+
+   vk_aabb bounds = vk_aabb(vec3(0.0f), vec3(0.0f));
+   if (args.geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      pan_build_triangle(bounds, OFFSET(src_bvh, dst_offset), dst_ptr,
+                         args.geom_data, gl_GlobalInvocationID.x);
+   } else {
+      VOID_REF src_ptr = OFFSET(args.geom_data.data, src_offset);
+      pan_build_aabb(bounds, src_ptr, dst_ptr, args.geom_data.geometry_id,
+                     gl_GlobalInvocationID.x);
+   }
+
+   /* 父链接按源结构的结点号走：原地更新时源与目标是同一份内存，结点的位置不变；
+    * 异地更新时目标结构在更新前已把头部与父链接从源拷过一份。 */
+   uint32_t node_id = PAN_BVH_PACK_NODE_ID(dst_offset, leaf_node_type);
+   uint32_t parent_id = pan_parent_node(src_bvh, node_id);
+   uint32_t internal_nodes_offset = first_leaf_offset + args.leaf_node_count * leaf_node_size;
+
+   /* 父链接读到 PAN_BVH_INVALID_NODE 表示已到顶：根结点的父链接在编码时写成无效号
+    * （encode.comp 的 set_parent），循环在这里结束。父结点里无效的儿子
+    * （PAN_BVH_INVALID_NODE）只用于数有效儿子的个数，不参与包围盒的合并。 */
+   while (parent_id != PAN_BVH_INVALID_NODE) {
+      uint32_t offset = PAN_BVH_ID_TO_OFFSET(parent_id);
+
+      /* 内部结点从叶结点之后按 128 字节顺序排；根结点单独在 bvh_offset 处，下标 0。 */
+      uint32_t parent_index = (offset - internal_nodes_offset) / SIZEOF(pan_bvh_box32_node) + 1;
+      if (parent_id == PAN_BVH_ROOT_NODE)
+         parent_index = 0;
+
+      REF(pan_bvh_box32_node) src_node = REF(pan_bvh_box32_node)(OFFSET(src_bvh, offset));
+      REF(pan_bvh_box32_node) dst_node = REF(pan_bvh_box32_node)(OFFSET(dst_bvh, offset));
+      uint32_t children[4];
+      for (uint32_t i = 0; i < 4; ++i)
+         children[i] = DEREF(src_node).children[i];
+
+      uint32_t child_index = 0;
+      if (node_id == children[1])
+         child_index = 1;
+      if (node_id == children[2])
+         child_index = 2;
+      if (node_id == children[3])
+         child_index = 3;
+
+      DEREF(dst_node).coords[child_index] = bounds;
+
+      /* 让别的调用者写下的儿子包围盒可见。 */
+      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                       gl_SemanticsMakeVisible);
+
+      uint32_t valid_child_count = 0;
+      for (uint32_t i = 0; i < 4; ++valid_child_count, ++i)
+         if (children[i] == PAN_BVH_INVALID_NODE)
+            break;
+
+      /* 就绪计数到齐的那个路径处理父结点，其余路径到此结束。原子读回旧值，最后一个
+       * 儿子的旧值等于儿子数减一。 */
+      uint32_t ready_child_count = atomicAdd(
+         DEREF(INDEX(uint32_t, args.internal_ready_count, parent_index)), 1, gl_ScopeDevice,
+         gl_StorageSemanticsBuffer,
+         gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+      if (ready_child_count != valid_child_count - 1)
+         break;
+
+      /* 异地更新时目标结点的儿子与剔除标志还没有内容，由最后到达的这条路径从源写回；
+       * 原地更新时两边是同一份内存，不必重写。 */
+      if (!VK_BUILD_FLAG(PAN_BUILD_FLAG_UPDATE_IN_PLACE)) {
+         for (uint32_t i = 0; i < 4; ++i)
+            DEREF(dst_node).children[i] = children[i];
+         if (VK_BUILD_FLAG(VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS))
+            DEREF(dst_node).flags = DEREF(src_node).flags;
+      }
+
+      bounds = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+      for (uint32_t i = 0; i < valid_child_count; ++i) {
+         vk_aabb child_bounds = DEREF(dst_node).coords[i];
+         bounds.min = min(bounds.min, child_bounds.min);
+         bounds.max = max(bounds.max, child_bounds.max);
+      }
+
+      if (parent_id == PAN_BVH_ROOT_NODE)
+         DEREF(args.dst).aabb = bounds;
+
+      node_id = parent_id;
+      parent_id = pan_parent_node(src_bvh, node_id);
+   }
+}

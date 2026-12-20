@@ -1,0 +1,69 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 微贴图的构建一遍：每项一个调用者，读应用的逐项描述与输入数据，按"细分级 ×
+ * 格式"的组计数器原子分配组内位置，把数据拷进目标的组内位置，再写回新的逐项描述。
+ * 头部与各组起点由 C 一侧算好写好，这里只写描述数组与数据区（见 bvh/pan_omm.h）。
+ *
+ * 组计数在草稿区，C 一侧在派发之前用一次按地址填充清零（填充自带一条计算之间的
+ * 屏障）。描述数组按项号写、数据区按组计数器分配，两者互不重叠，同一调用者先写
+ * 数据后写描述，不需要另加同步。
+ *
+ * 数据按字节拷贝：应用给的 dataOffset 只保证字节对齐，不能按 4 或 16 字节搬。
+ * 本驱动的测试与探针用的细分级都不大，没有做按细分级的快速路径（设计"不做"表）。
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_omm.h"
+
+layout(push_constant) uniform CONSTS {
+   pan_omm_build_args args;
+};
+
+void
+main(void)
+{
+   uint32_t index = gl_GlobalInvocationID.x;
+
+   if (index >= args.triangle_count)
+      return;
+
+   REF(pan_omm_triangle) src_desc = REF(pan_omm_triangle)(
+      args.triangle_array + uint64_t(index) * uint64_t(args.triangle_stride));
+
+   uint32_t level = uint32_t(DEREF(src_desc).subdivision_level);
+   uint32_t format = uint32_t(DEREF(src_desc).format);
+   uint32_t group = pan_omm_group_index(level, format);
+
+   /* 合法应用的两项都在范围里；越界的取值按两态 0 级处理，避免移位越界。 */
+   if (group >= PAN_OMM_GROUP_COUNT) {
+      group = 0;
+      level = 0;
+      format = PAN_OMM_FORMAT_2_STATE;
+   }
+
+   uint32_t item_size = pan_omm_item_size(level, format);
+   uint32_t slot = atomicAdd(
+      DEREF(REF(uint32_t)(args.counters + uint64_t(group) * 4u)), 1u);
+   uint64_t dst_offset = args.group_base[group] + uint64_t(slot) * item_size;
+   uint64_t src_offset = uint64_t(DEREF(src_desc).data_offset);
+
+   for (uint32_t i = 0; i < item_size; i++) {
+      DEREF(REF(uint8_t)(args.dst_data + dst_offset + uint64_t(i))) =
+         DEREF(REF(uint8_t)(args.data_in + src_offset + uint64_t(i)));
+   }
+
+   REF(pan_omm_triangle) dst_desc = REF(pan_omm_triangle)(
+      args.dst_desc + uint64_t(index) * SIZEOF(pan_omm_triangle));
+
+   DEREF(dst_desc).data_offset = uint32_t(dst_offset);
+   DEREF(dst_desc).subdivision_level = uint16_t(level);
+   DEREF(dst_desc).format = uint16_t(format);
+}

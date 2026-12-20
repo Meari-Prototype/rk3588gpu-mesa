@@ -1,0 +1,103 @@
+; Copyright (c) 2018 The Khronos Group Inc.
+; SPDX-License-Identifier: Apache-2.0
+
+; 只带剔除距离的流输出的离线用例：CTS 用例 dEQP-VK.transform_feedback.simple.xfb_culldistance_1_*
+; 的顶点着色器。开发板只留了 xfb_clip_and_cull_1_131072 一条的日志，这一份按一致性测试的生成
+; 规则写出（vktTransformFeedbackSimpleTests.cpp 的 initPrograms 里 xfbBuiltinPipeline 一段，
+; 带点大小时剔除距离 7 个），用 glslangValidator 编译后去掉调试名（一致性测试的 SPIR-V 不带
+; OpName）。GLSL 源码：
+;
+;   #version 450
+;   layout(xfb_buffer = 0, xfb_offset = 0) out gl_PerVertex
+;   {
+;   float gl_CullDistance[7];
+;   float gl_PointSize;
+;   };
+;   void main(void)
+;   {
+;   gl_PointSize = 1.0;
+;   for (int i=0; i<7; i++) gl_CullDistance[i] = float(8 * gl_VertexIndex + i) / 32768.0f;
+;   }
+;
+; 每个顶点捕获 32 字节：剔除距离 7 个在偏移 0～24，点大小在 28。
+;
+; 生成（Vulkan SDK 1.4.363.0）：
+;   glslangValidator -V --target-env vulkan1.0 -o named.spv xfb_culldistance_7.vert
+;   spirv-dis --raw-id named.spv，删去 OpName、OpMemberName 与 OpSource 各行，即本文件
+; 汇编（在 poly_shaders 目录下执行）：
+;   spirv-as --target-env vulkan1.0 xfb_culldistance_7.spvasm -o xfb_culldistance_7.spv
+;   python ../../../../../../../tests/tools/spv2h.py xfb_culldistance_7.spv xfb_culldistance_7_spv.h xfb_culldistance_7_spv
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 44
+; Schema: 0
+               OpCapability Shader
+               OpCapability CullDistance
+               OpCapability TransformFeedback
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %4 "main" %12 %33
+               OpExecutionMode %4 Xfb
+               OpDecorate %10 Block
+               OpMemberDecorate %10 0 BuiltIn PointSize
+               OpMemberDecorate %10 0 Offset 28
+               OpMemberDecorate %10 1 BuiltIn CullDistance
+               OpMemberDecorate %10 1 Offset 0
+               OpDecorate %12 XfbBuffer 0
+               OpDecorate %12 XfbStride 32
+               OpDecorate %33 BuiltIn VertexIndex
+          %2 = OpTypeVoid
+          %3 = OpTypeFunction %2
+          %6 = OpTypeFloat 32
+          %7 = OpTypeInt 32 0
+          %8 = OpConstant %7 7
+          %9 = OpTypeArray %6 %8
+         %10 = OpTypeStruct %6 %9
+         %11 = OpTypePointer Output %10
+         %12 = OpVariable %11 Output
+         %13 = OpTypeInt 32 1
+         %14 = OpConstant %13 0
+         %15 = OpConstant %6 1
+         %16 = OpTypePointer Output %6
+         %18 = OpTypePointer Function %13
+         %26 = OpConstant %13 7
+         %27 = OpTypeBool
+         %29 = OpConstant %13 1
+         %31 = OpConstant %13 8
+         %32 = OpTypePointer Input %13
+         %33 = OpVariable %32 Input
+         %39 = OpConstant %6 32768
+          %4 = OpFunction %2 None %3
+          %5 = OpLabel
+         %19 = OpVariable %18 Function
+         %17 = OpAccessChain %16 %12 %14
+               OpStore %17 %15
+               OpStore %19 %14
+               OpBranch %20
+         %20 = OpLabel
+               OpLoopMerge %22 %23 None
+               OpBranch %24
+         %24 = OpLabel
+         %25 = OpLoad %13 %19
+         %28 = OpSLessThan %27 %25 %26
+               OpBranchConditional %28 %21 %22
+         %21 = OpLabel
+         %30 = OpLoad %13 %19
+         %34 = OpLoad %13 %33
+         %35 = OpIMul %13 %31 %34
+         %36 = OpLoad %13 %19
+         %37 = OpIAdd %13 %35 %36
+         %38 = OpConvertSToF %6 %37
+         %40 = OpFDiv %6 %38 %39
+         %41 = OpAccessChain %16 %12 %29 %30
+               OpStore %41 %40
+               OpBranch %23
+         %23 = OpLabel
+         %42 = OpLoad %13 %19
+         %43 = OpIAdd %13 %42 %29
+               OpStore %19 %43
+               OpBranch %20
+         %22 = OpLabel
+               OpReturn
+               OpFunctionEnd

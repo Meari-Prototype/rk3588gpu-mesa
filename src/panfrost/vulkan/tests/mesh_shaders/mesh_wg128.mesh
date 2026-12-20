@@ -1,0 +1,53 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：工作组 128、共享数组与工作组屏障。
+ *
+ * 用例 F：128 个顶点、64 个三角；每顶点写 gl_Position 与 location 0 的 vec4，
+ * 每图元写 location 2 的 vec4。location 0 的输出经共享数组换一轮（写自己那一
+ * 项、barrier()、读下一项），另读 gl_WorkGroupID、gl_GlobalInvocationID 与
+ * gl_NumWorkGroups：降低之后工作组号要按应用的网格还原、全局调用号由还原出的
+ * 工作组号算出，屏障要含全局内存的模式，首尾各加一条工作组屏障。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_wg128.spv mesh_wg128.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_wg128.spv mesh_wg128_spv.h mesh_wg128_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 128) in;
+layout(triangles, max_vertices = 128, max_primitives = 64) out;
+
+layout(location = 0) out vec4 v_data[];
+layout(location = 2) perprimitiveEXT out vec4 v_prim[];
+
+shared vec4 exchange[128];
+
+void main()
+{
+   SetMeshOutputsEXT(128, 64);
+
+   const uint local = gl_LocalInvocationIndex;
+
+   exchange[local] = vec4(gl_WorkGroupID, 1.0);
+   barrier();
+
+   v_data[local] = exchange[(local + 1u) % 128u] +
+                   vec4(float(gl_GlobalInvocationID.x),
+                        float(gl_NumWorkGroups.y), 0.0, 0.0);
+
+   for (uint i = 0; i < 128; i++) {
+      gl_MeshVerticesEXT[i].gl_Position =
+         vec4(float(i) / 128.0, 0.0, 0.0, 1.0);
+   }
+
+   for (uint p = 0; p < 64; p++) {
+      gl_PrimitiveTriangleIndicesEXT[p] = uvec3(0, 1, 2);
+      v_prim[p] = vec4(float(p), 0.0, 0.0, 1.0);
+   }
+}

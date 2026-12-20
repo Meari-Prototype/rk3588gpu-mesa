@@ -1,0 +1,37 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：点输出、每顶点写点大小。
+ *
+ * 用例 D：16 个顶点、16 个点；每顶点写 gl_Position、gl_PointSize 与 location 0
+ * 的 vec4，每图元只写一个顶点的索引数组。每顶点槽的次序应为 POS、PSIZ、VAR0。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_points.spv mesh_points.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_points.spv mesh_points_spv.h mesh_points_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 16) in;
+layout(points, max_vertices = 16, max_primitives = 16) out;
+
+layout(location = 0) out vec4 v_color[];
+
+void main()
+{
+   SetMeshOutputsEXT(16, 16);
+
+   for (uint i = 0; i < 16; i++) {
+      gl_MeshVerticesEXT[i].gl_Position =
+         vec4(float(i) / 16.0, 0.0, 0.0, 1.0);
+      gl_MeshVerticesEXT[i].gl_PointSize = 1.0;
+      v_color[i] = vec4(float(i), 0.0, 0.0, 1.0);
+
+      gl_PrimitivePointIndicesEXT[i] = i;
+   }
+}

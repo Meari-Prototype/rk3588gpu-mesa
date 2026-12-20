@@ -6,11 +6,13 @@
 
 #include <assert.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
 
 #include "util/mesa-sha1.h"
+#include "vk_acceleration_structure.h"
 #include "vk_alloc.h"
 #include "vk_descriptor_update_template.h"
 #include "vk_descriptors.h"
@@ -24,6 +26,7 @@
 
 #include "panvk_buffer.h"
 #include "panvk_buffer_view.h"
+#include "panvk_descriptor_calc.h"
 #include "panvk_descriptor_set.h"
 #include "panvk_descriptor_set_layout.h"
 #include "panvk_device.h"
@@ -268,6 +271,26 @@ write_buffer_view_desc(struct panvk_descriptor_set *set,
 }
 
 static void
+write_accel_desc(struct panvk_descriptor_set *set,
+                 VkAccelerationStructureKHR accel_struct, uint32_t binding,
+                 uint32_t elem)
+{
+   /* 加速结构描述符 32 字节，只有前 8 个字节存放加速结构头部的 GPU 地址，
+    * 其余为 0。空句柄写全 0，着色器读到的地址是 0，软件遍历按地址 0 判未命中。 */
+   struct {
+      uint64_t address;
+      uint32_t zero[6];
+   } desc = {0};
+
+   if (accel_struct != VK_NULL_HANDLE) {
+      VK_FROM_HANDLE(vk_acceleration_structure, accel, accel_struct);
+      desc.address = vk_acceleration_structure_get_va(accel);
+   }
+
+   write_desc(set, binding, elem, &desc, NO_SUBDESC);
+}
+
+static void
 write_iub(struct panvk_descriptor_set *set, uint32_t binding,
           uint32_t dst_offset, uint32_t count, const void *data)
 {
@@ -330,7 +353,7 @@ panvk_init_pool_memory(struct panvk_device *device,
 {
    if (!(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT)) {
       uint32_t bo_flags =
-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP);
+         panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP);
       VkResult result = panvk_priv_bo_create(device, pool_size, bo_flags,
                                              VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
                                              &pool->desc_bo);
@@ -363,6 +386,23 @@ panvk_per_arch(CreateDescriptorPool)(
 {
    VK_FROM_HANDLE(panvk_device, device, _device);
 
+   struct panvk_descriptor_pool_capacity capacity;
+   if (!panvk_descriptor_pool_calc_capacity(
+          pCreateInfo->maxSets, pCreateInfo->pPoolSizes,
+          pCreateInfo->poolSizeCount, PANVK_DESCRIPTOR_SIZE,
+          PANVK_MAX_PLANES + PANVK_MAX_DESCS_PER_SAMPLER, &capacity)) {
+      /* 容量公式溢出时不能截断后分配一个小池。内存类型与正常初始化失败
+       * 保持一致：普通池报设备内存不足，host-only 池报主机内存不足。 */
+      const VkResult error =
+         pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_HOST_ONLY_BIT_EXT
+            ? VK_ERROR_OUT_OF_HOST_MEMORY
+            : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      return panvk_errorf(device, error,
+                          "Descriptor pool capacity overflows 64 bits "
+                          "(maxSets=%u, poolSizeCount=%u)",
+                          pCreateInfo->maxSets, pCreateInfo->poolSizeCount);
+   }
+
    VK_MULTIALLOC(ma);
    VK_MULTIALLOC_DECL(&ma, struct panvk_descriptor_pool, pool, 1);
    VK_MULTIALLOC_DECL(&ma, BITSET_WORD, free_sets,
@@ -374,32 +414,15 @@ panvk_per_arch(CreateDescriptorPool)(
                               VK_OBJECT_TYPE_DESCRIPTOR_POOL))
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   uint32_t desc_count = 0;
-   for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
-      if (!vk_descriptor_type_is_dynamic(pCreateInfo->pPoolSizes[i].type)) {
-         const struct panvk_descriptor_set_binding_layout layout = {
-            .type = pCreateInfo->pPoolSizes[i].type,
-            .textures_per_desc = PANVK_MAX_PLANES,
-            .samplers_per_desc = PANVK_MAX_DESCS_PER_SAMPLER,
-         };
-         desc_count += panvk_get_desc_stride(&layout) *
-                       pCreateInfo->pPoolSizes[i].descriptorCount;
-      }
-   }
-
    /* initialize to all ones to indicate all sets are free */
    BITSET_SET_COUNT(free_sets, 0, pCreateInfo->maxSets);
    pool->free_sets = free_sets;
    pool->sets = sets;
    pool->max_sets = pCreateInfo->maxSets;
 
-   if (desc_count) {
-      /* adjust desc_count to account for 1 dummy sampler per descriptor set */
-      desc_count += pool->max_sets;
-
-      uint64_t pool_size = desc_count * PANVK_DESCRIPTOR_SIZE;
+   if (capacity.desc_count) {
       VkResult result = panvk_init_pool_memory(device, pool, pCreateInfo,
-                                               pool_size, pAllocator);
+                                               capacity.size, pAllocator);
       if (result != VK_SUCCESS) {
          panvk_destroy_descriptor_pool(device, pAllocator, pool);
          return result;
@@ -532,11 +555,31 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
       }
    }
 
-   uint64_t descs_size = num_descs * PANVK_DESCRIPTOR_SIZE;
+   uint64_t descs_size = (uint64_t)num_descs * PANVK_DESCRIPTOR_SIZE;
    uint32_t first_free_set =
       __bitset_ffs(pool->free_sets, BITSET_WORDS(pool->max_sets));
-   if (first_free_set == 0 || pool->desc_heap.free_size < descs_size)
-      return panvk_error(pool, VK_ERROR_OUT_OF_POOL_MEMORY);
+   if (first_free_set == 0) {
+      return panvk_errorf(
+         pool, VK_ERROR_OUT_OF_POOL_MEMORY,
+         "Descriptor pool has no free set (pool=%p, maxSets=%u, first_free_set=%u, "
+         "free_size=%" PRIu64 ", descs_size=%" PRIu64
+         ", layout_binding_count=%u, layout_desc_count=%u, variable_count=%u)",
+         (void *)pool, pool->max_sets, first_free_set,
+         pool->desc_heap.free_size, descs_size, layout->binding_count,
+         layout->desc_count, variable_count);
+   }
+
+   if (pool->desc_heap.free_size < descs_size) {
+      return panvk_errorf(
+         pool, VK_ERROR_OUT_OF_POOL_MEMORY,
+         "Descriptor pool has insufficient free descriptor space "
+         "(pool=%p, maxSets=%u, first_free_set=%u, free_size=%" PRIu64
+         ", descs_size=%" PRIu64
+         ", layout_binding_count=%u, layout_desc_count=%u, variable_count=%u)",
+         (void *)pool, pool->max_sets, first_free_set,
+         pool->desc_heap.free_size, descs_size, layout->binding_count,
+         layout->desc_count, variable_count);
+   }
 
    uint64_t descs_dev_addr = 0;
    if (num_descs) {
@@ -722,6 +765,19 @@ panvk_per_arch(descriptor_set_write)(struct panvk_descriptor_set *set,
       }
       break;
 
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
+      const VkWriteDescriptorSetAccelerationStructureKHR *accel_info =
+         vk_find_struct_const(write->pNext,
+                              WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
+
+      assert(accel_info != NULL);
+      for (uint32_t j = 0; j < write->descriptorCount; j++) {
+         write_accel_desc(set, accel_info->pAccelerationStructures[j],
+                          write->dstBinding, write->dstArrayElement + j);
+      }
+      break;
+   }
+
    default:
       UNREACHABLE("Unsupported descriptor type");
    }
@@ -753,6 +809,7 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
    case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
    case VK_DESCRIPTOR_TYPE_MUTABLE_EXT:
       for (uint32_t i = 0; i < copy->descriptorCount; i++) {
          const void *src = get_desc_slot_ptr(src_set, copy->srcBinding,
@@ -901,6 +958,16 @@ panvk_per_arch(descriptor_set_write_template)(
 
             write_dynamic_buffer_desc(set, info, entry->binding,
                                       entry->array_element + j);
+         }
+         break;
+
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         for (uint32_t j = 0; j < entry->array_count; j++) {
+            const VkAccelerationStructureKHR *accel_struct =
+               data + entry->offset + j * entry->stride;
+
+            write_accel_desc(set, *accel_struct, entry->binding,
+                             entry->array_element + j);
          }
          break;
 

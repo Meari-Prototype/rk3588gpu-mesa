@@ -1,0 +1,130 @@
+; Copyright © 2026 Meari
+; SPDX-License-Identifier: MIT
+
+; 裁剪距离 2 个加剔除距离 6 个的流输出的离线用例。个数不取自一致性测试：选这一组是因为
+; 合并后的距离数组里剔除距离从第 2 个分量起、跨过槽边界，换回独立的剔除槽时流输出表的一项
+; 要拆成两项。用 glslangValidator 编译后去掉调试名。GLSL 源码：
+;
+;   #version 450
+;   layout(xfb_buffer = 0, xfb_offset = 0) out gl_PerVertex
+;   {
+;   float gl_ClipDistance[2];
+;   float gl_CullDistance[6];
+;   };
+;   void main(void)
+;   {
+;   for (int i=0; i<2; i++) gl_ClipDistance[i] = float(8 * gl_VertexIndex + i) / 32768.0f;
+;   for (int i=0; i<6; i++) gl_CullDistance[i] = float(8 * gl_VertexIndex + 2 + i) / 32768.0f;
+;   }
+;
+; 每个顶点捕获 32 字节：裁剪距离 2 个在偏移 0、4，剔除距离 6 个在偏移 8～28。
+;
+; 生成（Vulkan SDK 1.4.363.0）：
+;   glslangValidator -V --target-env vulkan1.0 -o named.spv xfb_clip_2_cull_6.vert
+;   spirv-dis --raw-id named.spv，删去 OpName、OpMemberName 与 OpSource 各行，即本文件
+; 汇编（在 poly_shaders 目录下执行）：
+;   spirv-as --target-env vulkan1.0 xfb_clip_2_cull_6.spvasm -o xfb_clip_2_cull_6.spv
+;   python ../../../../../../../tests/tools/spv2h.py xfb_clip_2_cull_6.spv xfb_clip_2_cull_6_spv.h xfb_clip_2_cull_6_spv
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 64
+; Schema: 0
+               OpCapability Shader
+               OpCapability ClipDistance
+               OpCapability CullDistance
+               OpCapability TransformFeedback
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %4 "main" %27 %31
+               OpExecutionMode %4 Xfb
+               OpDecorate %25 Block
+               OpMemberDecorate %25 0 BuiltIn ClipDistance
+               OpMemberDecorate %25 0 Offset 0
+               OpMemberDecorate %25 1 BuiltIn CullDistance
+               OpMemberDecorate %25 1 Offset 8
+               OpDecorate %27 XfbBuffer 0
+               OpDecorate %27 XfbStride 32
+               OpDecorate %31 BuiltIn VertexIndex
+          %2 = OpTypeVoid
+          %3 = OpTypeFunction %2
+          %6 = OpTypeInt 32 1
+          %7 = OpTypePointer Function %6
+          %9 = OpConstant %6 0
+         %16 = OpConstant %6 2
+         %17 = OpTypeBool
+         %19 = OpTypeFloat 32
+         %20 = OpTypeInt 32 0
+         %21 = OpConstant %20 2
+         %22 = OpTypeArray %19 %21
+         %23 = OpConstant %20 6
+         %24 = OpTypeArray %19 %23
+         %25 = OpTypeStruct %22 %24
+         %26 = OpTypePointer Output %25
+         %27 = OpVariable %26 Output
+         %29 = OpConstant %6 8
+         %30 = OpTypePointer Input %6
+         %31 = OpVariable %30 Input
+         %37 = OpConstant %19 32768
+         %39 = OpTypePointer Output %19
+         %42 = OpConstant %6 1
+         %51 = OpConstant %6 6
+          %4 = OpFunction %2 None %3
+          %5 = OpLabel
+          %8 = OpVariable %7 Function
+         %44 = OpVariable %7 Function
+               OpStore %8 %9
+               OpBranch %10
+         %10 = OpLabel
+               OpLoopMerge %12 %13 None
+               OpBranch %14
+         %14 = OpLabel
+         %15 = OpLoad %6 %8
+         %18 = OpSLessThan %17 %15 %16
+               OpBranchConditional %18 %11 %12
+         %11 = OpLabel
+         %28 = OpLoad %6 %8
+         %32 = OpLoad %6 %31
+         %33 = OpIMul %6 %29 %32
+         %34 = OpLoad %6 %8
+         %35 = OpIAdd %6 %33 %34
+         %36 = OpConvertSToF %19 %35
+         %38 = OpFDiv %19 %36 %37
+         %40 = OpAccessChain %39 %27 %9 %28
+               OpStore %40 %38
+               OpBranch %13
+         %13 = OpLabel
+         %41 = OpLoad %6 %8
+         %43 = OpIAdd %6 %41 %42
+               OpStore %8 %43
+               OpBranch %10
+         %12 = OpLabel
+               OpStore %44 %9
+               OpBranch %45
+         %45 = OpLabel
+               OpLoopMerge %47 %48 None
+               OpBranch %49
+         %49 = OpLabel
+         %50 = OpLoad %6 %44
+         %52 = OpSLessThan %17 %50 %51
+               OpBranchConditional %52 %46 %47
+         %46 = OpLabel
+         %53 = OpLoad %6 %44
+         %54 = OpLoad %6 %31
+         %55 = OpIMul %6 %29 %54
+         %56 = OpIAdd %6 %55 %16
+         %57 = OpLoad %6 %44
+         %58 = OpIAdd %6 %56 %57
+         %59 = OpConvertSToF %19 %58
+         %60 = OpFDiv %19 %59 %37
+         %61 = OpAccessChain %39 %27 %42 %53
+               OpStore %61 %60
+               OpBranch %48
+         %48 = OpLabel
+         %62 = OpLoad %6 %44
+         %63 = OpIAdd %6 %62 %42
+               OpStore %44 %63
+               OpBranch %45
+         %47 = OpLabel
+               OpReturn
+               OpFunctionEnd

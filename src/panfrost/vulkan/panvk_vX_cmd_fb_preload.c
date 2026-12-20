@@ -6,6 +6,7 @@
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_fb_preload.h"
 #include "panvk_image_view.h"
+#include "panvk_lvout.h"
 #include "panvk_meta.h"
 #include "panvk_shader.h"
 
@@ -14,20 +15,94 @@
 #include "pan_shader.h"
 #include "pan_nir.h"
 
+/* 每个附件按自己的视图类型取像素（panvk_lvout_preload_fetch 规范化后的值，
+ * CUBE/CUBE_ARRAY 记为 2D_ARRAY）。整个结构体按字节做缓存键，装配前必须先清零
+ * 以清掉填充字节。 */
 struct panvk_fb_preload_shader_key {
    enum panvk_meta_object_key_type type;
-   VkImageViewType view_type;
    VkSampleCountFlagBits samples;
    VkImageAspectFlags aspects;
    bool needs_layer_id;
+   uint8_t z_view_type;
+   uint8_t s_view_type;
    struct {
       nir_alu_type type;
+      uint8_t view_type;
    } color[8];
    struct {
       bool color[8];
       bool z, s;
    } read_sample_0;
 };
+
+static void
+fb_preload_key_init(struct panvk_fb_preload_shader_key *key,
+                    VkSampleCountFlagBits samples, bool needs_layer_id,
+                    VkImageAspectFlags aspects)
+{
+   memset(key, 0, sizeof(*key));
+   key->type = PANVK_META_OBJECT_KEY_FB_PRELOAD_SHADER;
+   key->samples = samples;
+   key->needs_layer_id = needs_layer_id;
+   key->aspects = aspects;
+}
+
+static uint8_t
+fb_preload_normalized_view_type(VkImageViewType view_type)
+{
+   return (uint8_t)panvk_lvout_preload_fetch(view_type).view_type;
+}
+
+static void
+fb_preload_key_set_color(struct panvk_fb_preload_shader_key *key, uint32_t i,
+                         const struct panvk_image_view *iview,
+                         enum pipe_format pfmt)
+{
+   key->read_sample_0.color[i] =
+      iview->pview.nr_samples == 1 && key->samples > 1;
+   key->color[i].type = util_format_is_pure_uint(pfmt)   ? nir_type_uint32
+                        : util_format_is_pure_sint(pfmt) ? nir_type_int32
+                                                         : nir_type_float32;
+   key->color[i].view_type =
+      fb_preload_normalized_view_type(iview->vk.view_type);
+}
+
+static void
+fb_preload_key_set_z(struct panvk_fb_preload_shader_key *key,
+                     const struct panvk_image_view *iview)
+{
+   key->z_view_type =
+      fb_preload_normalized_view_type(iview->vk.view_type);
+   key->read_sample_0.z = iview->pview.nr_samples == 1 && key->samples > 1;
+}
+
+static void
+fb_preload_key_set_s(struct panvk_fb_preload_shader_key *key,
+                     const struct panvk_image_view *iview)
+{
+   key->s_view_type =
+      fb_preload_normalized_view_type(iview->vk.view_type);
+   key->read_sample_0.s = iview->pview.nr_samples == 1 && key->samples > 1;
+}
+
+static void
+fb_preload_build_zs_key(struct panvk_fb_preload_shader_key *key,
+                        VkSampleCountFlagBits samples, bool needs_layer_id,
+                        const struct panvk_image_view *z_iview,
+                        const struct panvk_image_view *s_iview)
+{
+   fb_preload_key_init(key, samples, needs_layer_id, 0);
+
+   if (z_iview) {
+      key->aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      fb_preload_key_set_z(key, z_iview);
+   }
+
+   if (s_iview) {
+      key->aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      fb_preload_key_set_s(key, s_iview);
+   }
+}
 
 static nir_def *
 texel_fetch(nir_builder *b, VkImageViewType view_type,
@@ -72,6 +147,30 @@ get_layer_id(nir_builder *b)
 #endif
 }
 
+static nir_def *
+build_preload_coords(nir_builder *b, nir_def *pixel, nir_def **layer_id,
+                     const struct panvk_lvout_preload_fetch *fetch,
+                     bool needs_layer_id)
+{
+   nir_def *coord_comps[3];
+   unsigned coord_count = 0;
+
+   for (unsigned c = 0; c < fetch->pos_comps; c++)
+      coord_comps[coord_count++] = nir_channel(b, pixel, c);
+
+   if (fetch->has_layer) {
+      if (needs_layer_id) {
+         if (*layer_id == NULL)
+            *layer_id = get_layer_id(b);
+         coord_comps[coord_count++] = *layer_id;
+      } else {
+         coord_comps[coord_count++] = nir_imm_int(b, 0);
+      }
+   }
+
+   return nir_vec(b, coord_comps, coord_count);
+}
+
 static nir_shader *
 get_preload_nir_shader(const struct panvk_fb_preload_shader_key *key)
 {
@@ -81,24 +180,22 @@ get_preload_nir_shader(const struct panvk_fb_preload_shader_key *key)
    nir_builder *b = &builder;
    nir_def *sample_id =
       key->samples != VK_SAMPLE_COUNT_1_BIT ? nir_load_sample_id(b) : NULL;
-   nir_def *coords = nir_u2u32(b, nir_load_pixel_coord(b));
-
-   if (key->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
-       key->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ||
-       key->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
-       key->view_type == VK_IMAGE_VIEW_TYPE_3D) {
-      coords =
-         nir_vec3(b, nir_channel(b, coords, 0), nir_channel(b, coords, 1),
-                  key->needs_layer_id ? get_layer_id(b) : nir_imm_int(b, 0));
-   }
+   nir_def *pixel = nir_u2u32(b, nir_load_pixel_coord(b));
+   nir_def *layer_id = NULL;
 
    if (key->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
       for (uint32_t i = 0; i < ARRAY_SIZE(key->color); i++) {
          if (key->color[i].type == nir_type_invalid)
             continue;
 
+         /* 一维数组的层号在第 2 个分量，立方体按二维数组取，取法见
+          * panvk_lvout_preload_fetch。每个附件按自己的视图类型取像素。 */
+         const struct panvk_lvout_preload_fetch fetch =
+            panvk_lvout_preload_fetch((VkImageViewType)key->color[i].view_type);
+         nir_def *coords = build_preload_coords(b, pixel, &layer_id, &fetch,
+                                                key->needs_layer_id);
          nir_def *texel =
-            texel_fetch(b, key->view_type, key->color[i].type, i,
+            texel_fetch(b, fetch.view_type, key->color[i].type, i,
                         key->read_sample_0.color[i] ? NULL : sample_id, coords);
 
          nir_store_output(
@@ -111,8 +208,12 @@ get_preload_nir_shader(const struct panvk_fb_preload_shader_key *key)
    }
 
    if (key->aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+      const struct panvk_lvout_preload_fetch fetch =
+         panvk_lvout_preload_fetch((VkImageViewType)key->z_view_type);
+      nir_def *coords = build_preload_coords(b, pixel, &layer_id, &fetch,
+                                             key->needs_layer_id);
       nir_def *texel =
-         texel_fetch(b, key->view_type, nir_type_float32, 0,
+         texel_fetch(b, fetch.view_type, nir_type_float32, 0,
                      key->read_sample_0.z ? NULL : sample_id, coords);
 
       nir_store_output(b, nir_channel(b, texel, 0), nir_imm_int(b, 0),
@@ -123,8 +224,12 @@ get_preload_nir_shader(const struct panvk_fb_preload_shader_key *key)
    }
 
    if (key->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+      const struct panvk_lvout_preload_fetch fetch =
+         panvk_lvout_preload_fetch((VkImageViewType)key->s_view_type);
+      nir_def *coords = build_preload_coords(b, pixel, &layer_id, &fetch,
+                                             key->needs_layer_id);
       nir_def *texel =
-         texel_fetch(b, key->view_type, nir_type_uint32,
+         texel_fetch(b, fetch.view_type, nir_type_uint32,
                      key->aspects & VK_IMAGE_ASPECT_DEPTH_BIT ? 1 : 0,
                      key->read_sample_0.s ? NULL : sample_id, coords);
 
@@ -216,6 +321,7 @@ alloc_pre_post_dcds(struct panvk_cmd_buffer *cmdbuf, struct pan_fb_info *fbinfo)
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH < 9
 static enum mali_register_file_format
 get_reg_fmt(nir_alu_type type)
 {
@@ -231,6 +337,7 @@ get_reg_fmt(nir_alu_type type)
       return MALI_REGISTER_FILE_FORMAT_F32;
    }
 }
+#endif
 
 static struct panvk_image_view *
 get_color_attachment_view(struct panvk_cmd_buffer *cmdbuf, uint32_t i)
@@ -256,6 +363,22 @@ get_s_attachment_view(struct panvk_cmd_buffer *cmdbuf)
              : cmdbuf->state.gfx.render.s_attachment.iview;
 }
 
+/* 把附件视图的纹理描述符交给预载着色器。立方体与立方体数组的视图按二维数组取
+ * （panvk_lvout_preload_fetch），描述符跟着改：维数改成二维，数组长度从立方体个数
+ * 改成面数。载荷（各层的地址与步长）不变。 */
+static struct mali_texture_packed
+preload_texture(const struct panvk_image_view *iview,
+                const struct mali_texture_packed *tex)
+{
+   if (!panvk_lvout_preload_fetch(iview->vk.view_type).tex_as_2d_array)
+      return *tex;
+
+   /* 帧缓冲附件只有一级，载荷逐层连续，见 panvk_lvout_preload_fetch。 */
+   assert(iview->vk.level_count == 1);
+
+   return panvk_lvout_cube_tex_as_2d_array(tex);
+}
+
 static void
 fill_textures(struct panvk_cmd_buffer *cmdbuf, struct pan_fb_info *fbinfo,
               const struct panvk_fb_preload_shader_key *key,
@@ -266,7 +389,7 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf, struct pan_fb_info *fbinfo,
          struct panvk_image_view *iview = get_color_attachment_view(cmdbuf, i);
 
          if (iview)
-            textures[i] = iview->descs.tex[0];
+            textures[i] = preload_texture(iview, &iview->descs.tex[0]);
          else
             textures[i] = (struct mali_texture_packed){0};
       }
@@ -281,9 +404,10 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf, struct pan_fb_info *fbinfo,
       else
          iview = get_s_attachment_view(cmdbuf);
 
-      textures[idx++] = vk_format_has_depth(iview->vk.view_format)
-                           ? iview->descs.zs.tex
-                           : iview->descs.zs.other_aspect_tex;
+      textures[idx++] = preload_texture(
+         iview, vk_format_has_depth(iview->vk.view_format)
+                   ? &iview->descs.zs.tex
+                   : &iview->descs.zs.other_aspect_tex);
    }
 
    if (key->aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
@@ -293,9 +417,10 @@ fill_textures(struct panvk_cmd_buffer *cmdbuf, struct pan_fb_info *fbinfo,
       else
          iview = get_z_attachment_view(cmdbuf);
 
-      textures[idx++] = vk_format_has_depth(iview->vk.view_format)
-                           ? iview->descs.zs.other_aspect_tex
-                           : iview->descs.zs.tex;
+      textures[idx++] = preload_texture(
+         iview, vk_format_has_depth(iview->vk.view_format)
+                   ? &iview->descs.zs.other_aspect_tex
+                   : &iview->descs.zs.tex);
    }
 }
 
@@ -745,37 +870,26 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
    if (!fbinfo->zs.preload.s && !fbinfo->zs.preload.z)
       return VK_SUCCESS;
 
-   struct panvk_fb_preload_shader_key key = {
-      .type = PANVK_META_OBJECT_KEY_FB_PRELOAD_SHADER,
-      .samples = fbinfo->nr_samples,
-      .needs_layer_id = cmdbuf->state.gfx.render.layer_count > 1,
-   };
+   struct panvk_image_view *z_iview = NULL;
+   struct panvk_image_view *s_iview = NULL;
 
    if (fbinfo->zs.preload.z) {
-      struct panvk_image_view *iview = get_z_attachment_view(cmdbuf)
-                                          ? get_z_attachment_view(cmdbuf)
-                                          : get_s_attachment_view(cmdbuf);
-
-      key.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
-      key.view_type = iview->vk.view_type;
-      key.read_sample_0.z = iview->pview.nr_samples == 1 && key.samples > 1;
+      z_iview = get_z_attachment_view(cmdbuf)
+                   ? get_z_attachment_view(cmdbuf)
+                   : get_s_attachment_view(cmdbuf);
    }
 
    if (fbinfo->zs.preload.s) {
-      struct panvk_image_view *iview = get_s_attachment_view(cmdbuf)
-                                          ? get_s_attachment_view(cmdbuf)
-                                          : get_z_attachment_view(cmdbuf);
-
-      key.read_sample_0.s = iview->pview.nr_samples == 1 && key.samples > 1;
-
-      VkImageViewType view_type = iview->vk.view_type;
-
-      key.aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
-      if (!fbinfo->zs.preload.z)
-         key.view_type = view_type;
-
-      assert(key.view_type == view_type);
+      s_iview = get_s_attachment_view(cmdbuf)
+                   ? get_s_attachment_view(cmdbuf)
+                   : get_z_attachment_view(cmdbuf);
    }
+
+   struct panvk_fb_preload_shader_key key;
+
+   fb_preload_build_zs_key(&key, fbinfo->nr_samples,
+                           cmdbuf->state.gfx.render.layer_count > 1,
+                           z_iview, s_iview);
 
    return cmd_emit_dcd(cmdbuf, fbinfo, &key);
 }
@@ -784,12 +898,11 @@ static VkResult
 cmd_preload_color_attachments(struct panvk_cmd_buffer *cmdbuf,
                               struct pan_fb_info *fbinfo)
 {
-   struct panvk_fb_preload_shader_key key = {
-      .type = PANVK_META_OBJECT_KEY_FB_PRELOAD_SHADER,
-      .samples = fbinfo->nr_samples,
-      .needs_layer_id = cmdbuf->state.gfx.render.layer_count > 1,
-      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
-   };
+   struct panvk_fb_preload_shader_key key;
+
+   fb_preload_key_init(&key, fbinfo->nr_samples,
+                       cmdbuf->state.gfx.render.layer_count > 1,
+                       VK_IMAGE_ASPECT_COLOR_BIT);
    bool needs_preload = false;
 
    for (uint32_t i = 0; i < fbinfo->rt_count; i++) {
@@ -799,24 +912,62 @@ cmd_preload_color_attachments(struct panvk_cmd_buffer *cmdbuf,
       enum pipe_format pfmt = fbinfo->rts[i].view->format;
       struct panvk_image_view *iview = get_color_attachment_view(cmdbuf, i);
 
-      key.read_sample_0.color[i] =
-         iview->pview.nr_samples == 1 && key.samples > 1;
-      key.color[i].type = util_format_is_pure_uint(pfmt)   ? nir_type_uint32
-                          : util_format_is_pure_sint(pfmt) ? nir_type_int32
-                                                           : nir_type_float32;
-
-      if (!needs_preload) {
-         key.view_type = iview->vk.view_type;
-         needs_preload = true;
-      }
-
-      assert(key.view_type == iview->vk.view_type);
+      fb_preload_key_set_color(&key, i, iview, pfmt);
+      needs_preload = true;
    }
 
    if (!needs_preload)
       return VK_SUCCESS;
 
    return cmd_emit_dcd(cmdbuf, fbinfo, &key);
+}
+
+/* 主机单测（tests/panvk_fb_preload_test.c）用的入口：键结构不对外公开，按字节
+ * 交给单测比较与回传。按 PAN_ARCH 展开成 panvk_vX_...，多架构下各自一份。 */
+size_t
+panvk_per_arch(fb_preload_test_key_size)(void)
+{
+   return sizeof(struct panvk_fb_preload_shader_key);
+}
+
+void
+panvk_per_arch(fb_preload_test_color_key)(
+   void *key_buf, size_t key_size, VkSampleCountFlagBits samples,
+   bool needs_layer_id, uint32_t rt_count,
+   const struct panvk_image_view *const *iviews,
+   const enum pipe_format *formats, const bool *preload)
+{
+   struct panvk_fb_preload_shader_key *key = key_buf;
+
+   assert(key_size == sizeof(*key));
+   assert(rt_count <= ARRAY_SIZE(key->color));
+
+   fb_preload_key_init(key, samples, needs_layer_id,
+                       VK_IMAGE_ASPECT_COLOR_BIT);
+   for (uint32_t i = 0; i < rt_count; i++) {
+      if (preload[i])
+         fb_preload_key_set_color(key, i, iviews[i], formats[i]);
+   }
+}
+
+void
+panvk_per_arch(fb_preload_test_zs_key)(
+   void *key_buf, size_t key_size, VkSampleCountFlagBits samples,
+   bool needs_layer_id, const struct panvk_image_view *z_iview,
+   const struct panvk_image_view *s_iview)
+{
+   struct panvk_fb_preload_shader_key *key = key_buf;
+
+   assert(key_size == sizeof(*key));
+   fb_preload_build_zs_key(key, samples, needs_layer_id, z_iview, s_iview);
+}
+
+nir_shader *
+panvk_per_arch(fb_preload_test_nir_shader)(const void *key_buf,
+                                           size_t key_size)
+{
+   assert(key_size == sizeof(struct panvk_fb_preload_shader_key));
+   return get_preload_nir_shader(key_buf);
 }
 
 VkResult

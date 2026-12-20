@@ -1,0 +1,46 @@
+; Copyright © 2026 Meari
+; SPDX-License-Identifier: MIT
+
+; 8 个分量的 float 长向量，逐分量 x * 2 + 1：存储缓冲成员 0 为输入，成员 1 为输出（偏移 32 字节）。
+; 另声明一个 OpTypeVectorIdEXT（分量数由常量 %c8 给出）与一个数组类型，二者不被使用。
+               OpCapability Shader
+               OpCapability LongVectorEXT
+               OpExtension "SPV_EXT_long_vector"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %buf
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %_arr ArrayStride 4
+               OpMemberDecorate %Block 0 Offset 0
+               OpMemberDecorate %Block 1 Offset 32
+               OpDecorate %Block Block
+               OpDecorate %buf DescriptorSet 0
+               OpDecorate %buf Binding 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+       %v8f = OpTypeVector %float 8
+       %uint = OpTypeInt 32 0
+      %c8 = OpConstant %uint 8
+       %v8b = OpTypeVectorIdEXT %float %c8
+       %_arr = OpTypeArray %float %c8
+      %Block = OpTypeStruct %v8f %v8f
+    %ptr_sb = OpTypePointer StorageBuffer %Block
+   %ptr_v8 = OpTypePointer StorageBuffer %v8f
+        %buf = OpVariable %ptr_sb StorageBuffer
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %f_2 = OpConstant %float 2
+     %f_1 = OpConstant %float 1
+     %two = OpConstantComposite %v8f %f_2 %f_2 %f_2 %f_2 %f_2 %f_2 %f_2 %f_2
+     %one = OpConstantComposite %v8f %f_1 %f_1 %f_1 %f_1 %f_1 %f_1 %f_1 %f_1
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %p0 = OpAccessChain %ptr_v8 %buf %int_0
+          %x = OpLoad %v8f %p0
+          %m = OpFMul %v8f %x %two
+          %a = OpFAdd %v8f %m %one
+         %p1 = OpAccessChain %ptr_v8 %buf %int_1
+               OpStore %p1 %a
+               OpReturn
+               OpFunctionEnd

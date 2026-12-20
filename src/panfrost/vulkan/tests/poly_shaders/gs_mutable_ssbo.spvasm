@@ -1,0 +1,134 @@
+; Copyright (c) 2021 The Khronos Group Inc.
+; Copyright (c) 2021 Valve Corporation.
+; SPDX-License-Identifier: Apache-2.0
+
+; 几何着色器读写可变类型描述符里的存储缓冲的离线编译用例：CTS 用例
+; dEQP-VK.binding_model.mutable_descriptor.single.storage_buffer.update_copy.mutable_source.host_only_source.pool_expand_types.pre_update.no_array.geom
+; 的几何着色器，原文取自开发板运行这条用例写出的 qpa 日志（SpirVAssemblySource 一段），未改动。
+;
+; 着色器先用 atomicCompSwap 把输出缓冲（set 1）从 0 换成 1，换成功的那一次调用读存储缓冲（set 0）、
+; 核对读到的值、把它或上 0xff000000 写回，核对通过时再给输出缓冲原子加 1。用例期望输出缓冲是 2。
+;
+; 汇编（在 poly_shaders 目录下执行；Vulkan SDK 1.4.363.0）：
+;   spirv-as --target-env spv1.0 gs_mutable_ssbo.spvasm -o gs_mutable_ssbo.spv
+;   python ../../../../../../../tests/tools/spv2h.py gs_mutable_ssbo.spv gs_mutable_ssbo_spv.h gs_mutable_ssbo_spv
+; SPIR-V
+; Version: 1.0
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 75
+; Schema: 0
+OpCapability Geometry
+OpExtension "SPV_KHR_non_semantic_info"
+%1 = OpExtInstImport "GLSL.std.450"
+%34 = OpExtInstImport "NonSemantic.DebugPrintf"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %4 "main" %56 %61
+OpExecutionMode %4 Triangles
+OpExecutionMode %4 Invocations 1
+OpExecutionMode %4 OutputTriangleStrip
+OpExecutionMode %4 OutputVertices 3
+%32 = OpString "iteration-0_0_0: 0x%xu
+"
+OpDecorate %10 ArrayStride 4
+OpDecorate %11 BufferBlock
+OpMemberDecorate %11 0 Offset 0
+OpDecorate %13 Binding 0
+OpDecorate %13 DescriptorSet 1
+OpDecorate %27 BufferBlock
+OpMemberDecorate %27 0 Offset 0
+OpDecorate %29 Binding 0
+OpDecorate %29 DescriptorSet 0
+OpDecorate %54 Block
+OpMemberDecorate %54 0 BuiltIn Position
+OpDecorate %57 Block
+OpMemberDecorate %57 0 BuiltIn Position
+%2 = OpTypeVoid
+%3 = OpTypeFunction %2
+%6 = OpTypeInt 32 0
+%7 = OpTypePointer Function %6
+%9 = OpConstant %6 1
+%10 = OpTypeArray %6 %9
+%11 = OpTypeStruct %10
+%12 = OpTypePointer Uniform %11
+%13 = OpVariable %12 Uniform
+%14 = OpTypeInt 32 1
+%15 = OpConstant %14 0
+%16 = OpTypePointer Uniform %6
+%18 = OpConstant %6 0
+%21 = OpTypeBool
+%27 = OpTypeStruct %6
+%28 = OpTypePointer Uniform %27
+%29 = OpVariable %28 Uniform
+%37 = OpConstant %6 1509949440
+%43 = OpConstant %6 4278190080
+%52 = OpTypeFloat 32
+%53 = OpTypeVector %52 4
+%54 = OpTypeStruct %53
+%55 = OpTypePointer Output %54
+%56 = OpVariable %55 Output
+%57 = OpTypeStruct %53
+%58 = OpConstant %6 3
+%59 = OpTypeArray %57 %58
+%60 = OpTypePointer Input %59
+%61 = OpVariable %60 Input
+%62 = OpTypePointer Input %53
+%65 = OpTypePointer Output %53
+%67 = OpConstant %14 1
+%71 = OpConstant %14 2
+%4 = OpFunction %2 None %3
+%5 = OpLabel
+%8 = OpVariable %7 Function
+%25 = OpVariable %7 Function
+%26 = OpVariable %7 Function
+%17 = OpAccessChain %16 %13 %15 %15
+%19 = OpAtomicCompareExchange %6 %17 %9 %18 %18 %9 %18
+OpStore %8 %19
+%20 = OpLoad %6 %8
+%22 = OpIEqual %21 %20 %18
+OpSelectionMerge %24 None
+OpBranchConditional %22 %23 %24
+%23 = OpLabel
+OpStore %25 %18
+%30 = OpAccessChain %16 %29 %15
+%31 = OpLoad %6 %30
+OpStore %26 %31
+%33 = OpLoad %6 %26
+%35 = OpExtInst %2 %34 1 %32 %33
+%36 = OpLoad %6 %26
+%38 = OpIEqual %21 %36 %37
+%39 = OpSelect %6 %38 %18 %9
+%40 = OpLoad %6 %25
+%41 = OpBitwiseOr %6 %40 %39
+OpStore %25 %41
+%42 = OpLoad %6 %26
+%44 = OpBitwiseOr %6 %42 %43
+%45 = OpAccessChain %16 %29 %15
+OpStore %45 %44
+%46 = OpLoad %6 %25
+%47 = OpIEqual %21 %46 %18
+OpSelectionMerge %49 None
+OpBranchConditional %47 %48 %49
+%48 = OpLabel
+%50 = OpAccessChain %16 %13 %15 %15
+%51 = OpAtomicIAdd %6 %50 %9 %18 %9
+OpBranch %49
+%49 = OpLabel
+OpBranch %24
+%24 = OpLabel
+%63 = OpAccessChain %62 %61 %15 %15
+%64 = OpLoad %53 %63
+%66 = OpAccessChain %65 %56 %15
+OpStore %66 %64
+OpEmitVertex
+%68 = OpAccessChain %62 %61 %67 %15
+%69 = OpLoad %53 %68
+%70 = OpAccessChain %65 %56 %15
+OpStore %70 %69
+OpEmitVertex
+%72 = OpAccessChain %62 %61 %71 %15
+%73 = OpLoad %53 %72
+%74 = OpAccessChain %65 %56 %15
+OpStore %74 %73
+OpEmitVertex
+OpReturn
+OpFunctionEnd

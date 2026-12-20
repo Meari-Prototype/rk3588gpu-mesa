@@ -10,6 +10,61 @@
 
 #include "kmod/pan_kmod.h"
 
+#ifdef PAN_WDDM
+#include "lib/kmod/pan_wddm_kmod.h" /* 上板实验开关 pool_poison 的查询 */
+#include "panvk_pool_poison.h"
+#include "util/log.h"
+
+#include <inttypes.h>
+
+/*
+ * 上板实验 pool_poison（kmod 的 PAN_WDDM_COHERENCY_DIAG，见 pan_wddm_kmod.h 与
+ * panvk_pool_poison.h）：池取得一个后备块、还没有交给调用者时，把整块填成哨兵值。
+ * 新建的块、从 BO 池取回复用的块（池复位时归还的）与大块都经过这里，所以"新建"与
+ * "复位后再用"两种情况都覆盖。
+ *
+ * 只填归所有者管理的池（owns_bos）：命令缓冲的命令流池、描述符池与 TLS 池
+ * （csf/panvk_vX_cmd_buffer.c）都是这一类，块随命令缓冲复位回收再用；不归所有者管理
+ * 的池（长期对象用的共享池）不填，它们不在这项实验要判别的范围里。没有 CPU 映射的
+ * 块不填。
+ * 开关关时只多读一次进程级的标志字。
+ */
+static void
+panvk_pool_poison_backing(struct panvk_pool *pool, struct panvk_priv_bo *bo)
+{
+   /* 每个池号第一次出现时写一行，离线据此把池号对回池的标签 */
+   static uint32_t logged[256 / 32];
+   static simple_mtx_t logged_lock = SIMPLE_MTX_INITIALIZER;
+
+   if (!pool->props.owns_bos || bo->addr.host == NULL)
+      return;
+
+   if (!(pan_wddm_kmod_coherency_diag(pool->dev->kmod.dev) &
+         PAN_WDDM_COHERENCY_DIAG_POOL_POISON))
+      return;
+
+   const uint8_t id = panvk_pool_poison_id(pool->props.label);
+   const size_t size = pan_kmod_bo_size(bo->bo);
+
+   panvk_pool_poison_fill(bo->addr.host, size, id);
+
+   const uint32_t bit = 1u << (id % 32);
+   uint32_t seen;
+
+   simple_mtx_lock(&logged_lock);
+   seen = logged[id / 32];
+   logged[id / 32] = seen | bit;
+   simple_mtx_unlock(&logged_lock);
+
+   if (!(seen & bit))
+      mesa_logi("panvk: pool poison: id 0x%02x = pool \"%s\" (first block %zu "
+                "bytes at gpu va 0x%" PRIx64 "); every 64-bit word of a block "
+                "handed to this pool is 0x%" PRIx64 " + offset",
+                (unsigned)id, pool->props.label ? pool->props.label : "",
+                size, bo->addr.dev, panvk_pool_poison_word(id, 0));
+}
+#endif
+
 void
 panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
 {
@@ -68,9 +123,9 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
           * flags to this function and keep the read/write,
           * fragment/vertex+tiler pools separate.
           */
-         VkResult result =
-            panvk_priv_bo_create(pool->dev, bo_sz, pool->props.create_flags,
-                                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo);
+         VkResult result = panvk_priv_bo_create_labeled(
+            pool->dev, bo_sz, pool->props.create_flags,
+            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, pool->props.label, &bo);
 
          /* Pool allocations are indirect, meaning there's no VkResult returned
           * and no way for the caller to know why the device memory allocation
@@ -82,12 +137,22 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
          if (result == VK_ERROR_OUT_OF_HOST_MEMORY) {
             assert(bo == NULL);
             errno = -ENOMEM;
+         } else if (result == VK_ERROR_DEVICE_LOST) {
+            /* 内核设备已移除（panvk_kmod_error）：同样经 errno 带给调用方，
+             * 由 panvk_error() 换成 VK_ERROR_DEVICE_LOST。不带出去时调用方
+             * 只看到空指针，会报 VK_ERROR_OUT_OF_DEVICE_MEMORY */
+            assert(bo == NULL);
+            errno = -ENODEV;
          }
       }
    }
 
    if (bo == NULL)
       return NULL;
+
+#ifdef PAN_WDDM
+   panvk_pool_poison_backing(pool, bo);
+#endif
 
    if (pool->props.owns_bos) {
       if (pan_kmod_bo_size(bo->bo) == pool->base.slab_size)
@@ -213,6 +278,42 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
       panvk_pool_alloc_backing(pool, pool->base.slab_size);
 }
 
+/* rk3588gpu-win：大块 BO 缓存的高水位。big_bo 是池子的后备块（超过 slab_size
+ * 的块，比如 TLS 池的一次性大块与拆段后的命令流块）：复用能省下建/映射开销，
+ * 但不能无限囤积在 big_bo_pool->free_bos 里把显存与地址空间吃光（T490 的
+ * test-backend-ops 反复造不同大小的大块）。超过「块数上限」或「总字节上限」
+ * 的归还直接 unref 释放。512 MiB 够留住一两块 TLS 级别（152 MiB 级）的大块，
+ * 16 块覆盖常见大小的复用；首窗剩余 VA 与显存都远超这个数 */
+#define PANVK_BIG_BO_POOL_MAX_BOS   16u
+#define PANVK_BIG_BO_POOL_MAX_BYTES (512ull * 1024 * 1024)
+
+static void
+panvk_big_bo_pool_return(struct panvk_bo_pool *bo_pool,
+                         struct list_head *big_bos)
+{
+   uint32_t cached_bos = 0;
+   uint64_t cached_bytes = 0;
+
+   list_for_each_entry(struct panvk_priv_bo, bo, &bo_pool->free_bos, node) {
+      cached_bos++;
+      cached_bytes += pan_kmod_bo_size(bo->bo);
+   }
+
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, big_bos, node) {
+      const uint64_t sz = pan_kmod_bo_size(bo->bo);
+
+      list_del(&bo->node);
+      if (cached_bos < PANVK_BIG_BO_POOL_MAX_BOS &&
+          cached_bytes + sz <= PANVK_BIG_BO_POOL_MAX_BYTES) {
+         list_addtail(&bo->node, &bo_pool->free_bos);
+         cached_bos++;
+         cached_bytes += sz;
+      } else {
+         panvk_priv_bo_unref(bo);
+      }
+   }
+}
+
 void
 panvk_pool_reset(struct panvk_pool *pool)
 {
@@ -227,7 +328,7 @@ panvk_pool_reset(struct panvk_pool *pool)
    }
 
    if (pool->big_bo_pool) {
-      list_splicetail(&pool->big_bos, &pool->big_bo_pool->free_bos);
+      panvk_big_bo_pool_return(pool->big_bo_pool, &pool->big_bos);
       list_inithead(&pool->big_bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {

@@ -88,6 +88,34 @@ VkResult panvk_per_arch(cmd_prepare_shader_res_table)(
    const struct panvk_descriptor_state *desc_state,
    const struct panvk_shader_variant *shader,
    struct panvk_shader_desc_state *shader_desc_state, uint32_t repeat_count);
+
+/* rk3588gpu-win：几何着色器四段共用一张资源表。描述符降低在 poly 拆段之前只做
+ * 一次，四段的收集结果相同；这里取四段集合掩码的并集，某一段将来单独多用一个
+ * 集合时也不会漏。驱动集里的哑采样器与动态缓冲由 panvk_vX_cmd_draw.c 填进
+ * shader_desc_state->driver_set。
+ */
+VkResult panvk_per_arch(cmd_prepare_gs_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader *gs,
+   struct panvk_shader_desc_state *shader_desc_state);
+
+/* rk3588gpu-win：外壳与域着色器的资源表。两个阶段各自一张：外壳只有一个变体，
+ * 域着色器的硬件与软件变体共用一张（描述符降低只做一次，两变体收集结果相同，
+ * 这里取并集）。驱动集里的哑采样器与动态缓冲由 panvk_vX_cmd_draw.c 填进
+ * shader_desc_state->driver_set。
+ */
+VkResult panvk_per_arch(cmd_prepare_tcs_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader *tcs,
+   struct panvk_shader_desc_state *shader_desc_state);
+
+VkResult panvk_per_arch(cmd_prepare_tes_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader *tes,
+   struct panvk_shader_desc_state *shader_desc_state);
 #endif
 
 VkResult panvk_per_arch(cmd_prepare_push_descs)(

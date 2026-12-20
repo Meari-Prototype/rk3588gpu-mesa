@@ -9,6 +9,44 @@
 
 #include "vk_log.h"
 
+#ifdef PAN_WDDM
+/* rk3588gpu-win：JM 事件 = DRM syncobj（pan_kmod_ioctl → drmIoctl）——旧平台退役后
+ * Windows 无实现。WDDM 只走 CSF（事件在
+ * csf/panvk_vX_event.c，用 panvk_cs_sync32 内存同步）；v6/v7 的 vkCreateDevice
+ * 在 jm create_gpu_queue 桩处失败，本文件接口在 Windows 不可达，桩掉。 */
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(CreateEvent)(VkDevice _device,
+                            const VkEventCreateInfo *pCreateInfo,
+                            const VkAllocationCallbacks *pAllocator,
+                            VkEvent *pEvent)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+panvk_per_arch(DestroyEvent)(VkDevice _device, VkEvent _event,
+                             const VkAllocationCallbacks *pAllocator)
+{
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(GetEventStatus)(VkDevice _device, VkEvent _event)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(SetEvent)(VkDevice _device, VkEvent _event)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_per_arch(ResetEvent)(VkDevice _device, VkEvent _event)
+{
+   return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+#else
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_per_arch(CreateEvent)(VkDevice _device,
                             const VkEventCreateInfo *pCreateInfo,
@@ -117,3 +155,4 @@ panvk_per_arch(ResetEvent)(VkDevice _device, VkEvent _event)
 
    return VK_SUCCESS;
 }
+#endif /* PAN_WDDM */

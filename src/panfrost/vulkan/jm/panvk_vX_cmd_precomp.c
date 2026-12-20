@@ -70,7 +70,7 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
                                  .y = grid.count[1],
                                  .z = grid.count[2]};
    uint64_t tld =
-      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, shader, &dim, false);
+      panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, shader, &dim, false, true);
    assert(tld);
 
    pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {

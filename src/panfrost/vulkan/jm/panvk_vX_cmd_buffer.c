@@ -418,9 +418,11 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    cmdbuf->vk.dynamic_graphics_state.ms.sample_locations =
       &cmdbuf->state.gfx.dynamic.sl;
 
+   /* WDDM kmod 的一致性判别实验 desc_uncached 只接在 CSF 命令缓冲的描述符池上：
+    * 本项目的 GPU（Mali-G610）走 CSF，JM 路径在 WDDM 上不运行，这里不读开关。 */
    struct panvk_pool_properties desc_pool_props = {
       .create_flags =
-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
+         panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
       .slab_size = 64 * 1024,
       .label = "Command buffer descriptor pool",
       .prealloc = true,
@@ -432,7 +434,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
 
    struct panvk_pool_properties tls_pool_props = {
       .create_flags =
-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
+         panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
       .slab_size = 64 * 1024,
       .label = "TLS pool",
       .prealloc = false,
@@ -444,7 +446,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
 
    struct panvk_pool_properties var_pool_props = {
       .create_flags =
-         panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
+         panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_NO_MMAP),
       .slab_size = 64 * 1024,
       .label = "Varying pool",
       .prealloc = false,

@@ -1,0 +1,53 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：三角形输出，每顶点输出两个槽。
+ *
+ * 用例 A：4 个顶点、2 个三角；每顶点写 gl_Position 与 location 0 的 vec4，
+ * 每图元只写索引数组。定义 F16 时 location 0 的输出改为 f16vec4，同一份源编出
+ * 第二份 SPIR-V，用来核对 16 位槽的记录与写进内存的 32 位。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_tri.spv mesh_tri.mesh
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -DF16 -o mesh_tri_f16.spv mesh_tri.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_tri.spv mesh_tri_spv.h mesh_tri_spv
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_tri_f16.spv mesh_tri_f16_spv.h mesh_tri_f16_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+#ifdef F16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#endif
+
+layout(local_size_x = 4) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+
+#ifdef F16
+layout(location = 0) out f16vec4 v_color[];
+#else
+layout(location = 0) out vec4 v_color[];
+#endif
+
+void main()
+{
+   SetMeshOutputsEXT(4, 2);
+
+   for (uint i = 0; i < 4; i++) {
+      gl_MeshVerticesEXT[i].gl_Position =
+         vec4(float(i) * 0.25, 0.0, 0.0, 1.0);
+#ifdef F16
+      v_color[i] = f16vec4(float16_t(i), 0.0hf, 0.0hf, 1.0hf);
+#else
+      v_color[i] = vec4(float(i), 0.0, 0.0, 1.0);
+#endif
+   }
+
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   gl_PrimitiveTriangleIndicesEXT[1] = uvec3(0, 2, 3);
+}

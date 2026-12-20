@@ -1,0 +1,37 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 任务着色器降低的离线单测用例：32 个调用，4 字节 payload 写任务线性号，派发
+ * (2,1,1) 个网格工作组。
+ *
+ * payload 只有一个 uint：任务线性号 = 组号 x + 组数 x × (组号 y + 组数 y × 组号 z)。
+ * 网格段按这个号取自己的组。EmitMeshTasksEXT 的三个数取常数，单测核对记录头里
+ * 写出的 (2,1,1,2) 与 mesh_total 的原子加。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=task -o task_basic.spv task_basic.task
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py task_basic.spv task_basic_spv.h task_basic_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32) in;
+
+struct Payload {
+   uint linear;
+};
+
+taskPayloadSharedEXT Payload payload;
+
+void main()
+{
+   payload.linear = gl_WorkGroupID.x +
+                    gl_NumWorkGroups.x * (gl_WorkGroupID.y +
+                                          gl_NumWorkGroups.y * gl_WorkGroupID.z);
+
+   EmitMeshTasksEXT(2, 1, 1);
+}

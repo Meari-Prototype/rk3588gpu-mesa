@@ -1,0 +1,23 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 计算调用统计的用例：vkgeom 的 stats_cs.comp 原样复制（mesa/tests/vkgeom/），主体为空，
+ * 每组 64 线程。stats_cs.spv 与 stats_cs_spv.h 也是从那里按原样复制的，sha256 相同。
+ *
+ * 编译（在本目录下）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.1 -O -o stats_cs.spv stats_cs.comp
+ *   python ..\..\..\..\..\..\..\tests\tools\spv2h.py stats_cs.spv stats_cs_spv.h stats_cs_spv
+ *
+ * 要点：主体为空的计算着色器按 v10 编出 0 字节，驱动不建 SPD、跳过派发。开发板
+ * stats-cs 读到的计算调用数为 0，就是因为计数也跟着派发一起跳过了。
+ */
+// 文档：VK-GTS-STATS
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+}

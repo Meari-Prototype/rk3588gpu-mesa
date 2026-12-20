@@ -1,0 +1,43 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器主段降低的离线单测用例：线输出、每图元输出三个槽。
+ *
+ * 用例 C：8 个顶点、4 条线；每顶点只写 gl_Position，每图元写
+ * gl_PrimitiveID、gl_Layer 与 location 1 的 vec4。每图元槽的次序应为
+ * PRIMITIVE_ID、LAYER、VAR1。不写 gl_CullPrimitiveEXT，降低后不应有写剔除位的
+ * 存储。
+ *
+ * 编译（在本目录下执行，Vulkan SDK 1.4.363.0）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_lines_prim.spv mesh_lines_prim.mesh
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_lines_prim.spv mesh_lines_prim_spv.h mesh_lines_prim_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 8) in;
+layout(lines, max_vertices = 8, max_primitives = 4) out;
+
+layout(location = 1) perprimitiveEXT out vec4 v_prim[];
+
+void main()
+{
+   SetMeshOutputsEXT(8, 4);
+
+   for (uint i = 0; i < 8; i++) {
+      gl_MeshVerticesEXT[i].gl_Position =
+         vec4(float(i) * 0.125, 0.0, 0.0, 1.0);
+   }
+
+   for (uint p = 0; p < 4; p++) {
+      gl_PrimitiveLineIndicesEXT[p] = uvec2(p, p + 1);
+
+      gl_MeshPrimitivesEXT[p].gl_PrimitiveID = int(p);
+      gl_MeshPrimitivesEXT[p].gl_Layer = 0;
+      v_prim[p] = vec4(float(p), 0.0, 0.0, 1.0);
+   }
+}

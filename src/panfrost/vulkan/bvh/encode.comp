@@ -1,0 +1,592 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 编码一遍：把公共运行时建出的中间 BVH（vk_ir_box_node、叶结点）写成 PanVK 的
+ * 四叉 box32 结点，并填头部里由编码一遍负责的三个字段（bvh_offset、root_flags 与
+ * 根结点的包围盒）。
+ *
+ * 照 RADV 的 GFX10 一支移植，来源 mesa:src/amd/vulkan/bvh/encode.comp 与同一目录的
+ * encode.h、build_helpers.h。与 RADV 不同处：
+ *   - RADV 的 RADV_BUILD_FLAG_USE_BOX16 换成驱动自定义的 PAN_BUILD_FLAG_USE_BOX16
+ *     （RK_VK_RT_BOX16=1 时由 panvk_as_get_build_config 写进编码键的第 0 个），它决定
+ *     f16 保守取整与 box16 结点的产出；缺省为 0 时不产生 box16，编码结果与只有 box32
+ *     的起点逐字节相同。RADV_BUILD_FLAG_NO_INFS 没有带过来：它规避 GFX11 硬件求交对
+ *     无穷的处理，本驱动的遍历是软件 slab 测试，不需要；
+ *   - 叶结点写在 box32 里，地址由 dst_leaf_offset 起按叶结点的顺序排；
+ *   - 编码出的结点号、父链接与包围盒与 RADV GFX10 逐字节同布局；box16 结点仍分配
+ *     128 字节的槽（见 pan_bvh.h），读入的字节减半、压缩后大小不变；
+ *   - 等父结点的循环照 ANV 的写法，结点号经原子操作读写，原因见 main 里的循环；
+ *     循环体抽成 pan_encode_internal_node，内容与 RADV 的循环体相同。
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_bvh.h"
+#include "pan_build_interface.h"
+
+layout(push_constant) uniform CONSTS {
+   encode_args args;
+};
+
+/* 父链接：每 64 字节 BVH 一个 32 位号，紧挨 bvh_offset 之前，按结点偏移倒着数。
+ * 结点偏移除以 64 得这个结点的父链接下标，再往前一个 32 位；根结点也用一格，
+ * 写 PAN_BVH_INVALID_NODE。栈满时遍历从这里回溯（照 RADV 的同一个函数）。 */
+void
+set_parent(uint32_t child, uint32_t parent)
+{
+   uint64_t addr = args.output_bvh - child / 8 * 4 - 4;
+   DEREF(REF(uint32_t)(addr)) = parent;
+}
+
+/* 中间表示的结点类型换成 BVH 的结点类型，照 RADV 的 ir_type_to_bvh_type。 */
+uint32_t
+pan_ir_type_to_bvh_type(uint32_t type)
+{
+   switch (type) {
+   case vk_ir_node_triangle:
+      return pan_bvh_node_triangle;
+   case vk_ir_node_internal:
+      return pan_bvh_node_box32;
+   case vk_ir_node_instance:
+      return pan_bvh_node_instance;
+   case vk_ir_node_aabb:
+      return pan_bvh_node_aabb;
+   }
+   /* 有效的结点走不到这里。 */
+   return PAN_BVH_INVALID_NODE;
+}
+
+/* 实例的 sbt_offset_and_flags：低 24 位不变，高 8 位的实例标志换成
+ * PAN_INSTANCE_*，照 RADV 的 radv_encode_sbt_offset_and_flags。
+ * VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_EXT 与
+ * VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_EXT 没有对应的
+ * PAN_INSTANCE_*：着色器一侧的 vk_build_helpers.h 只有前四个标志的常量，这里按
+ * 位号把它们放到高 8 位里 PAN_INSTANCE_* 之后的两个空闲位（27、26），遍历按
+ * panvk_nir_rt.h 的 PANVK_RT_INSTANCE_* 读，两处位号须一致。 */
+uint32_t
+pan_encode_sbt_offset_and_flags(uint32_t src)
+{
+   uint32_t flags = src >> 24;
+   uint32_t ret = src & 0xffffffu;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0)
+      ret |= PAN_INSTANCE_FORCE_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) == 0)
+      ret |= PAN_INSTANCE_NO_FORCE_NOT_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0)
+      ret |= PAN_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0)
+      ret |= PAN_INSTANCE_TRIANGLE_FLIP_FACING;
+   if ((flags & (1u << 4)) != 0)
+      ret |= 1u << 27;
+   if ((flags & (1u << 5)) != 0)
+      ret |= 1u << 26;
+   return ret;
+}
+
+/* 底层结构指针上的标志，照 RADV 的 radv_encode_blas_pointer_flags。程序化图元的
+ * 底层结构不能开三角形的剔除，也不看正反面。 */
+uint64_t
+pan_encode_blas_pointer_flags(uint32_t flags, uint32_t geometry_type)
+{
+   uint64_t ptr_flags = 0;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR) != 0)
+      ptr_flags |= PAN_BLAS_POINTER_FORCE_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) != 0)
+      ptr_flags |= PAN_BLAS_POINTER_FORCE_NON_OPAQUE;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR) != 0 ||
+       geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR)
+      ptr_flags |= PAN_BLAS_POINTER_DISABLE_TRI_CULL;
+   if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0)
+      ptr_flags |= PAN_BLAS_POINTER_FLIP_FACING;
+
+   if (geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      ptr_flags |= PAN_BLAS_POINTER_SKIP_AABBS;
+   else
+      ptr_flags |= PAN_BLAS_POINTER_SKIP_TRIANGLES;
+
+   return ptr_flags;
+}
+
+/* 按几何号从 OMM 链接输入表取这一份几何的项，按三角形序号读 OMM 下标。三角形
+ * 序号是几何内的序号（公共运行时填的 triangle_id 从 0 起）。只有该格式的最大四个
+ * 无符号值（u8 0xFC～0xFF、u16 0xFFFC～0xFFFF、u32 0xFFFFFFFC～0xFFFFFFFF）是
+ * VkOpacityMicromapSpecialIndexKHR 的特殊下标，映射到 32 位的 -1～-4 原样返回；
+ * 其余（包括 0x80、0x8000、0x80000000）是普通下标，加 baseTriangle。没有下标缓冲
+ * 时三角形序号加 baseTriangle 即 OMM 数组的项号。 */
+uint32_t
+pan_omm_index(VOID_REF inputs, uint32_t geometry, uint32_t triangle)
+{
+   REF(pan_accel_struct_omm_input) omm_input = REF(pan_accel_struct_omm_input)(
+      OFFSET(inputs, geometry * SIZEOF(pan_accel_struct_omm_input)));
+   uint32_t format = DEREF(omm_input).index_format;
+   uint32_t raw;
+
+   if (format == PAN_OMM_INDEX_NONE) {
+      raw = triangle;
+   } else {
+      uint64_t addr = DEREF(omm_input).index_buffer +
+                      uint64_t(triangle) * DEREF(omm_input).index_stride;
+
+      if (format == PAN_OMM_INDEX_U8)
+         raw = uint32_t(DEREF(REF(uint8_t)(addr)));
+      else if (format == PAN_OMM_INDEX_U16)
+         raw = uint32_t(DEREF(REF(uint16_t)(addr)));
+      else
+         raw = DEREF(REF(uint32_t)(addr));
+   }
+
+   uint32_t special_max;
+   if (format == PAN_OMM_INDEX_U8)
+      special_max = 0xffu;
+   else if (format == PAN_OMM_INDEX_U16)
+      special_max = 0xffffu;
+   else if (format == PAN_OMM_INDEX_U32)
+      special_max = 0xffffffffu;
+   else
+      special_max = 0;
+
+   if (special_max != 0 && raw >= special_max - 3u)
+      return 0xffffffffu - (special_max - raw);
+
+   return raw + DEREF(omm_input).base_triangle;
+}
+
+/* 三角形的叶结点，照 RADV 的 radv_encode_triangle_gfx10_3。id 是 RADV 给硬件重心
+ * 坐标的控制字（低位 9），软件求交不读；要求传播剔除标志时把不透明位放最高位，
+ * 与 RADV 同值。OMM 下标写 reserved[0]，reserved[1] 记这份几何是否带 OMM 链接：
+ * 带链接时 reserved[1] 为 1，不带时写 0（遍历据此决定要不要读 OMM）。 */
+void
+pan_encode_triangle(VOID_REF dst_addr, vk_ir_triangle_node src)
+{
+   REF(pan_bvh_triangle_node) dst = REF(pan_bvh_triangle_node)(dst_addr);
+
+   uint32_t barycentrics_control = 9;
+   if (VK_BUILD_FLAG(VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS)) {
+      bool opaque = (src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
+      barycentrics_control |= (opaque ? 128 : 0);
+   }
+
+   bool linked = false;
+   if (args.omm_inputs != 0) {
+      uint32_t geometry = src.geometry_id_and_flags & 0x0fffffffu;
+      REF(pan_accel_struct_omm_input) omm_input = REF(pan_accel_struct_omm_input)(
+         OFFSET(args.omm_inputs, geometry * SIZEOF(pan_accel_struct_omm_input)));
+
+      linked = (DEREF(omm_input).flags & PAN_OMM_INPUT_LINKED) != 0;
+      if (linked)
+         DEREF(dst).reserved[0] =
+            pan_omm_index(args.omm_inputs, geometry, src.triangle_id);
+   }
+   DEREF(dst).reserved[1] = linked ? 1 : 0;
+
+   DEREF(dst).coords = src.coords;
+   DEREF(dst).triangle_id = src.triangle_id;
+   DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+   DEREF(dst).id = barycentrics_control;
+}
+
+/* 程序化图元的叶结点，照 RADV 的 radv_encode_aabb_gfx10_3。 */
+void
+pan_encode_aabb(VOID_REF dst_addr, vk_ir_aabb_node src)
+{
+   REF(pan_bvh_aabb_node) dst = REF(pan_bvh_aabb_node)(dst_addr);
+
+   DEREF(dst).primitive_id = src.primitive_id;
+   DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+}
+
+/* 实例的叶结点，照 RADV 的 radv_encode_instance_gfx10_3。bvh_ptr 存底层结构的根
+ * 结点号（地址预先移位与掩码），高位放实例标志与底层结构的几何类型标志。 */
+void
+pan_encode_instance(VOID_REF dst_addr, vk_ir_instance_node src)
+{
+   REF(pan_bvh_instance_node) dst = REF(pan_bvh_instance_node)(dst_addr);
+
+   pan_accel_struct_header blas_header =
+      DEREF(REF(pan_accel_struct_header)(src.base_ptr));
+
+   uint64_t ptr = PAN_BVH_ADDR_TO_NODE(src.base_ptr + blas_header.bvh_offset);
+   if (VK_BUILD_FLAG(VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS))
+      ptr |= pan_encode_blas_pointer_flags(src.sbt_offset_and_flags >> 24,
+                                           blas_header.geometry_type);
+
+   DEREF(dst).bvh_ptr = ptr;
+   DEREF(dst).bvh_offset = blas_header.bvh_offset;
+
+   mat4 transform = mat4(src.otw_matrix);
+   mat4 inv_transform = transpose(inverse(transpose(transform)));
+   DEREF(dst).wto_matrix = mat3x4(inv_transform);
+   DEREF(dst).otw_matrix = mat3x4(transform);
+
+   DEREF(dst).custom_instance_and_mask = src.custom_instance_and_mask;
+   DEREF(dst).sbt_offset_and_flags =
+      pan_encode_sbt_offset_and_flags(src.sbt_offset_and_flags);
+   DEREF(dst).instance_id = src.instance_id;
+}
+
+/* f32 到 f16 的保守取整，与 pan_bvh.h 的 C 实现 pan_bvh_f32_to_f16_bits 同一算法：
+ * up 为假时取不大于原值的最大值（包围盒的最小值向 -inf），up 为真时取不小于原值的
+ * 最小值（最大值向 +inf）。先用 packHalf2x16 取最近值（规范的四舍六入五成双），方向
+ * 不满足时把 16 位位型在数轴上往 ±inf 走一个 ULP：负数位型的数值随位型增大而减小，
+ * 正数相反。NaN 与 ±Inf 原样带过去，±0 保持符号。MesaInternal 的
+ * SpvOpFConvertRUMesa/RDMesa 在本驱动的着色器里不可用（bvh/meson.build 不传
+ * src/compiler/spirv 的包含方向），因此用标准写法。 */
+float16_t
+pan_f32_to_f16(float value, bool up)
+{
+   uint32_t bits = packHalf2x16(vec2(value, 0.0)) & 0xffffu;
+   float rounded = unpackHalf2x16(bits).x;
+
+   if (up ? rounded < value : rounded > value) {
+      bool negative = (bits & 0x8000u) != 0;
+      if (up)
+         bits = negative ? bits - 1u : bits + 1u;
+      else
+         bits = negative ? bits + 1u : bits - 1u;
+      rounded = unpackHalf2x16(bits).x;
+   }
+
+   return float16_t(rounded);
+}
+
+pan_bvh_aabb16
+pan_aabb_f32_to_f16(vk_aabb aabb)
+{
+   pan_bvh_aabb16 aabb16;
+   aabb16.min_x = pan_f32_to_f16(aabb.min.x, false);
+   aabb16.min_y = pan_f32_to_f16(aabb.min.y, false);
+   aabb16.min_z = pan_f32_to_f16(aabb.min.z, false);
+   aabb16.max_x = pan_f32_to_f16(aabb.max.x, true);
+   aabb16.max_y = pan_f32_to_f16(aabb.max.y, true);
+   aabb16.max_z = pan_f32_to_f16(aabb.max.z, true);
+   return aabb16;
+}
+
+vk_aabb
+pan_aabb_f16_to_f32(pan_bvh_aabb16 aabb16)
+{
+   vk_aabb aabb;
+   aabb.min.x = float(aabb16.min_x);
+   aabb.min.y = float(aabb16.min_y);
+   aabb.min.z = float(aabb16.min_z);
+   aabb.max.x = float(aabb16.max_x);
+   aabb.max.y = float(aabb16.max_y);
+   aabb.max.z = float(aabb16.max_z);
+   return aabb;
+}
+
+/* 这个内部结点的 IR 儿女里有没有 AABB 叶。AABB 叶的包围盒由可视化解码从父结点的
+ * coords 读（decode.comp 第 388～393 行），box16 的 coords 是 f16，解码结果会与输入
+ * 不再逐字节相同，因此这样的结点一律编成 box32。 */
+bool
+pan_ir_node_has_aabb_child(REF(vk_ir_box_node) node)
+{
+   uint32_t children[2] = DEREF(node).children;
+   for (uint32_t i = 0; i < 2; ++i) {
+      if (children[i] != VK_BVH_INVALID_NODE &&
+          ir_id_to_type(children[i]) == vk_ir_node_aabb)
+         return true;
+   }
+   return false;
+}
+
+/* 编码一个内部结点：node_id 是父结点给本结点分配的结点号。儿子不够四个时把面积
+ * 最大的内部儿子拆开；内部儿子从 dst_node_offset 分配一个槽（箱内按 box32 的大小
+ * 递增，box16 也占 128 字节），并经 bvh_offset 告知处理它的调用者；被拆开的儿子写
+ * VK_NULL_BVH_OFFSET。照 RADV 主循环的循环体。 */
+void
+pan_encode_internal_node(vk_ir_box_node src, uint32_t node_id,
+                         uint32_t dst_leaf_offset, uint32_t ir_leaf_node_size,
+                         uint32_t output_leaf_node_size)
+{
+   uint32_t flags = 0;
+
+   uint32_t found_child_count = 0;
+   uint32_t children[4] = {PAN_BVH_INVALID_NODE, PAN_BVH_INVALID_NODE,
+                           PAN_BVH_INVALID_NODE, PAN_BVH_INVALID_NODE};
+
+   for (uint32_t i = 0; i < 2; ++i)
+      if (src.children[i] != VK_BVH_INVALID_NODE)
+         children[found_child_count++] = src.children[i];
+
+   /* 四叉结点最多四个儿子：儿子不够时把面积最大的内部儿子拆开，把它的两个
+    * 儿子提上来，照 RADV。 */
+   while (found_child_count < 4) {
+      int32_t collapsed_child_index = -1;
+      float largest_surface_area = -INFINITY;
+
+      for (int32_t i = 0; i < found_child_count; ++i) {
+         if (ir_id_to_type(children[i]) != vk_ir_node_internal)
+            continue;
+
+         vk_aabb bounds =
+            DEREF(REF(vk_ir_node) OFFSET(args.intermediate_bvh,
+                                         ir_id_to_offset(children[i]))
+            ).aabb;
+
+         float surface_area = aabb_surface_area(bounds);
+         if (surface_area > largest_surface_area || collapsed_child_index == -1) {
+            largest_surface_area = surface_area;
+            collapsed_child_index = i;
+         }
+      }
+
+      if (collapsed_child_index != -1) {
+         REF(vk_ir_box_node) child_node =
+            REF(vk_ir_box_node) OFFSET(args.intermediate_bvh,
+                                       ir_id_to_offset(children[collapsed_child_index]));
+         uint32_t grandchildren[2] = DEREF(child_node).children;
+         uint32_t valid_grandchild_count = 0;
+
+         if (grandchildren[1] != VK_BVH_INVALID_NODE)
+            ++valid_grandchild_count;
+
+         if (grandchildren[0] != VK_BVH_INVALID_NODE)
+            ++valid_grandchild_count;
+         else
+            grandchildren[0] = grandchildren[1];
+
+         if (valid_grandchild_count > 1)
+            children[found_child_count++] = grandchildren[1];
+
+         if (valid_grandchild_count > 0)
+            children[collapsed_child_index] = grandchildren[0];
+         else {
+            found_child_count--;
+            children[collapsed_child_index] = children[found_child_count];
+         }
+
+         atomicExchange(DEREF(child_node).bvh_offset, VK_NULL_BVH_OFFSET);
+      } else
+         break;
+   }
+
+   /* box16 只在编码键的 PAN_BUILD_FLAG_USE_BOX16 位为 1 时产生。AABB 叶的包围盒由
+    * 可视化解码从父结点的 coords 读（decode.comp 第 388～393 行），box16 的 coords 是
+    * f16，解码结果会与输入不再逐字节相同；AABB 叶只出现在 AABB 几何的底层结构里，
+    * 而上面的四叉折叠可能把更下层的 AABB 叶提到本结点的儿子里，只判儿子自己的 IR
+    * 儿女不够，因此 AABB 几何的结构整棵都编成 box32（pan_ir_node_has_aabb_child 另作
+    * 一层防御）。根结点号固定是 box32（main 里取 PAN_BVH_ROOT_NODE），所以根一律
+    * box32。带 ALLOW_UPDATE 的结构不会拿到这一位，更新一遍只改写 box32。 */
+   bool use_box16 = VK_BUILD_FLAG(PAN_BUILD_FLAG_USE_BOX16) &&
+                    args.geometry_type != VK_GEOMETRY_TYPE_AABBS_KHR;
+   bool is_box16 = use_box16 && PAN_BVH_ID_TO_TYPE(node_id) == pan_bvh_node_box16;
+
+   REF(pan_bvh_box16_node) dst_node_f16 =
+      REF(pan_bvh_box16_node) OFFSET(args.output_bvh, PAN_BVH_ID_TO_OFFSET(node_id));
+   REF(pan_bvh_box32_node) dst_node_f32 =
+      REF(pan_bvh_box32_node) OFFSET(args.output_bvh, PAN_BVH_ID_TO_OFFSET(node_id));
+
+   for (uint32_t i = 0; i < found_child_count; ++i) {
+      uint32_t type = ir_id_to_type(children[i]);
+      uint32_t offset = ir_id_to_offset(children[i]);
+      uint32_t child_node_id;
+
+      vk_aabb child_aabb =
+         DEREF(REF(vk_ir_node) OFFSET(args.intermediate_bvh, offset)).aabb;
+
+      if (type == vk_ir_node_internal) {
+         REF(vk_ir_box_node) child_node =
+            REF(vk_ir_box_node) OFFSET(args.intermediate_bvh, offset);
+
+         /* 内部儿子按 RADV 第 184～203 行逐个判：f16 保守取整后的表面积小于 f32 的
+          * 1.5 倍，且儿子自己的 IR 儿女里没有 AABB 叶时才编成 box16。分配仍是
+          * box32 的 128 字节，槽位布局与 internal_node_end 都不变。 */
+         pan_bvh_aabb16 child_aabb16 = pan_aabb_f32_to_f16(child_aabb);
+         float surface_area_f16 =
+            aabb_surface_area(pan_aabb_f16_to_f32(child_aabb16));
+         float surface_area_f32 = aabb_surface_area(child_aabb);
+         bool child_use_f16 = use_box16 &&
+                              surface_area_f16 < surface_area_f32 * 1.5 &&
+                              !pan_ir_node_has_aabb_child(child_node);
+
+         uint32_t dst_offset =
+            atomicAdd(DEREF(args.header).dst_node_offset,
+                      SIZEOF(pan_bvh_box32_node));
+         child_node_id = PAN_BVH_PACK_NODE_ID(
+            dst_offset,
+            child_use_f16 ? pan_bvh_node_box16 : pan_bvh_node_box32);
+
+         atomicExchange(DEREF(child_node).bvh_offset, child_node_id);
+         flags |= (DEREF(child_node).flags & 0x3) << i * 8;
+      } else {
+         uint32_t child_index = offset / ir_leaf_node_size;
+         uint32_t dst_offset = dst_leaf_offset + child_index * output_leaf_node_size;
+
+         if (type == vk_ir_node_instance) {
+            vk_ir_instance_node src_instance =
+               DEREF(REF(vk_ir_instance_node)(OFFSET(args.intermediate_bvh, offset)));
+            pan_encode_instance(OFFSET(args.output_bvh, dst_offset), src_instance);
+            flags |= (src_instance.root_flags & 0x3) << i * 8;
+         } else {
+            uint32_t child_flags = fetch_child_flags(args.intermediate_bvh, children[i]);
+            flags |= (child_flags & 0x3) << i * 8;
+         }
+
+         child_node_id = PAN_BVH_PACK_NODE_ID(dst_offset, pan_ir_type_to_bvh_type(type));
+      }
+
+      /* box16 与 box32 的 coords 在同一偏移上叠放（都从 16 起），按本结点自己的类型
+       * 选一种写法。 */
+      if (is_box16)
+         DEREF(dst_node_f16).coords[i] = pan_aabb_f32_to_f16(child_aabb);
+      else
+         DEREF(dst_node_f32).coords[i] = child_aabb;
+
+      children[i] = child_node_id;
+      set_parent(child_node_id, node_id);
+   }
+
+   /* 无效的儿子的包围盒写 NaN：slab 测试对它必定不命中。两种结点的 NAN 写法不同。 */
+   if (is_box16) {
+      pan_bvh_aabb16 null_aabb;
+      null_aabb.min_x = NAN_F16;
+      null_aabb.min_y = NAN_F16;
+      null_aabb.min_z = NAN_F16;
+      null_aabb.max_x = NAN_F16;
+      null_aabb.max_y = NAN_F16;
+      null_aabb.max_z = NAN_F16;
+      for (uint32_t i = found_child_count; i < 4; ++i)
+         DEREF(dst_node_f16).coords[i] = null_aabb;
+   } else {
+      for (uint32_t i = found_child_count; i < 4; ++i) {
+         for (uint32_t comp = 0; comp < 3; ++comp) {
+            DEREF(dst_node_f32).coords[i].min[comp] = NAN;
+            DEREF(dst_node_f32).coords[i].max[comp] = NAN;
+         }
+      }
+   }
+
+   /* 结点内容写完再写儿子数组；儿子的 bvh_offset 已用原子操作写下。 */
+   memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                 gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                    gl_SemanticsMakeVisible);
+
+   if (is_box16) {
+      /* box16 结点没有 flags 字段：本驱动的 propagate_cull_flags 为 false，box32 的
+       * flags 本来也不写，两种结点在剔除标志上一致。 */
+      DEREF(dst_node_f16).children = children;
+   } else {
+      DEREF(dst_node_f32).children = children;
+      if (VK_BUILD_FLAG(VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS))
+         DEREF(dst_node_f32).flags = flags;
+   }
+}
+
+void
+main()
+{
+   /* 叶结点从 box32 根结点的后面开始，一个调用者编码一个叶结点。 */
+   uint32_t dst_leaf_offset =
+      PAN_BVH_ID_TO_OFFSET(PAN_BVH_ROOT_NODE) + SIZEOF(pan_bvh_box32_node);
+
+   uint32_t ir_leaf_node_size;
+   uint32_t output_leaf_node_size;
+   if (gl_GlobalInvocationID.x < args.leaf_node_count) {
+      switch (args.geometry_type) {
+      case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+         ir_leaf_node_size = SIZEOF(vk_ir_triangle_node);
+         output_leaf_node_size = SIZEOF(pan_bvh_triangle_node);
+
+         vk_ir_triangle_node src_node = DEREF(REF(vk_ir_triangle_node)(
+            OFFSET(args.intermediate_bvh,
+                   gl_GlobalInvocationID.x * ir_leaf_node_size)));
+         VOID_REF dst_node = OFFSET(
+            args.output_bvh,
+            dst_leaf_offset + gl_GlobalInvocationID.x * output_leaf_node_size);
+
+         pan_encode_triangle(dst_node, src_node);
+
+         break;
+      }
+      case VK_GEOMETRY_TYPE_AABBS_KHR: {
+         ir_leaf_node_size = SIZEOF(vk_ir_aabb_node);
+         output_leaf_node_size = SIZEOF(pan_bvh_aabb_node);
+
+         vk_ir_aabb_node src_node = DEREF(REF(vk_ir_aabb_node)(
+            OFFSET(args.intermediate_bvh,
+                   gl_GlobalInvocationID.x * ir_leaf_node_size)));
+         VOID_REF dst_node = OFFSET(
+            args.output_bvh,
+            dst_leaf_offset + gl_GlobalInvocationID.x * output_leaf_node_size);
+
+         pan_encode_aabb(dst_node, src_node);
+
+         break;
+      }
+      default:
+         /* 实例结点在下面写内部结点时按需编码：编码它们要从中间结点读底层结构的
+          * 地址，而未启用的叶结点里那个地址没有填。 */
+         ir_leaf_node_size = SIZEOF(vk_ir_instance_node);
+         output_leaf_node_size = SIZEOF(pan_bvh_instance_node);
+         break;
+      }
+   }
+
+   if (gl_GlobalInvocationID.x >= DEREF(args.header).ir_internal_node_count)
+      return;
+
+   /* 内部结点倒着编码，从根开始。 */
+   uint32_t global_id =
+      DEREF(args.header).ir_internal_node_count - 1 - gl_GlobalInvocationID.x;
+
+   uint32_t intermediate_leaf_nodes_size = args.leaf_node_count * ir_leaf_node_size;
+
+   REF(vk_ir_box_node) intermediate_internal_nodes =
+      REF(vk_ir_box_node) OFFSET(args.intermediate_bvh, intermediate_leaf_nodes_size);
+   REF(vk_ir_box_node) src_node =
+      INDEX(vk_ir_box_node, intermediate_internal_nodes, global_id);
+   vk_ir_box_node src = DEREF(src_node);
+
+   bool is_root_node = global_id == DEREF(args.header).ir_internal_node_count - 1;
+
+   /* 等父结点告知本结点的去向：父结点写入结点号（本结点要编码）或 VK_NULL_BVH_OFFSET
+    * （本结点已被父结点拆开，无事可做）。
+    *
+    * 与 RADV 不同处有两条（无参考，依据如下）：
+    *   - 等待的写法照 ANV（mesa:src/intel/vulkan/bvh/encode.comp 的同一循环）：
+    *     没等到的调用者不用 continue 跳回循环头，而是越过编码的一段走到循环尾。
+    *     Mali 的分支汇合按程序计数器选执行的线程（bifrost.h 的 bifrost_flow
+    *     "PC-encoded reconvergence"），同一子组里没等到的调用者若跳回循环头，程序
+    *     计数器总比要写结点号的父结点调用者小，父结点调用者一直轮不到执行，子组
+    *     永不结束[推断]。改成向前越过之后，要编码的调用者先执行完编码一段，
+    *     等待的调用者才回到循环头重读。
+    *   - 结点号的读与写都用原子操作：Mali 各核的一级缓存之间不保证一致，普通的读
+    *     可能一直读到本核缓存里的旧值，原子操作在二级缓存完成[推断]。同一次派发
+    *     里调用者之间只经这一个字段与 dst_node_offset 通信，其余输入都由前面的
+    *     派发写好，有派发之间的屏障。 */
+   for (;;) {
+      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
+                    gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable |
+                       gl_SemanticsMakeVisible);
+
+      uint32_t node_id = is_root_node ? PAN_BVH_ROOT_NODE
+                                      : atomicOr(DEREF(src_node).bvh_offset, 0u);
+      if (node_id != VK_UNKNOWN_BVH_OFFSET) {
+         if (node_id != VK_NULL_BVH_OFFSET)
+            pan_encode_internal_node(src, node_id, dst_leaf_offset,
+                                     ir_leaf_node_size, output_leaf_node_size);
+         break;
+      }
+   }
+
+   if (is_root_node) {
+      vk_aabb aabb = src.base.aabb;
+      if (DEREF(args.header).active_leaf_count == 0)
+         aabb = vk_aabb(vec3(NAN), vec3(NAN));
+
+      REF(pan_accel_struct_header) header =
+         REF(pan_accel_struct_header)(args.output_bvh - args.output_bvh_offset);
+      DEREF(header).bvh_offset = args.output_bvh_offset;
+      DEREF(header).root_flags = src.flags;
+      DEREF(header).aabb = aabb;
+
+      set_parent(PAN_BVH_ROOT_NODE, PAN_BVH_INVALID_NODE);
+   }
+}

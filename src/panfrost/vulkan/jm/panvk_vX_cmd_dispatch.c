@@ -33,8 +33,9 @@
 uint64_t
 panvk_per_arch(cmd_dispatch_prepare_tls)(
    struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *cs,
-   const struct pan_compute_dim *dim, bool indirect)
+   const struct pan_compute_dim *dim, bool indirect, bool reuse_wls)
 {
+   (void)reuse_wls;
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
    assert(batch);
@@ -53,6 +54,10 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       pan_query_core_count(&phys_dev->kmod.dev->props, &core_id_range);
       batch->tlsinfo.wls.instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
+      /* 这里仍用 libpanfrost 的 32 位乘：本板是 CSF（v10），WLS 走
+       * csf/panvk_vX_cmd_dispatch.c 的 64 位口径与覆盖核对；JM 路径在本板不可达，
+       * 要动它与那边的口径对齐时一并改（单测在 panvk_tls_layout 的 test_wls_layout
+       * 里已把 32 位截断的形状固定下来） */
       batch->wls_total_size = pan_calc_total_wls_size(
          batch->tlsinfo.wls.size, batch->tlsinfo.wls.instances, core_id_range);
    }
@@ -86,7 +91,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    };
    bool indirect = info->indirect.buffer_dev_addr != 0;
    uint64_t tsd = panvk_per_arch(cmd_dispatch_prepare_tls)(cmdbuf, cs,
-                                                           &wg_count, indirect);
+                                                           &wg_count, indirect,
+                                                           true);
 
    result = panvk_per_arch(cmd_prepare_push_descs)(
       cmdbuf, desc_state, cs->desc_info.used_set_mask);

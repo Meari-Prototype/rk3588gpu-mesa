@@ -1,0 +1,399 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ *
+ * 文档：VK-CMD-RAYQ、D12-ADV-RT
+ */
+
+#version 460
+
+/* 拷贝一遍：克隆、压缩、序列化与反序列化四种拷贝。序列化时写 56 字节的序列化头、头
+ * 之后的后记（顶层结构的底层结构地址数组，或引用 OMM 数组的底层结构的一个块），再写
+ * 结构本体；反序列化时读回头部之后的后记，把实例结点的 bvh_ptr 换回结点号、把底层
+ * 结构链接表各几何的 OMM 数组地址换成地址表里的新地址；克隆与压缩都只是搬结构本体。
+ *
+ * 结构照 RADV 的 mesa:src/amd/vulkan/bvh/copy.comp 与 Turnip 的同名文件
+ * （mesa:src/freedreno/vulkan/bvh/copy.comp）移植，派发的排法与拷贝循环与它们逐项
+ * 相同：一个调用者一次搬 16 字节，每次跳过"调用者总数乘 16"，实例结点在搬它的那次
+ * 调用里就地改写 bvh_ptr，不另加同步。与两处参考不同处：
+ *   - 序列化头由本着色器写：两处参考都在提交命令前用主机侧的缓冲拷贝写 56 字节头里
+ *     的两个 UUID，本驱动的加速结构缓冲没有主机侧可写的映射，两个 UUID 随推常量给
+ *     出（pan_build_interface.h 的 copy_args）；序列化大小、反序列化大小与计数三个
+ *     字段仍由调用者 0 写，与参考相同；
+ *   - 没有 RADV 的 BVH8 与 GFX12 分支：本格式的叶结点按应用给的顺序排（见
+ *     encode.comp），不按 GFX12 的批次重排；
+ *   - 模式是 pan_build_interface.h 的 PAN_COPY_MODE_*，克隆与压缩搬的字节相同，压缩
+ *     另改写目标头部的 d3d12_current_size（反序列化同样改写）。
+ *
+ * 引用 OMM 数组的底层结构（T89）：头里的 +48 写块数 1、+52 写后记类型 BLOCKS
+ * （0xffffffff），头之后是 16 字节的块头 {类型 0 = OMM, 填充 0, 地址个数 = 几何数}，
+ * 再按几何序列出各几何的 OMM 数组地址（从源结构头部 instance_offset 指向的链接表读，
+ * 没有数组的几何写 0 = null，规范允许夹 null 项）。反序列化按 +48/+52 判：BLOCKS 时
+ * 本体从 56 + 16 + 8·几何数 起，搬完之后由搬链接表那一段 16 字节的调用者把目的结构里
+ * 该几何的 omm_addr 换到地址表里的新地址（只改 omm_addr，flags 与 reserved 保持本体
+ * 里拷来的值：规范只允许重定位）；块类型不是 OMM 时不搬任何字节（本体起点算不出来）。
+ * 顶层结构仍是 56 + 8·实例数 的底层指针数组，不带 OMM 的底层结构与 OMM 数组仍是 56
+ * 字节头加本体，三条老路径的字节与改动前逐字节相同。
+ *
+ * D3D12 的 OMM 数组（T88）：D3D12 的拷贝入口只给地址，源是加速结构还是 OMM 数组
+ * 在录制时看不出来，由本文件的着色器按源头部的第一个双字区分——OMM 数组的头以魔数
+ * 0x314d4d4f 开头（奇数），加速结构的头以 64 字节对齐的 bvh_offset 开头（低 6 位为
+ * 0，不可能是奇数）。OMM 数组的一支只搬"头 + 描述 + 数据区"（头部记的压缩后大小），
+ * 序列化写 56 字节的 HEADER1（两段 UUID、序列化大小、反序列化大小、块数 0 与块尾
+ * 类型 0）。OMM 格式的兼容 UUID 由加速结构的兼容 UUID 推出：字 0 换成 "PANM"，字 1
+ * 的高 16 位是同一个架构号、低 16 位换成 OMM 格式版本（bvh/pan_omm.h）。反序列化时
+ * OMM 数组的本体在 56 字节头之后（块数为 0；加速结构的本体在头与后记之后，头之后
+ * 第一个双字是实例指针或块头，按 256 字节对齐的实例指针不会是奇数魔数，块头的类型
+ * 是 0）。
+ *
+ * 模式 4～7 是 D3D12 的构建后信息（4 + InfoType）：只由调用者 0 读源头部的一个或两
+ * 个字段写到目的地址，同样按魔数分两种对象。它复用这一份管线与推常量，省掉一份只写
+ * 8 字节的着色器；加速结构的四种字段与 d3d12 一侧的拷贝计划相同（压缩后大小、工具
+ * 可视化的解码大小、序列化大小与实例个数或块数、当前大小）。OMM 数组没有单独的当前
+ * 大小字段，当前大小与压缩后大小相同。
+ */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#include "pan_bvh.h"
+#include "pan_build_interface.h"
+#include "pan_omm.h"
+
+layout(push_constant) uniform CONSTS {
+   copy_args args;
+};
+
+/* 构建后信息的四个模式（D3D12 一侧的 panvk_d3d12_rt.c 用同一组编号）。 */
+#define PAN_COPY_MODE_POSTBUILD_COMPACTED_SIZE      4u
+#define PAN_COPY_MODE_POSTBUILD_TOOLS_VISUALIZATION 5u
+#define PAN_COPY_MODE_POSTBUILD_SERIALIZATION       6u
+#define PAN_COPY_MODE_POSTBUILD_CURRENT_SIZE        7u
+
+/* 序列化头（D3D12 的 HEADER1，56 字节）的布局与后记类型见 pan_bvh.h 的
+ * pan_accel_struct_serialization_header：32 字节驱动匹配标识、序列化大小、反序列化
+ * 大小、计数（或块数）与后记类型。OMM 数组的块数为 0、后记类型为 0，后 8 字节因此
+ * 全 0，与旧头的"实例个数 0"逐字节相同。键值取自 pan_bvh.h 的 PAN_SER_*。 */
+
+/* 工具可视化的固定布局，与 decode.comp 的同名常量一致：8 字节头、40 字节的
+ * D3D12_RAYTRACING_OPACITY_MICROMAP_ARRAY_DESC、26 项 12 字节的直方图、每项 8 字节
+ * 的逐项描述，数据区从 128 字节对齐处开始（输入缓冲要 128 字节对齐）。 */
+#define PAN_OMM_VIS_HEADER_SIZE        8u
+#define PAN_OMM_VIS_DESC_SIZE          40u
+#define PAN_OMM_VIS_HISTOGRAM_COUNT    26u
+#define PAN_OMM_VIS_HISTOGRAM_SIZE     (PAN_OMM_VIS_HISTOGRAM_COUNT * 12u)
+#define PAN_OMM_VIS_DESC_OFFSET        \
+   (PAN_OMM_VIS_HEADER_SIZE + PAN_OMM_VIS_DESC_SIZE + PAN_OMM_VIS_HISTOGRAM_SIZE)
+
+/* OMM 数组的可视化解码大小：头与两份描述之后按 128 字节对齐放数据区。 */
+uint64_t
+pan_omm_vis_decoded_size(REF(pan_omm_header) header)
+{
+   uint64_t data_offset =
+      (uint64_t(PAN_OMM_VIS_DESC_OFFSET) +
+       uint64_t(DEREF(header).triangle_count) * 8u + 127u) &
+      ~uint64_t(127u);
+
+   return data_offset + DEREF(header).data_size;
+}
+
+/* 一个对象是不是 OMM 数组：头部的第一个双字等于魔数。 */
+bool
+pan_is_omm(uint64_t addr)
+{
+   return DEREF(REF(uint32_t)(addr)) == PAN_OMM_MAGIC;
+}
+
+/* 一个加速结构是不是带 OMM 链接表的底层结构：底层结构的 instance_offset 存链接表的
+ * 偏移（0 表示没有几何带 OMM 链接），顶层结构的这个字段存实例数组的起点。序列化时
+ * 是否写后记的 OMM 块、构建后信息的第二项都按它判。 */
+bool
+pan_as_has_omm_link(REF(pan_accel_struct_header) header)
+{
+   return DEREF(header).geometry_type != VK_GEOMETRY_TYPE_INSTANCES_KHR &&
+          DEREF(header).instance_offset != 0u;
+}
+
+/* OMM 数组的拷贝：克隆与压缩搬本体，序列化先写 56 字节头再搬本体，反序列化从头的
+ * 后面搬本体。一个调用者一次搬 4 字节（本体按 4 字节对齐，见 pan_omm_layout）。 */
+void
+pan_copy_omm(uint64_t src, uint64_t dst)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t lanes = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+   REF(pan_omm_header) header = REF(pan_omm_header)(src);
+   uint64_t size = DEREF(header).compacted_size;
+   uint64_t body_dst = dst;
+
+   if (args.mode == PAN_COPY_MODE_SERIALIZE) {
+      if (global_id == 0) {
+         /* 前 16 字节是驱动 UUID；后 16 字节是 OMM 格式的兼容 UUID，由加速结构的
+          * 兼容 UUID 换出字 0 与字 1 的低 16 位。 */
+         for (uint32_t i = 0; i < 4; ++i) {
+            DEREF(REF(uint32_t)(OFFSET(dst, 4 * i))) = args.driver_uuid[i];
+            DEREF(REF(uint32_t)(OFFSET(dst, 16 + 4 * i))) = 0u;
+         }
+         DEREF(REF(uint32_t)(OFFSET(dst, 16))) = 0x50414e4du;
+         DEREF(REF(uint32_t)(OFFSET(dst, 20))) =
+            PAN_OMM_FORMAT_VERSION | (args.compat_uuid[1] & 0xffff0000u);
+
+         DEREF(REF(uint64_t)(OFFSET(dst, 32))) =
+            uint64_t(PAN_SER_HEADER_SIZE) + size;
+         DEREF(REF(uint64_t)(OFFSET(dst, 40))) = size;
+         DEREF(REF(uint64_t)(OFFSET(dst, 48))) = 0u;
+      }
+      body_dst = dst + uint64_t(PAN_SER_HEADER_SIZE);
+   }
+
+   uint64_t increment = uint64_t(lanes) * 4u;
+   for (uint64_t offset = uint64_t(global_id) * 4u; offset < size;
+        offset += increment)
+      DEREF(REF(uint32_t)(body_dst + offset)) =
+         DEREF(REF(uint32_t)(src + offset));
+}
+
+/* 构建后信息：只有调用者 0 写，读源头部的一个或两个字段。两种对象的字段位置与
+ * 目标字节数见 D3D12 的构建后信息一节。目的地的对齐只要求 4 字节（DDI 的
+ * DestBuffer），64 位的值按两个 32 位字写，不做未对齐的 64 位访问。 */
+void
+pan_write_u64_words(uint64_t addr, uint64_t value)
+{
+   DEREF(REF(uint32_t)(addr)) = uint32_t(value & 0xfffffffful);
+   DEREF(REF(uint32_t)(addr + 4u)) = uint32_t(value >> 32);
+}
+
+void
+pan_copy_postbuild_info(void)
+{
+   if (gl_GlobalInvocationID.x != 0)
+      return;
+
+   uint64_t src = args.src_addr;
+   uint64_t dst = args.dst_addr;
+
+   if (pan_is_omm(src)) {
+      REF(pan_omm_header) header = REF(pan_omm_header)(src);
+
+      if (args.mode == PAN_COPY_MODE_POSTBUILD_TOOLS_VISUALIZATION) {
+         pan_write_u64_words(dst, pan_omm_vis_decoded_size(header));
+      } else if (args.mode == PAN_COPY_MODE_POSTBUILD_SERIALIZATION) {
+         pan_write_u64_words(
+            dst, uint64_t(PAN_SER_HEADER_SIZE) +
+                    DEREF(header).compacted_size);
+         pan_write_u64_words(OFFSET(dst, 8), 0u);
+      } else {
+         /* 压缩后大小与当前大小：OMM 数组没有单独的当前大小字段，两者相同。 */
+         pan_write_u64_words(dst, DEREF(header).compacted_size);
+      }
+      return;
+   }
+
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(src);
+
+   if (args.mode == PAN_COPY_MODE_POSTBUILD_TOOLS_VISUALIZATION) {
+      pan_write_u64_words(dst, DEREF(header).tools_decoded_size);
+   } else if (args.mode == PAN_COPY_MODE_POSTBUILD_SERIALIZATION) {
+      /* 第二项在顶层结构是底层指针个数，在引用 OMM 数组的底层结构是块数 1，其余
+       * 是 0——与序列化头 +48 同一个数（DXR 的
+       * NumBottomLevelAccelerationStructureHeaderAndPointerListPairs）。 */
+      pan_write_u64_words(dst, DEREF(header).serialization_size);
+      pan_write_u64_words(OFFSET(dst, 8),
+                          uint64_t(pan_ser_count(pan_as_has_omm_link(header),
+                                                 DEREF(header).instance_count)));
+   } else if (args.mode == PAN_COPY_MODE_POSTBUILD_CURRENT_SIZE) {
+      /* 32 位的当前大小写到低 4 字节，高 4 字节写 0。 */
+      DEREF(REF(uint32_t)(dst)) = DEREF(header).d3d12_current_size;
+      DEREF(REF(uint32_t)(OFFSET(dst, 4))) = 0u;
+   } else {
+      pan_write_u64_words(dst, DEREF(header).compacted_size);
+   }
+}
+
+void
+main(void)
+{
+   /* 构建后信息的四个模式先分出去：它们不搬本体。 */
+   if (args.mode >= PAN_COPY_MODE_POSTBUILD_COMPACTED_SIZE) {
+      pan_copy_postbuild_info();
+      return;
+   }
+
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   uint32_t lanes = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+   uint32_t increment = lanes * 16;
+
+   uint64_t copy_src_addr = args.src_addr;
+   uint64_t copy_dst_addr = args.dst_addr;
+   /* 反序列化的源是不是块格式（后记类型 BLOCKS）：是的话本体之后还要把目的结构链接
+    * 表各几何的 OMM 数组地址换成地址表里的新地址。ser_pointer_count 是地址表里可用的
+    * 项数（规范允许只列有对象的项，比几何数少时按少的算）。 */
+   bool ser_has_block = false;
+   uint64_t ser_pointer_count = 0;
+
+   /* 反序列化时结构本体的起点在序列化头与后记之后。后记按头里的 +48（底层指针个数或
+    * 块数）与 +52（后记类型）判：BLOCKS 时是一个块头加地址表，其余是底层指针数组。
+    * OMM 数组的块数为 0，本体紧接在 56 字节头之后。判定本身在 pan_bvh.h 的
+    * pan_ser_postamble_layout（主机单测直接喂取值核它）：块数不是 1 或块类型不是本驱动
+    * 写的 OMM 时不搬任何字节——本体起点算不出来。这里只负责把取值从镜像里读出来，
+    * 块头只在"后记类型是 BLOCKS 且块数是 1"时读：别的镜像可能连这 16 字节都没有。
+    * 头之后第一个双字是 OMM 魔数时按 OMM 处理（实例指针按 256 字节对齐，块头类型是
+    * 0，都不会是奇数魔数）。 */
+   if (args.mode == PAN_COPY_MODE_DESERIALIZE) {
+      REF(pan_accel_struct_serialization_header) ser_header =
+         REF(pan_accel_struct_serialization_header)(args.src_addr);
+      const uint32_t ser_count = DEREF(ser_header).instance_or_block_count;
+      const uint32_t ser_postamble_type = DEREF(ser_header).postamble_type;
+      uint32_t block_type = 0u;
+      uint64_t block_pointer_count = 0u;
+
+      if (ser_postamble_type == PAN_SER_POSTAMBLE_BLOCKS && ser_count == 1u) {
+         REF(pan_accel_struct_serialization_block) block =
+            REF(pan_accel_struct_serialization_block)(
+               OFFSET(args.src_addr, PAN_SER_HEADER_SIZE));
+
+         block_type = DEREF(block).type;
+         block_pointer_count = DEREF(block).pointer_count;
+      }
+
+      pan_ser_postamble postamble = pan_ser_postamble_layout(
+         ser_count, ser_postamble_type, block_type, block_pointer_count);
+
+      if (!postamble.supported)
+         return;
+
+      copy_src_addr += uint64_t(PAN_SER_HEADER_SIZE) + postamble.size;
+      ser_has_block = ser_postamble_type == PAN_SER_POSTAMBLE_BLOCKS;
+      ser_pointer_count = ser_has_block ? block_pointer_count : 0u;
+   }
+
+   if (pan_is_omm(copy_src_addr)) {
+      pan_copy_omm(copy_src_addr, copy_dst_addr);
+      return;
+   }
+
+   REF(pan_accel_struct_header) header = REF(pan_accel_struct_header)(copy_src_addr);
+
+   /* 底层结构的地址数组紧跟在序列化头之后。反序列化从头之后读，序列化写往目标缓冲
+    * 头之后；拷贝模式不用这两项，下面把结点区间清空。 */
+   uint64_t instance_base = args.src_addr + SIZEOF(pan_accel_struct_serialization_header);
+   uint64_t node_offset = DEREF(header).instance_offset;
+   uint64_t node_end = DEREF(header).instance_count * SIZEOF(pan_bvh_instance_node);
+   if (node_end > 0)
+      node_end += node_offset;
+
+   /* 反序列化改链接表用的两项：链接表在结构本体里的偏移（头部 instance_offset 在
+    * 底层结构里存的就是它）与几何数。 */
+   uint64_t omm_link_offset = DEREF(header).instance_offset;
+   uint64_t omm_geometry_count = uint64_t(DEREF(header).geometry_count);
+
+   if (args.mode == PAN_COPY_MODE_SERIALIZE) {
+      REF(pan_accel_struct_header) src_header =
+         REF(pan_accel_struct_header)(args.src_addr);
+      const bool has_omm_link = pan_as_has_omm_link(src_header);
+      const uint64_t geometry_count = uint64_t(DEREF(src_header).geometry_count);
+
+      /* 头与后记：引用 OMM 数组的底层结构是一个块（16 + 8·几何数），顶层结构是底层
+       * 指针数组（8·实例数），其余没有后记。 */
+      copy_dst_addr +=
+         pan_bvh_serialization_extra(has_omm_link, DEREF(src_header).geometry_count,
+                                     DEREF(src_header).instance_count);
+
+      if (global_id == 0) {
+         REF(pan_accel_struct_serialization_header) ser_header =
+            REF(pan_accel_struct_serialization_header)(args.dst_addr);
+
+         /* 头的前 32 字节是两个 UUID，各 4 个 32 位字。 */
+         for (uint32_t i = 0; i < 4; ++i) {
+            DEREF(REF(uint32_t)(OFFSET(args.dst_addr, 4 * i))) = args.driver_uuid[i];
+            DEREF(REF(uint32_t)(OFFSET(args.dst_addr, 16 + 4 * i))) = args.compat_uuid[i];
+         }
+
+         DEREF(ser_header).serialization_size = DEREF(header).serialization_size;
+         DEREF(ser_header).compacted_size = DEREF(header).compacted_size;
+         DEREF(ser_header).instance_or_block_count =
+            pan_ser_count(has_omm_link, DEREF(header).instance_count);
+         DEREF(ser_header).postamble_type = pan_ser_postamble_type(has_omm_link);
+
+         if (has_omm_link) {
+            /* 块头：类型 OMM、填充 0、地址个数是几何数。 */
+            REF(pan_accel_struct_serialization_block) block =
+               REF(pan_accel_struct_serialization_block)(
+                  OFFSET(args.dst_addr, PAN_SER_HEADER_SIZE));
+            DEREF(block).type = PAN_SER_BLOCK_TYPE_OPACITY_MICROMAPS;
+            DEREF(block).reserved = 0u;
+            DEREF(block).pointer_count = geometry_count;
+
+            /* 地址表按几何序：从源结构链接表读各几何的 OMM 数组地址，没有数组的几何
+             * 写 0（规范允许夹 null 项）。链接表的偏移在头部 instance_offset。 */
+            uint64_t link_base = args.src_addr + omm_link_offset;
+
+            for (uint32_t i = 0; i < uint32_t(geometry_count); i++) {
+               DEREF(INDEX(uint64_t, OFFSET(args.dst_addr,
+                                            PAN_SER_FIRST_BLOCK_POINTER_OFFSET),
+                           i)) = DEREF(INDEX(pan_accel_struct_omm_link, link_base, i))
+                                     .omm_addr;
+            }
+         }
+      }
+
+      instance_base = args.dst_addr + SIZEOF(pan_accel_struct_serialization_header);
+   } else if (args.mode == PAN_COPY_MODE_COPY || args.mode == PAN_COPY_MODE_COMPACT) {
+      node_end = 0;
+   }
+
+   /* 压缩与反序列化的结果按 DXR 报压缩后大小：搬头部里 d3d12_current_size 所在那块
+    * 16 字节的调用者在搬完之后改写它，同一调用者先写后改，不需要另加同步。 */
+   bool set_current_size =
+      args.mode == PAN_COPY_MODE_COMPACT || args.mode == PAN_COPY_MODE_DESERIALIZE;
+   uint64_t current_size_block = uint64_t(PAN_HEADER_D3D12_CURRENT_SIZE_OFFSET & ~15);
+
+   uint64_t size = DEREF(header).compacted_size;
+   for (uint64_t offset = global_id * 16; offset < size; offset += increment) {
+      DEREF(REF(uvec4)(copy_dst_addr + offset)) =
+         DEREF(REF(uvec4)(copy_src_addr + offset));
+
+      if (set_current_size && offset == current_size_block) {
+         DEREF(REF(pan_accel_struct_header)(copy_dst_addr)).d3d12_current_size =
+            uint32_t(size);
+      }
+
+      /* 反序列化的地址表把各几何的 OMM 数组换到新地址：搬完这一段 16 字节的调用者
+       * 就地改 omm_addr。链接表每项 16 字节且 16 字节对齐（头部 112 字节加 16 字节
+       * 一项的几何表），因此每项恰是一个 16 字节的块。只改 omm_addr，flags 与
+       * reserved 保持本体里拷来的值：规范只允许重定位，不允许换内容。 */
+      if (ser_has_block && offset >= omm_link_offset &&
+          offset < omm_link_offset + omm_geometry_count * SIZEOF(pan_accel_struct_omm_link) &&
+          (offset - omm_link_offset) % SIZEOF(pan_accel_struct_omm_link) == 0) {
+         uint64_t idx =
+            (offset - omm_link_offset) / SIZEOF(pan_accel_struct_omm_link);
+         if (idx < ser_pointer_count) {
+            uint64_t omm_addr =
+               DEREF(INDEX(uint64_t,
+                           OFFSET(args.src_addr,
+                                  PAN_SER_FIRST_BLOCK_POINTER_OFFSET),
+                           idx));
+            DEREF(REF(pan_accel_struct_omm_link)(copy_dst_addr + offset)).omm_addr =
+               omm_addr;
+         }
+      }
+
+      /* 条件保证这块 16 字节是某个实例结点的起点：128 字节的结点由 8 次 16 字节的
+       * 拷贝拼成，只在起点那次改写 bvh_ptr。 */
+      if (offset < node_end && offset >= node_offset &&
+          (offset - node_offset) % SIZEOF(pan_bvh_instance_node) == 0) {
+         uint64_t idx = (offset - node_offset) / SIZEOF(pan_bvh_instance_node);
+
+         uint32_t bvh_offset =
+            DEREF(REF(pan_bvh_instance_node)(copy_src_addr + offset)).bvh_offset;
+         if (args.mode == PAN_COPY_MODE_SERIALIZE) {
+            DEREF(INDEX(uint64_t, instance_base, idx)) =
+               PAN_BVH_NODE_TO_ADDR(
+                  DEREF(REF(pan_bvh_instance_node)(copy_src_addr + offset)).bvh_ptr) -
+               bvh_offset;
+         } else { /* PAN_COPY_MODE_DESERIALIZE */
+            uint64_t blas_addr = DEREF(INDEX(uint64_t, instance_base, idx));
+            DEREF(REF(pan_bvh_instance_node)(copy_dst_addr + offset)).bvh_ptr =
+               PAN_BVH_ADDR_TO_NODE(blas_addr + bvh_offset);
+         }
+      }
+   }
+}

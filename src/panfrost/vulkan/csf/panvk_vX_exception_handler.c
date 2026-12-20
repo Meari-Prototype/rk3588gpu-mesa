@@ -7,6 +7,7 @@
 
 #include "panvk_cmd_buffer.h"
 #include "panvk_device.h"
+#include "panvk_tiler_oom_diag.h"
 
 static enum cs_reg_perm
 tiler_oom_reg_perm_cb(struct cs_builder *b, unsigned reg)
@@ -23,13 +24,21 @@ tiler_oom_reg_perm_cb(struct cs_builder *b, unsigned reg)
    return CS_REG_RW;
 }
 
+/* 增量渲染一层的暂存描述符。get_fb_descs 为三轮增量渲染各建了一组完整的描述符
+ * （每个启用的层一份），这里把本层的那一份整份复制到暂存描述符，再从本层的普通
+ * 描述符取两项运行期才确定的内容：
+ *   - 含首发顶点的一个字（PANVK_FBD_PROVOKING_VERTEX_WORD_OFFSET）；
+ *   - Tiler：并发使用的命令缓冲里平铺器描述符在描述符环形缓冲里，地址只写在普通
+ *     描述符的运行期副本上。
+ * 整份复制的做法同上游 panvk_vX_exception_handler.c 的 copy_fbd；上游只取
+ * Tiler，不取首发顶点的字。本实现同样整份复制：普通描述符的第 0、6、7、12 字、
+ * 深度模板扩展的第 0 字与各渲染目标的第 1 字都由 cs_copy_ir_fbd 从运行期副本取，
+ * 第 0 字里的层内序号按"第 n 份描述符就是第 n 层"递推；稀疏的多视图掩码下也成立。 */
 void
-panvk_per_arch(cs_patch_ir_state)(
-   struct cs_builder *b, const struct cs_tracing_ctx *tracing_ctx,
-   bool has_zs_ext, uint32_t rt_count, struct cs_index remaining_layers_in_td,
-   struct cs_index current_fbd_ptr_reg, struct cs_index ir_desc_info_ptr,
-   struct cs_index ir_fbd_word_0, struct cs_index scratch_fbd_ptr_reg,
-   struct cs_index scratch_registers_5)
+panvk_per_arch(cs_copy_ir_fbd)(
+   struct cs_builder *b, bool has_zs_ext, uint32_t rt_count,
+   struct cs_index layer_fbd_ptr_reg, struct cs_index ir_fbd_ptr_reg,
+   struct cs_index scratch_fbd_ptr_reg, struct cs_index scratch_registers_5)
 {
    assert(scratch_registers_5.type == CS_INDEX_REGISTER &&
           "invalid register type");
@@ -37,16 +46,8 @@ panvk_per_arch(cs_patch_ir_state)(
 
    const uint32_t fbd_size = get_fbd_size(has_zs_ext, rt_count);
 
-   /* Calculate the *used* ir_desc_infos size */
-   const uint32_t used_ir_desc_info_size = sizeof(struct panvk_ir_fbd_info) +
-                                           (has_zs_ext ? sizeof(uint32_t) : 0) +
-                                           rt_count * sizeof(uint32_t);
-
    struct cs_index copy_fbd_staging_regs =
       cs_extract_tuple(b, scratch_registers_5, 0, 4);
-   struct cs_index copy_fbd_dword_6_reg =
-      cs_extract64(b, scratch_registers_5, 0);
-   struct cs_index copy_fbd_word_reg = cs_extract32(b, scratch_registers_5, 2);
    struct cs_index fbd_offset_reg = cs_extract32(b, scratch_registers_5, 4);
 
    /* Copy fbd+dbd+rtds to scratch */
@@ -56,113 +57,160 @@ panvk_per_arch(cs_patch_ir_state)(
       const int32_t copy_stride = 16;
       assert(fbd_size == ALIGN_POT(fbd_size, copy_stride));
 
-      /* Copy the current FBD in full to the FBD scratch */
+      /* 本层的增量渲染描述符整份复制到暂存描述符。 */
       cs_move32_to(b, fbd_offset_reg, fbd_size);
       cs_while(b, MALI_CS_CONDITION_GREATER, fbd_offset_reg) {
          cs_add32(b, fbd_offset_reg, fbd_offset_reg, -copy_stride);
 
-         cs_load_to(b, copy_fbd_staging_regs, current_fbd_ptr_reg,
+         cs_load_to(b, copy_fbd_staging_regs, ir_fbd_ptr_reg,
                     BITFIELD_MASK(4), 0);
          cs_store(b, copy_fbd_staging_regs, scratch_fbd_ptr_reg,
                   BITFIELD_MASK(4), 0);
 
-         cs_add64(b, current_fbd_ptr_reg, current_fbd_ptr_reg, copy_stride);
+         cs_add64(b, ir_fbd_ptr_reg, ir_fbd_ptr_reg, copy_stride);
          cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg, copy_stride);
       }
 
-      /* Move scratch FBD ptr back to FBD base */
+      /* 下面用立即数改写刚存过的寄存器（polygon_list），先等复制写完：构造器
+       * 只在寄存器有未完成的读取时自动补等待，对未完成的写入不补。 */
+      cs_flush_stores(b);
+
+      /* 两个地址退回各自描述符的起点。 */
       cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg, -fbd_size);
+      cs_add64(b, ir_fbd_ptr_reg, ir_fbd_ptr_reg, -fbd_size);
 
-      /* Patch FBD for IR */
-      {
-         /* Load word 12 and dword 6 */
-         cs_load64_to(b, copy_fbd_dword_6_reg, ir_desc_info_ptr,
-                      offsetof(struct panvk_ir_desc_info, fbd.word6));
-         cs_load32_to(b, copy_fbd_word_reg, ir_desc_info_ptr,
-                      offsetof(struct panvk_ir_desc_info, fbd.word12));
-         cs_store32(b, ir_fbd_word_0, scratch_fbd_ptr_reg, 0 * 4);
-         cs_store64(b, copy_fbd_dword_6_reg, scratch_fbd_ptr_reg, 6 * 4);
-         cs_store32(b, copy_fbd_word_reg, scratch_fbd_ptr_reg, 12 * 4);
-      }
+      /* 含首发顶点的一个字取本层的普通描述符的（循环结束后 fbd_offset_reg 空出来，
+       * 用它过手；之后到本函数末尾的冲刷不再改它）。 */
+      struct cs_index pv_word = fbd_offset_reg;
 
-      /* Move fbd and info ptr past base fbd */
-      cs_add64(b, ir_desc_info_ptr, ir_desc_info_ptr,
-               sizeof(struct panvk_ir_fbd_info));
-      cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg,
-               pan_size(FRAMEBUFFER));
+      cs_load32_to(b, pv_word, layer_fbd_ptr_reg,
+                   PANVK_FBD_PROVOKING_VERTEX_WORD_OFFSET);
+      cs_store32(b, pv_word, scratch_fbd_ptr_reg,
+                 PANVK_FBD_PROVOKING_VERTEX_WORD_OFFSET);
 
-      /* If the IR FBD has crc zs ext descriptor, then copy word0 from it
-       * to scratch */
-      struct cs_index has_zs_ext_reg = copy_fbd_word_reg;
-      cs_move32_to(b, has_zs_ext_reg, has_zs_ext);
-      /* Use cs_if for this as the exception handler excepts each instance of
-       * tiler_oom_handler to be of the same size */
-      cs_if(b, MALI_CS_CONDITION_GREATER, has_zs_ext_reg) {
-         cs_load32_to(b, copy_fbd_word_reg, ir_desc_info_ptr, 0 * 4);
-         cs_store32(b, copy_fbd_word_reg, scratch_fbd_ptr_reg, 0 * 4);
+      /* Tiler 一项取本层的普通描述符的。
+       *
+       * 本层所在的平铺器描述符的多边形列表为 0 时，暂存描述符的 Tiler 一项写 0，
+       * 这一层按没有图元画（与只清除的通道相同：prepare_fb_desc 在没有平铺器
+       * 描述符时写 0），载入、清除与写回仍然。片元作业不经由多边形列表为 0 的
+       * 描述符读图元。
+       *
+       * 推断：多边形列表为 0 表示这个描述符自建立或上次清零以来还没有分块，硬件
+       * 在一个描述符第一次分块时从平铺器堆里分配多边形列表、把地址写回描述符。
+       * genxml（v10.xml 的 Tiler Context）只有字段定义，上游也没有说明这一硬件
+       * 行为。依据：本树与上游的 get_tiler_desc 建描述符时都把多边形列表写 0
+       * （"Reset the polygon list"），之后由命令流交给 RUN_IDVS，驱动不再写它；
+       * 本树与上游的处理程序在 FINISH_FRAGMENT 之后都把多边形列表与两个完成块
+       * 指针清零，再让分块接着进行。
+       *
+       * 按这一推断，多层通道每次绘制按描述符依次分块，处理程序处理完又把全部
+       * 描述符清零，处理程序与通道末尾的片元作业都会遇到多边形列表为 0 的描述符：
+       * 当前绘制还没轮到的，与上一次处理之后没有再分块的。
+       *
+       * 描述符地址从本层的普通描述符读；地址为 0（只清除的通道）时不读多边形
+       * 列表，polygon_list 保持非 0 的初值，写进暂存描述符的就是这个 0。两个
+       * 条件块依次放、不嵌套：构造器的条件块结束后要等下一条指令才收尾，嵌套在
+       * 末尾的条件块不能随外层一起结束。 */
+      struct cs_index td_ptr = cs_extract64(b, scratch_registers_5, 0);
+      struct cs_index polygon_list = cs_extract64(b, scratch_registers_5, 2);
 
-         /* Move fbd ptr past crc zs ext */
-         cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg,
-                  pan_size(ZS_CRC_EXTENSION));
-      }
+      cs_load64_to(b, td_ptr, layer_fbd_ptr_reg, PANVK_FBD_TILER_OFFSET);
+      cs_move64_to(b, polygon_list, 1);
+      cs_if(b, MALI_CS_CONDITION_NEQUAL, td_ptr)
+         cs_load64_to(b, polygon_list, td_ptr, 0);
+      cs_if(b, MALI_CS_CONDITION_EQUAL, polygon_list)
+         cs_move64_to(b, td_ptr, 0);
+      cs_store64(b, td_ptr, scratch_fbd_ptr_reg, PANVK_FBD_TILER_OFFSET);
 
-      /* Always move ir info ptr past crc zs ext  */
-      cs_add64(b, ir_desc_info_ptr, ir_desc_info_ptr, sizeof(uint32_t));
-
-      /* Loop to copy IR RTD's word1 */
-      struct cs_index rt_count_reg = fbd_offset_reg;
-      cs_move32_to(b, rt_count_reg, rt_count);
-      cs_while(b, MALI_CS_CONDITION_GREATER, rt_count_reg) {
-         cs_add32(b, rt_count_reg, rt_count_reg, -1);
-
-         cs_load32_to(b, copy_fbd_word_reg, ir_desc_info_ptr, 0 * 4);
-         cs_store32(b, copy_fbd_word_reg, scratch_fbd_ptr_reg, 1 * 4);
-
-         /* Move fbd and info ptr past current RT  */
-         cs_add64(b, ir_desc_info_ptr, ir_desc_info_ptr, sizeof(uint32_t));
-         cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg,
-                  pan_size(RENDER_TARGET));
-      }
-
-      cs_add64(b, ir_desc_info_ptr, ir_desc_info_ptr, -used_ir_desc_info_size);
-      cs_add64(b, scratch_fbd_ptr_reg, scratch_fbd_ptr_reg, -fbd_size);
-      cs_add64(b, current_fbd_ptr_reg, current_fbd_ptr_reg, -fbd_size);
       cs_flush_stores(b);
    }
 }
 
-void
-panvk_per_arch(cs_ir_update_registers_to_next_layer)(
-   struct cs_builder *b, bool has_zs_ext, uint32_t rt_count,
-   struct cs_index current_fbd_ptr_reg, struct cs_index ir_fbd_word_0,
-   struct cs_index remaining_layers_in_td)
+/* 诊断记录的第一段（panvk_tiler_oom_diag.h）。还有可记录的轮数时，把轮次、描述符
+ * 个数、第一个描述符的地址与每个描述符的完成块首尾指针、多边形列表写进本轮的
+ * 记录，并把本轮第二段的地址写进上下文；轮数用完时第二段指向丢弃区。只读平铺器
+ * 描述符，不改它们，也不改 tiler_ptr。 */
+static void
+emit_tiler_oom_diag_entry(struct cs_builder *b, struct cs_index subqueue_ctx,
+                          struct cs_index tiler_ptr)
 {
-   const uint32_t fbd_size = get_fbd_size(has_zs_ext, rt_count);
-   cs_add64(b, current_fbd_ptr_reg, current_fbd_ptr_reg, fbd_size);
+   struct cs_index rounds = cs_scratch_reg32(b, 0);
+   struct cs_index slot = cs_scratch_reg64(b, 2);
+   /* 记录头的四个字：轮次、描述符个数、第一个描述符的地址。 */
+   struct cs_index hdr = cs_scratch_reg_tuple(b, 4, 4);
+   struct cs_index hdr_counter = cs_scratch_reg32(b, 4);
+   struct cs_index remaining_tds = cs_scratch_reg32(b, 5);
+   struct cs_index td = cs_scratch_reg64(b, 6);
+   struct cs_index rec = cs_scratch_reg64(b, 8);
+   /* 一个描述符的六个字：完成块首尾指针（描述符的第 10～13 字）与多边形列表
+    * （第 0、1 字），次序同 struct panvk_tiler_oom_diag_entry。 */
+   struct cs_index entry = cs_scratch_reg_tuple(b, 10, 6);
+   struct cs_index completed = cs_scratch_reg_tuple(b, 10, 4);
+   struct cs_index polygon_list = cs_scratch_reg64(b, 14);
+   struct cs_index release = cs_scratch_reg64(b, 16);
 
-   cs_add32(b, ir_fbd_word_0, ir_fbd_word_0, 1 << 24);
+   STATIC_ASSERT(offsetof(struct panvk_tiler_oom_diag_round, td_count) == 4);
+   STATIC_ASSERT(offsetof(struct panvk_tiler_oom_diag_round, td_base) == 8);
+   STATIC_ASSERT(sizeof(struct panvk_tiler_oom_diag_entry) == 6 * 4);
+   STATIC_ASSERT(offsetof(struct panvk_tiler_oom_diag_entry, polygon_list) ==
+                 4 * 4);
 
-   /* Set remaining_layers_in_td to zero if reached td limit */
-   cs_add32(b, remaining_layers_in_td, remaining_layers_in_td, -1);
-   cs_if(b, MALI_CS_CONDITION_LEQUAL, remaining_layers_in_td) {
-      cs_add32(b, ir_fbd_word_0, ir_fbd_word_0,
-               -(1 << 24) * MAX_LAYERS_PER_TILER_DESC);
-      cs_move32_to(b, remaining_layers_in_td, MAX_LAYERS_PER_TILER_DESC);
+   cs_load32_to(b, rounds, subqueue_ctx,
+                TILER_OOM_CTX_FIELD_OFFSET(diag_rounds_left));
+   cs_load64_to(b, release, subqueue_ctx,
+                TILER_OOM_CTX_FIELD_OFFSET(diag_trash));
+
+   cs_if(b, MALI_CS_CONDITION_GREATER, rounds) {
+      cs_add32(b, rounds, rounds, -1);
+      cs_store32(b, rounds, subqueue_ctx,
+                 TILER_OOM_CTX_FIELD_OFFSET(diag_rounds_left));
+
+      cs_load64_to(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
+      cs_load32_to(b, hdr_counter, subqueue_ctx,
+                   TILER_OOM_CTX_FIELD_OFFSET(counter));
+      cs_load32_to(b, remaining_tds, subqueue_ctx,
+                   TILER_OOM_CTX_FIELD_OFFSET(td_count));
+      cs_add64(b, td, tiler_ptr, 0);
+      cs_store(b, hdr, slot, BITFIELD_MASK(4), 0);
+      /* 记录头里的描述符个数与地址接着当循环变量改，先等记录头写完。 */
+      cs_flush_stores(b);
+
+      cs_add64(b, rec, slot, offsetof(struct panvk_tiler_oom_diag_round, entry));
+      cs_add64(b, release, slot,
+               offsetof(struct panvk_tiler_oom_diag_round, release));
+
+      cs_while(b, MALI_CS_CONDITION_GREATER, remaining_tds) {
+         cs_load_to(b, completed, td, BITFIELD_MASK(4), 10 * 4);
+         cs_load64_to(b, polygon_list, td, 0);
+         cs_store(b, entry, rec, BITFIELD_MASK(6), 0);
+         /* 下一次循环重新装载这六个寄存器，先等这次写完。 */
+         cs_flush_stores(b);
+
+         cs_add64(b, td, td, pan_size(TILER_CONTEXT));
+         cs_add64(b, rec, rec, sizeof(struct panvk_tiler_oom_diag_entry));
+         cs_add32(b, remaining_tds, remaining_tds, -1);
+      }
+
+      cs_add64(b, slot, slot, sizeof(struct panvk_tiler_oom_diag_round));
+      cs_store64(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
    }
+
+   cs_store64(b, release, subqueue_ctx,
+              TILER_OOM_CTX_FIELD_OFFSET(diag_release));
+   cs_flush_stores(b);
 }
 
-static size_t
-generate_tiler_oom_handler(struct panvk_device *dev,
-                           struct cs_buffer handler_mem, bool has_zs_ext,
-                           uint32_t rt_count, bool tracing_enabled,
-                           uint32_t *dump_region_size)
+size_t
+panvk_per_arch(cs_emit_tiler_oom_handler)(
+   const struct drm_panthor_csif_info *csif_info, uint16_t all_iters_mask,
+   struct cs_buffer handler_mem, bool has_zs_ext, uint32_t rt_count,
+   bool tracing_enabled, bool diag_enabled, bool *valid,
+   uint32_t *dump_region_size)
 {
    assert(rt_count >= 1 && rt_count <= MAX_RTS);
 
-   uint32_t ir_desc_info_size = sizeof(struct panvk_ir_desc_info);
-
-   const struct drm_panthor_csif_info *csif_info =
-      panthor_kmod_get_csif_props(dev->kmod.dev);
+   const uint32_t fbd_size = get_fbd_size(has_zs_ext, rt_count);
+   const uint32_t fbd_tag = panvk_fbd_pointer_tag(has_zs_ext, rt_count);
 
    struct cs_builder b;
    struct cs_builder_conf conf = {
@@ -204,17 +252,23 @@ generate_tiler_oom_handler(struct panvk_device *dev,
       /* FBD patching registers */
       struct cs_index scratch_regs = cs_scratch_reg_tuple(&b, 2, 5);
       struct cs_index layer_count = cs_scratch_reg32(&b, 7);
-      struct cs_index ir_fbd_word_0 = cs_scratch_reg32(&b, 8);
-      struct cs_index remaining_layers_in_td = cs_scratch_reg32(&b, 9);
+      /* 本层的增量渲染描述符的地址。 */
+      struct cs_index ir_fbd_ptr_reg = cs_scratch_reg64(&b, 8);
       struct cs_index scratch_fbd_ptr_reg = cs_scratch_reg64(&b, 10);
       struct cs_index current_fbd_ptr_reg = cs_scratch_reg64(&b, 12);
-      struct cs_index ir_desc_info_ptr = cs_scratch_reg64(&b, 14);
+      /* 上下文里本轮描述符数组地址所在的那一格的地址。 */
+      struct cs_index ir_descs_slot = cs_scratch_reg64(&b, 14);
 
       /* Run fragment registers will only be used after FBD patching */
       struct cs_index run_fragment_regs = cs_scratch_reg_tuple(&b, 0, 4);
 
       /* The tiler pointer is pre-filled. */
       struct cs_index tiler_ptr = cs_reg64(&b, 38);
+
+      /* 诊断记录的第一段：片元作业之前各平铺器描述符的状态。放在最前面，此时
+       * 暂存寄存器都还没有用。 */
+      if (diag_enabled)
+         emit_tiler_oom_diag_entry(&b, subqueue_ctx, tiler_ptr);
 
       cs_load64_to(&b, scratch_fbd_ptr_reg, subqueue_ctx,
                    TILER_OOM_CTX_FIELD_OFFSET(ir_scratch_fbd_ptr));
@@ -225,23 +279,23 @@ generate_tiler_oom_handler(struct panvk_device *dev,
       cs_load64_to(&b, current_fbd_ptr_reg, subqueue_ctx,
                    TILER_OOM_CTX_FIELD_OFFSET(layer_fbd_ptr));
 
-      cs_add64(&b, ir_desc_info_ptr, subqueue_ctx,
-               TILER_OOM_CTX_FIELD_OFFSET(ir_desc_infos));
-      cs_move32_to(&b, remaining_layers_in_td, MAX_LAYERS_PER_TILER_DESC);
+      cs_add64(&b, ir_descs_slot, subqueue_ctx,
+               TILER_OOM_CTX_FIELD_OFFSET(ir_descs));
 
       /* Move FBD pointer to the scratch fbd */
+      /* 上下文里的两个描述符地址不带指针标记（setup_tiler_oom_ctx），交给
+       * RUN_FRAGMENT 时加上。 */
       cs_add64(&b, cs_sr_reg64(&b, FRAGMENT, FBD_POINTER), scratch_fbd_ptr_reg,
-               0);
+               fbd_tag);
 
       /* Use different framebuffer descriptor depending on whether incremental
        * rendering has already been triggered */
       cs_if(&b, MALI_CS_CONDITION_GREATER, counter) {
-         cs_add64(&b, ir_desc_info_ptr, ir_desc_info_ptr,
-                  ir_desc_info_size * PANVK_IR_MIDDLE_PASS);
+         cs_add64(&b, ir_descs_slot, ir_descs_slot,
+                  sizeof(uint64_t) * PANVK_IR_MIDDLE_PASS);
       }
 
-      cs_load32_to(&b, ir_fbd_word_0, ir_desc_info_ptr,
-                   offsetof(struct panvk_ir_desc_info, fbd.word0));
+      cs_load64_to(&b, ir_fbd_ptr_reg, ir_descs_slot, 0);
 
       /* Increment counter */
       cs_add32(&b, counter, counter, 1);
@@ -253,29 +307,44 @@ generate_tiler_oom_handler(struct panvk_device *dev,
       cs_while(&b, MALI_CS_CONDITION_GREATER, layer_count) {
          cs_add32(&b, layer_count, layer_count, -1);
 
-         panvk_per_arch(cs_patch_ir_state)(
-            &b, &tracing_ctx, has_zs_ext, rt_count, remaining_layers_in_td,
-            current_fbd_ptr_reg, ir_desc_info_ptr, ir_fbd_word_0,
-            scratch_fbd_ptr_reg, scratch_regs);
+         panvk_per_arch(cs_copy_ir_fbd)(&b, has_zs_ext, rt_count,
+                                        current_fbd_ptr_reg, ir_fbd_ptr_reg,
+                                        scratch_fbd_ptr_reg, scratch_regs);
 
          cs_trace_run_fragment(&b, &tracing_ctx, run_fragment_regs, false,
                                MALI_TILE_RENDER_ORDER_Z_ORDER);
 
-         panvk_per_arch(cs_ir_update_registers_to_next_layer)(
-            &b, has_zs_ext, rt_count, current_fbd_ptr_reg, ir_fbd_word_0,
-            remaining_layers_in_td);
+         /* 两个数组各前进一层。 */
+         cs_add64(&b, current_fbd_ptr_reg, current_fbd_ptr_reg, fbd_size);
+         cs_add64(&b, ir_fbd_ptr_reg, ir_fbd_ptr_reg, fbd_size);
 
          /* Serialize run fragments since we reuse FBD for the runs */
-         cs_wait_slots(&b, dev->csf.sb.all_iters_mask);
+         cs_wait_slots(&b, all_iters_mask);
       }
 
       cs_load32_to(&b, td_count, subqueue_ctx,
                    TILER_OOM_CTX_FIELD_OFFSET(td_count));
       cs_move64_to(&b, zero, 0);
 
+      /* 诊断记录的第二段的写入位置。8、9 号暂存寄存器在层循环之后不再使用。 */
+      struct cs_index diag_release = cs_scratch_reg64(&b, 8);
+      if (diag_enabled) {
+         cs_load64_to(&b, diag_release, subqueue_ctx,
+                      TILER_OOM_CTX_FIELD_OFFSET(diag_release));
+      }
+
       cs_while(&b, MALI_CS_CONDITION_GREATER, td_count) {
          /* Load completed chunks */
          cs_load_to(&b, completed_chunks, tiler_ptr, BITFIELD_MASK(4), 10 * 4);
+
+         /* 诊断记录的第二段：FINISH_FRAGMENT 实际用的完成块首尾指针。下一次循环
+          * 要重新装载这四个寄存器，先等这次写完。 */
+         if (diag_enabled) {
+            cs_store(&b, completed_chunks, diag_release, BITFIELD_MASK(4), 0);
+            cs_flush_stores(&b);
+            cs_add64(&b, diag_release, diag_release,
+                     sizeof(struct panvk_tiler_oom_diag_release));
+         }
 
          cs_finish_fragment(&b, false, completed_top, completed_bottom,
                             cs_now());
@@ -298,22 +367,41 @@ generate_tiler_oom_handler(struct panvk_device *dev,
       cs_wait_slot(&b, SB_ID(IMM_FLUSH));
    }
 
-   assert(cs_is_valid(&b));
+   /* 程序的长度按实际写到的位置取。cs_function_end 为函数首尾的保存与恢复按
+    * "每段两条、另加四条"预留并按 8 条对齐，实际首尾各先读保存区地址再等待，
+    * 比预留多两条；函数体落在对齐余量不足两条的长度上时，handler.length 不含
+    * 恢复寄存器的最后几条。片元子队列按这里返回的长度执行处理程序、按它排列各
+    * 变体，长度不含这几条时被打断的命令流的暂存寄存器不能复原，后一个变体也会
+    * 覆盖它们。函数从 handler_mem 的起点开始写。 */
+   const uint32_t emitted_instrs = b.cur_chunk.pos;
+
+   *valid = cs_is_valid(&b);
    cs_end(&b);
    cs_builder_fini(&b);
    *dump_region_size = handler.dump_size;
 
-   return handler.length * sizeof(uint64_t);
+   return MAX2(handler.length, emitted_instrs) * sizeof(uint64_t);
 }
 
-#define TILER_OOM_HANDLER_MAX_SIZE 1024
+static size_t
+generate_tiler_oom_handler(struct panvk_device *dev,
+                           struct cs_buffer handler_mem, bool has_zs_ext,
+                           uint32_t rt_count, bool tracing_enabled,
+                           bool *valid, uint32_t *dump_region_size)
+{
+   return panvk_per_arch(cs_emit_tiler_oom_handler)(
+      panthor_kmod_get_csif_props(dev->kmod.dev), dev->csf.sb.all_iters_mask,
+      handler_mem, has_zs_ext, rt_count, tracing_enabled,
+      PANVK_DEBUG(TILER_OOM_DIAG), valid, dump_region_size);
+}
+
 VkResult
 panvk_per_arch(init_tiler_oom)(struct panvk_device *device)
 {
    const bool tracing_enabled = PANVK_DEBUG(TRACE);
    VkResult result = panvk_priv_bo_create(
-      device, TILER_OOM_HANDLER_MAX_SIZE * 2 * MAX_RTS,
-      panvk_device_adjust_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
+      device, PANVK_TILER_OOM_HANDLER_MAX_SIZE * 2 * MAX_RTS,
+      panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
       VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->tiler_oom.handlers_bo);
    if (result != VK_SUCCESS)
       return result;
@@ -321,31 +409,45 @@ panvk_per_arch(init_tiler_oom)(struct panvk_device *device)
    for (uint32_t zs_ext = 0; zs_ext <= 1; zs_ext++) {
       for (uint32_t rt_count = 1; rt_count <= MAX_RTS; rt_count++) {
          uint32_t idx = get_tiler_oom_handler_idx(zs_ext, rt_count);
-         /* Check that we have calculated a handler_stride if we need it to
-          * offset addresses. */
-         assert(idx == 0 || device->tiler_oom.handler_stride != 0);
-         size_t offset = idx * device->tiler_oom.handler_stride;
+         /* 每个变体占一格固定大小的位置，程序之后的部分填 0（NOP），片元子队列
+          * 按整格执行。做法同上游 panvk_vX_exception_handler.c 的
+          * init_tiler_oom：各变体的长度不必相同，也不依赖构造器对函数长度的
+          * 估算。 */
+         size_t offset = idx * PANVK_TILER_OOM_HANDLER_MAX_SIZE;
 
          struct cs_buffer handler_mem = {
             .cpu = device->tiler_oom.handlers_bo->addr.host + offset,
             .gpu = device->tiler_oom.handlers_bo->addr.dev + offset,
-            .capacity = TILER_OOM_HANDLER_MAX_SIZE / sizeof(uint64_t),
+            .capacity = PANVK_TILER_OOM_HANDLER_MAX_SIZE / sizeof(uint64_t),
          };
 
          uint32_t dump_region_size;
+         bool valid;
          size_t handler_length =
             generate_tiler_oom_handler(device, handler_mem, zs_ext, rt_count,
-                                       tracing_enabled, &dump_region_size);
+                                       tracing_enabled, &valid,
+                                       &dump_region_size);
 
+         /* 程序超出一格时不能登记：片元子队列会执行到下一个变体或缓冲之外。 */
+         if (!valid || handler_length > PANVK_TILER_OOM_HANDLER_MAX_SIZE) {
+            return panvk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                                "tiler OOM handler (zs_ext %u, rt_count %u, "
+                                "tracing %u) takes %zu bytes, does not fit in "
+                                "%u bytes",
+                                zs_ext, rt_count, tracing_enabled,
+                                handler_length,
+                                PANVK_TILER_OOM_HANDLER_MAX_SIZE);
+         }
 
-         /* All handlers must have the same length */
-         assert(idx == 0 || handler_length == device->tiler_oom.handler_stride);
-         device->tiler_oom.handler_stride = handler_length;
+         memset((uint8_t *)handler_mem.cpu + handler_length, 0,
+                PANVK_TILER_OOM_HANDLER_MAX_SIZE - handler_length);
          device->dump_region_size[PANVK_SUBQUEUE_FRAGMENT] =
             MAX2(device->dump_region_size[PANVK_SUBQUEUE_FRAGMENT],
                  dump_region_size);
       }
    }
+
+   device->tiler_oom.handler_stride = PANVK_TILER_OOM_HANDLER_MAX_SIZE;
 
    panvk_priv_bo_flush(device->tiler_oom.handlers_bo, 0,
                        pan_kmod_bo_size(device->tiler_oom.handlers_bo->bo));

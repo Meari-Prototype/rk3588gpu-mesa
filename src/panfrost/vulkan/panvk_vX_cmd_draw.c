@@ -5,18 +5,55 @@
  */
 
 #include "panvk_buffer.h"
+#include "panvk_cmd_alloc.h"
+#include "panvk_clip_cull.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
+#include "panvk_draw_vertex_sysvals.h"
 #include "panvk_entrypoints.h"
+#include "panvk_polygon_mode_gs.h"
+#include "panvk_view_index.h"
+#include "panvk_viewport_array.h"
 
 #include "pan_desc.h"
 #include "pan_util.h"
 
+#include "util/log.h"
+#include "util/u_atomic.h"
+#include "vk_util.h"
+
+/* 谓词覆盖 meta 时的加载方式换算只在有条件渲染的架构（v10 起）上有意义：JM
+ * 架构的命令缓冲状态里没有这一位，恒为假。 */
+static bool
+att_cover_meta(const struct panvk_cmd_buffer *cmdbuf)
+{
+#if PAN_ARCH >= 10
+   return cmdbuf->state.cond_render_cover_meta;
+#else
+   (void)cmdbuf;
+   return false;
+#endif
+}
+
+/* 谓词覆盖 meta 时附件加载方式的换算。谓词覆盖 meta 时图形 meta 的作业同样按
+ * 谓词跳过，只跳过绘制时片元作业仍把未定义的瓦片内容写回目的，所以开通道时把
+ * DONT_CARE 提为 LOAD（预载目的内容，跳过时内容原样写回）。CLEAR 仍然按清除录：
+ * PanVK 的图形 meta 都以 DONT_CARE 开通道，不应出现 CLEAR；出现了写一行原因供
+ * 排查。原因只写第一次，之后只计数。 */
+static uint32_t att_clear_preload_logs;
+
 static void
-att_set_clear_preload(const VkRenderingAttachmentInfo *att, bool *clear, bool *preload)
+att_set_clear_preload(const VkRenderingAttachmentInfo *att, bool cover_meta,
+                      bool *clear, bool *preload)
 {
    switch (att->loadOp) {
    case VK_ATTACHMENT_LOAD_OP_CLEAR:
+      if (cover_meta && p_atomic_inc_return(&att_clear_preload_logs) == 1)
+         mesa_loge("panvk: attachment loadOp %d is CLEAR while the predicate "
+                   "covers meta: the clear is executed as recorded and the "
+                   "skipped draws still load the destination; the graphics meta "
+                   "paths open the render pass with DONT_CARE",
+                   (int)att->loadOp);
       *clear = true;
       break;
    case VK_ATTACHMENT_LOAD_OP_LOAD:
@@ -39,6 +76,9 @@ att_set_clear_preload(const VkRenderingAttachmentInfo *att, bool *clear, bool *p
        * as an optimization
        */
       *preload |= att->storeOp == VK_ATTACHMENT_STORE_OP_NONE;
+      /* 谓词覆盖 meta：预载目的内容，被跳过的绘制因此把原内容写回。 */
+      if (cover_meta)
+         *preload = true;
       break;
    default:
       UNREACHABLE("Unsupported loadOp");
@@ -141,7 +181,8 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
                      fbinfo->rts[index].clear_value, col, fmt, false);
    }
 
-   att_set_clear_preload(att, &fbinfo->rts[index].clear,
+   att_set_clear_preload(att, att_cover_meta(cmdbuf),
+                         &fbinfo->rts[index].clear,
                          &fbinfo->rts[index].preload);
 
    if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
@@ -228,7 +269,8 @@ render_state_set_z_attachment(struct panvk_cmd_buffer *cmdbuf,
    if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
       fbinfo->zs.clear_value.depth = att->clearValue.depthStencil.depth;
 
-   att_set_clear_preload(att, &fbinfo->zs.clear.z, &fbinfo->zs.preload.z);
+   att_set_clear_preload(att, att_cover_meta(cmdbuf),
+                         &fbinfo->zs.clear.z, &fbinfo->zs.preload.z);
 
    if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
       struct panvk_resolve_attachment *resolve_info =
@@ -328,7 +370,8 @@ render_state_set_s_attachment(struct panvk_cmd_buffer *cmdbuf,
    if (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
       fbinfo->zs.clear_value.stencil = att->clearValue.depthStencil.stencil;
 
-   att_set_clear_preload(att, &fbinfo->zs.clear.s, &fbinfo->zs.preload.s);
+   att_set_clear_preload(att, att_cover_meta(cmdbuf),
+                         &fbinfo->zs.clear.s, &fbinfo->zs.preload.s);
 
    if (att->resolveMode != VK_RESOLVE_MODE_NONE) {
       struct panvk_resolve_attachment *resolve_info =
@@ -357,6 +400,7 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    uint32_t att_width = UINT32_MAX, att_height = UINT32_MAX;
 
    state->render.flags = pRenderingInfo->flags;
+   state->render.in_render_pass = true;
 
    BITSET_SET(state->dirty, PANVK_CMD_GRAPHICS_DIRTY_RENDER_STATE);
 
@@ -698,10 +742,134 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
       set_gfx_sysval(cmdbuf, dirty_sysvals, iam[i], iam[i]);
 }
 
-/* This value has been selected to get
- * dEQP-VK.draw.renderpass.inverted_depth_ranges.nodepthclamp_deltazero passing.
+/* rk3588gpu-win：视口数组的一条记录，格式见 panvk_viewport_array.h。四个分量
+ * 一组，着色器按 16 字节读一次再取前 3 个，所以第 4 个分量留在记录里。
  */
-#define MIN_DEPTH_CLIP_RANGE 37.7E-06f
+struct panvk_viewport_record {
+   float scale[4];
+   float offset[4];
+};
+
+static_assert(sizeof(struct panvk_viewport_record) ==
+              PANVK_VIEWPORT_ARRAY_ENTRY_SIZE,
+              "one viewport record per array entry");
+static_assert(offsetof(struct panvk_viewport_record, offset) ==
+              PANVK_VIEWPORT_ARRAY_OFFSET_OFFSET,
+              "the offset half follows the scale half");
+
+/* rk3588gpu-win：逐视口的两个数组在命令缓冲内存里分配，分配不到时静默退化成"不做
+ * 逐视口的事"：视口数组的地址不写（着色器仍按 0 号视口那组 sysval 算），逐视口裁剪框
+ * 的个数写 0（片元着色器整段跳过，只按硬件并集画）。都出画面问题而不出错，所以留一条
+ * 日志写下对象、哪个字段与活动视口个数；两个字段各写第一次，之后只计数。
+ */
+
+#if PAN_ARCH >= 9
+static void
+viewport_array_alloc_failed(const struct panvk_cmd_buffer *cmdbuf,
+                            const char *field, unsigned viewport_count)
+{
+   /* 'v' 是 viewports，其余是 scissors */
+   static unsigned logged[2];
+   unsigned *count = &logged[field[0] != 'v'];
+
+   if ((*count)++ > 0)
+      return;
+
+   mesa_logw("panvk: %p: per-viewport %s array for %u active viewport(s) could "
+             "not be allocated; falling back to the viewport 0 sysvals / the "
+             "hardware scissor union",
+             (void *)cmdbuf, field, viewport_count);
+}
+
+/* 这次绘制要不要视口数组（判定见 panvk_viewport_array_needed）。读者按每个绑着的
+ * 着色器的每个变体用到的 sysval 位图查，不按绘制路径的形状推断"哪个变体是硬件顶点
+ * 阶段"：有细分时硬件顶点阶段是域着色器的硬件变体，有几何着色器时读者分在它的
+ * 各段，绑了网格着色器时是网格的光栅段，逐种路径列举会漏。漏掉读者时地址留 0，着色器按 0 地址读全局内存，GPU
+ * 页错误。视口数组与片元着色器的逐视口裁剪框两处用同一个结果。 */
+static bool
+gfx_uses_viewport_array(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *vp_bound[] = {
+      cmdbuf->state.gfx.vs.shader,  cmdbuf->state.gfx.tcs.shader,
+      cmdbuf->state.gfx.tes.shader, cmdbuf->state.gfx.gs.shader,
+      cmdbuf->state.gfx.ms.shader,  cmdbuf->state.gfx.fs.shader,
+   };
+   uint32_t vp_readers = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(vp_bound); i++) {
+      const struct panvk_shader *bound = vp_bound[i];
+
+      if (bound == NULL)
+         continue;
+
+      /* 没编的变体（例如静态数量的 count 段）位图是全 0 */
+      for (unsigned v = 0; v < panvk_shader_num_variants(bound->vk.stage);
+           v++) {
+         const struct panvk_shader_variant *variant =
+            bound->vk.stage == MESA_SHADER_GEOMETRY
+               ? panvk_shader_gs_variant(bound, v)
+               : &bound->variants[v];
+
+         if (shader_uses_sysval(variant, graphics, viewport_array.addr))
+            vp_readers |= BITFIELD_BIT(bound->vk.stage);
+      }
+   }
+
+   return panvk_viewport_array_needed(
+      cmdbuf->vk.dynamic_graphics_state.vp.viewport_count, vp_readers,
+      cmdbuf->state.gfx.vk_meta);
+}
+#endif
+
+#if PAN_ARCH >= 10
+/* rk3588gpu-win：这次绘制的裁剪距离个数取自哪一份着色器：绑了网格着色器时取它，
+ * 否则是最后一个几何前端阶段，按几何、域、顶点着色器的次序取第一个绑定了的
+ * （panvk_clip_cull_count_stage）。绑了网格着色器时硬件顶点阶段运行的是网格光栅段，
+ * 个数是网格着色器声明的；网格、几何、细分不会同时绑定，因此网格优先。有几何着色器
+ * 时硬件顶点阶段运行的是 rast 段（逐个输出顶点重运行几何着色器），个数是
+ * 几何着色器声明的；有细分、没有几何着色器时是域着色器的硬件变体，个数是域着色器
+ * 声明的；其余是顶点着色器。元操作内部绑的图形管线没有网格、几何与细分阶段，三者都按
+ * 没有绑定处理（同 csf/panvk_vX_cmd_draw.c 的 get_ms、get_gs、get_tes）。个数在
+ * panvk_shader 上（编译与反序列化时填，见 panvk_vX_shader.c），与变体无关。剔除
+ * 距离的个数取自同一份着色器。
+ */
+static const struct panvk_shader *
+get_clip_cull_count_shader(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const bool meta = cmdbuf->state.gfx.vk_meta;
+   const struct panvk_shader *ms = meta ? NULL : cmdbuf->state.gfx.ms.shader;
+   const struct panvk_shader *gs = meta ? NULL : cmdbuf->state.gfx.gs.shader;
+   const struct panvk_shader *tes = meta ? NULL : cmdbuf->state.gfx.tes.shader;
+
+   if (ms != NULL)
+      return ms;
+
+   switch (panvk_clip_cull_count_stage(gs != NULL, tes != NULL)) {
+   case MESA_SHADER_GEOMETRY:
+      return gs;
+   case MESA_SHADER_TESS_EVAL:
+      return tes;
+   default:
+      return cmdbuf->state.gfx.vs.shader;
+   }
+}
+
+static uint32_t
+get_clip_distance_count(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *prerast = get_clip_cull_count_shader(cmdbuf);
+
+   return prerast ? prerast->clip_distance_array_size : 0;
+}
+
+static uint32_t
+get_cull_distance_count(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *prerast = get_clip_cull_count_shader(cmdbuf);
+
+   return prerast ? prerast->cull_distance_array_size : 0;
+}
+#endif
 
 void
 panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
@@ -718,6 +886,144 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.first_vertex, info->vertex.base);
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.base_instance, info->instance.base);
 
+#if PAN_ARCH >= 9
+   /* rk3588gpu-win：哪些顶点属性取自按实例前进的绑定。软件顶点着色器按这个掩码把逐实例
+    * 属性的顶点号操作数换成实例号（panvk_nir_lower_vs_sw_instance_attribs），硬件
+    * 顶点阶段不读这个字，按下标掩码不会因此多写推常量。 */
+   {
+      const struct vk_vertex_input_state *vi =
+         cmdbuf->vk.dynamic_graphics_state.vi;
+      uint32_t instance_attribs = 0;
+
+      u_foreach_bit(i, vi->attributes_valid) {
+         if (vi->bindings[vi->attributes[i].binding].input_rate ==
+             VK_VERTEX_INPUT_RATE_INSTANCE)
+            instance_attribs |= BITFIELD_BIT(i);
+      }
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, vs.instance_attribs,
+                     instance_attribs);
+   }
+#endif
+
+   /* rk3588gpu-win：poly 的 rast 段按这两个值取输入的 provoking vertex 与送光栅化
+    * 的流号。流输出的位置按 provoking vertex 的次序算，所以每个绘制都要与动态状态
+    * 一致；多流时 rast 只保留选中流的顶点，其余把位置分量写成 NaN 丢掉。
+    * 不用这两项的程序不读这两个字，按下标掩码后不会因此多写推常量。
+    */
+   set_gfx_sysval(cmdbuf, dirty_sysvals, rast.provoking_last,
+                  cmdbuf->vk.dynamic_graphics_state.rs.provoking_vertex ==
+                     VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+   set_gfx_sysval(cmdbuf, dirty_sysvals, rast.rasterization_stream,
+                  cmdbuf->vk.dynamic_graphics_state.rs.rasterization_stream);
+
+#if PAN_ARCH >= 10
+   /* rk3588gpu-win：管线统计的结果地址、启用位与"有没有应用的几何着色器"。
+    * 片元着色器的片元调用计数与几何路径的 pre-GS 都读这三个字；没有活动的统计
+    * 查询时前两个是 0，着色器把地址换成只读汇点。api_gs 为 0 时几何两项也指汇点
+    * （内部直通几何着色器不算应用 GS）。统计查询只在 CSF（v10 起）实现。
+    */
+   set_gfx_sysval(cmdbuf, dirty_sysvals, stat_query.base,
+                  cmdbuf->state.pipeline_stats.base);
+   set_gfx_sysval(cmdbuf, dirty_sysvals, stat_query.flags,
+                  cmdbuf->state.pipeline_stats.flags);
+
+   const struct panvk_shader *stat_gs =
+      cmdbuf->state.gfx.vk_meta ? NULL : cmdbuf->state.gfx.gs.shader;
+
+   set_gfx_sysval(cmdbuf, dirty_sysvals, stat_query.api_gs,
+                  stat_gs != NULL && !stat_gs->is_passthrough);
+
+   /* rk3588gpu-win：裁剪距离的个数。片元着色器按这个个数逐个判插值后的裁剪
+    * 距离（规则见 panvk_clip_cull.h），个数取硬件顶点阶段实际运行的那一段声明的个数。
+    * 换绑顶点着色器、域着色器或几何着色器都可能变，所以每次绘制都算一遍：值不变时
+    * set_gfx_sysval 不置脏位，命令流不多出指令；没编进裁剪判断的片元着色器不读这个
+    * 字，按下标掩码后不会因此多写推常量。个数为 0 时片元着色器整段跳过。
+    *
+    * rk3588gpu-win：剔除距离的个数同一份来源，判法也见 panvk_clip_cull.h。
+    */
+   set_gfx_sysval(cmdbuf, dirty_sysvals, fs_clip_cull.clip_count,
+                  get_clip_distance_count(cmdbuf));
+   set_gfx_sysval(cmdbuf, dirty_sysvals, fs_clip_cull.cull_count,
+                  get_cull_distance_count(cmdbuf));
+
+   /* rk3588gpu-win：多边形模式的三个 sysval。cull_mode 与 front_ccw 只在绑了
+    * 多边形模式几何着色器的绘制上填（只有它读这两个字）；朝向开关每次绘制都算
+    * 一遍——绑了取 1、没绑取 0，应用打开 fillModeNonSolid 时片元着色器读它判断
+    * gl_FrontFacing 取哪一边。值没变时 set_gfx_sysval 不置脏位；没编进判断的程序
+    * 不读这些字，按下标掩码不会因此多写推常量。
+    */
+   const struct panvk_shader *pm_gs =
+      cmdbuf->state.gfx.vk_meta ? NULL : cmdbuf->state.gfx.gs.shader;
+   const bool polygon_gs_bound = pm_gs != NULL && pm_gs->is_polygon_mode;
+
+   if (polygon_gs_bound) {
+      const struct vk_rasterization_state *rs =
+         &cmdbuf->vk.dynamic_graphics_state.rs;
+
+      /* 对照变体 far_edge（panvk_polygon_mode_gs.h 的"对照变体"）：线模式的绘制
+       * 不剔除，原本被剔除的三角形也画出来。只在 PANVK_DEBUG 选中这个变体时生效，
+       * 作用于进程内所有线模式的绘制。 */
+      const bool far_edge =
+         panvk_polygon_mode_debug_variant() ==
+            PANVK_POLYGON_MODE_VARIANT_FAR_EDGE &&
+         rs->polygon_mode == VK_POLYGON_MODE_LINE;
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode.cull_mode,
+                     far_edge ? VK_CULL_MODE_NONE : rs->cull_mode);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode.front_ccw,
+                     rs->front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE);
+
+      /* 深度偏移：硬件只对三角形图元加，这次绘制送去光栅化的是线或点，由多边形
+       * 模式几何着色器按原三角形算（参数的含义见 panvk_polygon_mode_gs.h）。
+       * 最小可分辨差按这次渲染的深度附件格式取；没有深度附件时格式是
+       * VK_FORMAT_UNDEFINED，四个字全 0。 */
+      const struct panvk_polygon_mode_depth_bias bias =
+         panvk_polygon_mode_depth_bias_init(
+            rs->depth_bias.enable, rs->depth_bias.constant_factor,
+            rs->depth_bias.slope_factor, rs->depth_bias.clamp,
+            vk_format_to_pipe_format(
+               cmdbuf->state.gfx.render.z_attachment.fmt));
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode_depth_bias.constant,
+                     bias.constant);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode_depth_bias.slope,
+                     bias.slope);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode_depth_bias.clamp,
+                     bias.clamp);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, polygon_mode_depth_bias.float_r,
+                     bias.float_r);
+      set_gfx_sysval(
+         cmdbuf, dirty_sysvals, polygon_mode_depth_bias.ndc_min,
+         cmdbuf->vk.dynamic_graphics_state.vp.depth_clip_negative_one_to_one
+            ? -1.0f
+            : 0.0f);
+
+      /* 图元重启的索引带：展开内核另存了对调标志时，线模式的几何着色器按它把
+       * 线带换回应用的顶点序。条件与发展开内核的一方（csf/panvk_vX_cmd_gs.c 的
+       * cmd_gs_launch_chain）是同一个函数、同一组输入；细分绘制的拓扑是补丁，
+       * 不是三角形带，取 0。只有内部多边形模式几何着色器读这些标志，应用几何
+       * 着色器的多边形模式变体（is_passthrough 为假）取 0。 */
+      const struct vk_input_assembly_state *ia =
+         &cmdbuf->vk.dynamic_graphics_state.ia;
+
+      set_gfx_sysval(
+         cmdbuf, dirty_sysvals, polygon_mode_restart.swapped_flags,
+         panvk_polygon_mode_swapped_flags(
+            pm_gs->is_passthrough, rs->polygon_mode == VK_POLYGON_MODE_LINE,
+            info->index.size && ia->primitive_restart_enable,
+            vk_topology_to_mesa(ia->primitive_topology)));
+   }
+
+   set_gfx_sysval(cmdbuf, dirty_sysvals, fs_polygon_mode.facing,
+                  polygon_gs_bound);
+
+   /* 多视图渲染里绑了几何着色器的绘制拆成每个视图一遍，软件变体从这个字读这一遍
+    * 的视图号（见 panvk_view_index.h）。没有拆的绘制填 0，值没变时不置脏位。 */
+   set_gfx_sysval(cmdbuf, dirty_sysvals, vs_sw.view_index,
+                  panvk_view_pass_index(info->view.mask));
+#endif
+
 #if PAN_ARCH < 9
    set_gfx_sysval(cmdbuf, dirty_sysvals, vs.raw_vertex_offset,
                   info->vertex.raw_offset);
@@ -731,15 +1037,34 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
       }
    }
 
+   /* rk3588gpu-win：深度范围测试的两个界限。D3D12 前端在绘制前经
+    * vkCmdSetDepthBoundsTest 写进动态状态；这里只在它变脏时跟着重填，片元着色器
+    * 的序言按这两个值判当前深度。没有深度范围测试的绘制（Vulkan 驱动那一档与
+    * 不带序言的程序）不读这两个字，按下标掩码不会因此多写推常量。 */
+   if (dyn_gfx_state_dirty(cmdbuf, DS_DEPTH_BOUNDS_TEST_BOUNDS)) {
+      const struct vk_depth_stencil_state *ds =
+         &cmdbuf->vk.dynamic_graphics_state.ds;
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, depth_bounds.min,
+                     ds->depth.bounds_test.min);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, depth_bounds.max,
+                     ds->depth.bounds_test.max);
+   }
+
    for (unsigned i = 0; i < MAX_RTS; i++) {
       set_gfx_sysval(cmdbuf, dirty_sysvals, fs.blend_descs[i],
                      cmdbuf->state.gfx.fs.blend_descs[i]);
    }
 
-   if (dyn_gfx_state_dirty(cmdbuf, VP_VIEWPORTS) ||
+   /* rk3588gpu-win：换绑顶点着色器时也要走这一段。视口数组的地址在下面分配，
+    * 而"新绑的着色器写视口号"只有 VS 脏位能反映；只按视口脏位判断时，同一命令缓冲
+    * 里先画一次不写视口号的、再换绑写视口号的，addr 留 0，着色器按 0 地址读全局内存。
+    */
+   if (gfx_viewports_dirty(cmdbuf) ||
        dyn_gfx_state_dirty(cmdbuf, VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE) ||
        dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
-       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE)) {
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+       gfx_state_dirty(cmdbuf, VS)) {
       const struct vk_rasterization_state *rs =
          &cmdbuf->vk.dynamic_graphics_state.rs;
       const struct vk_viewport_state *vp =
@@ -755,22 +1080,14 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
        * To work around this, set a lower limit on depth range when clipping is
        * enabled. This results in slightly incorrect fragment depth values, and
        * doesn't help with the precision loss, but at least clipping isn't
-       * completely broken.
+       * completely broken. The limit is the same one the depth clamp register
+       * and the viewport array get (panvk_viewport_depth_range).
        */
-      float z_min = viewport->minDepth;
-      float z_max = viewport->maxDepth;
-      if (vk_rasterization_state_depth_clip_enable(rs) &&
-          fabsf(z_max - z_min) < MIN_DEPTH_CLIP_RANGE) {
-         float z_sign = z_min <= z_max ? 1.0f : -1.0f;
+      const bool depth_clip_enable = vk_rasterization_state_depth_clip_enable(rs);
+      float z_min, z_max;
 
-         float z_center = 0.5f * (z_max + z_min);
-         /* Bump offset off-center if necessary, to not go out of range */
-         z_center = CLAMP(z_center, 0.5f * MIN_DEPTH_CLIP_RANGE,
-                          1.0f - 0.5f * MIN_DEPTH_CLIP_RANGE);
-
-         z_min = z_center - 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
-         z_max = z_center + 0.5f * z_sign * MIN_DEPTH_CLIP_RANGE;
-      }
+      panvk_viewport_depth_range(depth_clip_enable, viewport->minDepth,
+                                 viewport->maxDepth, &z_min, &z_max);
 
       /* Upload the viewport scale. Defined as (px/2, py/2, pz) at the start of
        * section 24.5 ("Controlling the Viewport") of the Vulkan spec. At the
@@ -806,7 +1123,176 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
                      vp->depth_clip_negative_one_to_one ?
                         0.5f * (z_min + z_max) : z_min);
 
+#if PAN_ARCH >= 9
+      /* rk3588gpu-win：多视口，v9 起才有，v6 与 v7 只有一个视口。上面的
+       * scale/offset 是 0 号视口的，写了视口号的顶点着色器不用它们，按号从这边的
+       * 数组取。只有用到数组的绘制才分配并写 addr：视口多于一个，或这次绘制的
+       * 某个阶段有变体读数组地址（判定见 gfx_uses_viewport_array）。
+       * 整段在活动视口或深度相关状态变脏的那次绘制执行，换绑着色器的绘制也执行
+       * （原因见上面的 VS 脏位；绑定外壳、域、几何着色器与内部几何着色器都置
+       * VS 脏位）。其余绘制的命令流不变：值没变时 set_gfx_sysval 不置脏位，没有
+       * 着色器读这两个字时后面按下标掩码也不会多写推常量。
+       */
+      const uint32_t viewport_count = vp->viewport_count;
+      const bool needs_viewport_array = gfx_uses_viewport_array(cmdbuf);
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, viewport_array.count, viewport_count);
+
+      if (needs_viewport_array) {
+         const unsigned count = MAX2(viewport_count, 1);
+         struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, count * PANVK_VIEWPORT_ARRAY_ENTRY_SIZE, 16);
+
+         if (mem.gpu) {
+            struct panvk_viewport_record *recs = mem.cpu;
+
+            /* 每条记录与 0 号视口那组 sysval 同一个算式，深度范围同一个下限处理 */
+            for (unsigned i = 0; i < count; i++) {
+               const VkViewport *v = &vp->viewports[i];
+               float z0, z1;
+
+               panvk_viewport_depth_range(depth_clip_enable, v->minDepth,
+                                          v->maxDepth, &z0, &z1);
+
+               recs[i].scale[0] = 0.5f * v->width;
+               recs[i].scale[1] = 0.5f * v->height;
+               recs[i].scale[2] = vp->depth_clip_negative_one_to_one ?
+                                     0.5f * (z1 - z0) : z1 - z0;
+               recs[i].scale[3] = 0.0f;
+
+               recs[i].offset[0] = (0.5f * v->width) + v->x;
+               recs[i].offset[1] = (0.5f * v->height) + v->y;
+               recs[i].offset[2] = vp->depth_clip_negative_one_to_one ?
+                                     0.5f * (z0 + z1) : z0;
+               recs[i].offset[3] = 0.0f;
+            }
+
+            set_gfx_sysval(cmdbuf, dirty_sysvals, viewport_array.addr, mem.gpu);
+         } else {
+            /* 有读者的绘制分配不到地址不能再画：按地址 0 读全局内存是页错误，
+             * 这里让命令缓冲进错误（提交时报给应用），日志已写对象与字段。 */
+            viewport_array_alloc_failed(cmdbuf, "viewports", count);
+            vk_command_buffer_set_error(&cmdbuf->vk,
+                                        VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
+      }
+#endif
    }
+
+#if PAN_ARCH >= 10
+   /* 片元着色器按视口号丢弃用的逐视口裁剪框。硬件写的是各视口"视口 ∩ 裁剪框"里有
+    * 像素的那些框的并集，片元着色器要按自己那个视口的框再判一次，所以这里把每一条
+    * 框单独写进另一块命令缓冲内存，地址与活动视口个数走两个 sysval。
+    *
+    * 这一段自己判脏，不放在上面视口变换的那一段里：框还取决于裁剪框，应用只改
+    * 裁剪框、不改视口时也要重写，否则片元着色器按上一次绘制的框丢弃。换绑顶点或
+    * 片元着色器时也重判：要不要视口数组、片元着色器读不读这个 sysval 都随着色器变。
+    *
+    * 写不写由 panvk_fs_viewport_scissor_needed 与"绑的片元着色器读这个 sysval"
+    * （应用打开 multiViewport 时它才被编进）一起定。个数写 0 时片元着色器整段跳过：
+    * 视口只有一个、没有阶段写视口号、框里有像素时，硬件框就是那一个视口的框，不
+    * 需要再判一次。没编进这段代码的片元着色器不读这两个字，按下标掩码后不会因此
+    * 多写推常量，也不分配这块内存。
+    */
+   if (gfx_viewport_scissors_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, VS) ||
+       gfx_state_dirty(cmdbuf, FS)) {
+      const struct vk_viewport_state *vp =
+         &cmdbuf->vk.dynamic_graphics_state.vp;
+      const unsigned count = MAX2(vp->viewport_count, 1);
+      struct panvk_viewport_scissor_state boxes;
+      uint32_t fs_scissor_count = 0;
+
+      panvk_viewport_scissor_state_init(&boxes, vp->viewports, vp->scissors,
+                                        count);
+
+      if (fs != NULL &&
+          shader_uses_sysval(fs, graphics, fs_viewport_scissor.addr) &&
+          panvk_fs_viewport_scissor_needed(&boxes, count,
+                                           gfx_uses_viewport_array(cmdbuf))) {
+         struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, count * PANVK_FS_VIEWPORT_SCISSOR_ENTRY_SIZE, 16);
+
+         if (mem.gpu) {
+            memcpy(mem.cpu, boxes.boxes,
+                   count * PANVK_FS_VIEWPORT_SCISSOR_ENTRY_SIZE);
+            set_gfx_sysval(cmdbuf, dirty_sysvals, fs_viewport_scissor.addr,
+                           mem.gpu);
+            fs_scissor_count = count;
+         } else {
+            /* 分配不到时个数留 0：片元着色器整段跳过，只按硬件并集画，图元会落到别的
+             * 视口的框里（见"限制"一节）。这里只在第一次写日志，不改设计。
+             */
+            viewport_array_alloc_failed(cmdbuf, "scissors", count);
+         }
+      }
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs_viewport_scissor.count,
+                     fs_scissor_count);
+   }
+
+   /* 片元着色器按视口号判深度用的逐视口深度范围。硬件那组夹取寄存器写的是所有活动
+    * 视口深度范围的并集，并集不比任何一个视口自己的范围更紧：开深度夹取时它不会把
+    * 深度夹进本视口的范围，开深度裁剪时它不会把范围外的图元裁掉。所以各视口范围不同
+    * 时，片元着色器要按所属视口的范围再判一次（规范 "Primitive Clipping" 与 "Depth
+    * Clamping and Range Adjustment" 两节用的是片元所属视口的 minDepth/maxDepth）。
+    * 这里把每个视口的 [lo, hi] 单独写进另一块命令缓冲内存，地址、活动视口个数与
+    * 模式字（夹取还是丢弃）走三个 sysval。
+    *
+    * 写不写由 panvk_fs_viewport_depth_mode 与"绑的片元着色器读这个 sysval"（应用打开
+    * multiViewport 时它才被编进）一起定。个数写 0 时片元着色器整段跳过：视口只有一个、
+    * 或各视口范围相同时硬件寄存器就是答案，不需要第二道。
+    */
+   if (gfx_viewports_dirty(cmdbuf) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
+       dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLIP_ENABLE) ||
+       gfx_state_dirty(cmdbuf, FS)) {
+      const struct vk_viewport_state *vp =
+         &cmdbuf->vk.dynamic_graphics_state.vp;
+      const bool depth_clip_enable = vk_rasterization_state_depth_clip_enable(
+         &cmdbuf->vk.dynamic_graphics_state.rs);
+      const unsigned count = MAX2(vp->viewport_count, 1);
+      struct panvk_viewport_depth_state ranges;
+      uint32_t fs_depth_count = 0;
+      uint32_t fs_depth_clip_mode = 0;
+
+      panvk_viewport_depth_state_init(&ranges, depth_clip_enable, vp->viewports,
+                                      count);
+
+      const enum panvk_fs_viewport_depth_mode depth_mode =
+         panvk_fs_viewport_depth_mode(&ranges, count, depth_clip_enable);
+
+      if (fs != NULL &&
+          shader_uses_sysval(fs, graphics, fs_viewport_depth_clamp.addr) &&
+          depth_mode != PANVK_FS_VIEWPORT_DEPTH_MODE_NONE) {
+         struct pan_ptr mem = panvk_cmd_alloc_dev_mem(
+            cmdbuf, desc, count * PANVK_FS_VIEWPORT_DEPTH_ENTRY_SIZE, 8);
+
+         if (mem.gpu) {
+            float *recs = mem.cpu;
+
+            for (unsigned i = 0; i < count; i++) {
+               recs[2 * i + 0] = ranges.lo[i];
+               recs[2 * i + 1] = ranges.hi[i];
+            }
+
+            set_gfx_sysval(cmdbuf, dirty_sysvals, fs_viewport_depth_clamp.addr,
+                           mem.gpu);
+            fs_depth_count = count;
+            fs_depth_clip_mode =
+               depth_mode == PANVK_FS_VIEWPORT_DEPTH_MODE_DISCARD ? 1 : 0;
+         } else {
+            /* 分配不到时个数留 0：片元着色器整段跳过，深度只按硬件并集判，图元落在
+             * 别的视口深度范围里（见"限制"一节）。只在第一次写日志，不改设计。 */
+            viewport_array_alloc_failed(cmdbuf, "depth ranges", count);
+         }
+      }
+
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs_viewport_depth_clamp.count,
+                     fs_depth_count);
+      set_gfx_sysval(cmdbuf, dirty_sysvals, fs_viewport_depth_clamp.clip_mode,
+                     fs_depth_clip_mode);
+   }
+#endif
 
    if (dyn_gfx_state_dirty(cmdbuf, INPUT_ATTACHMENT_MAP))
       prepare_iam_sysvals(cmdbuf, dirty_sysvals);
@@ -843,11 +1329,24 @@ panvk_per_arch(cmd_prepare_draw_sysvals)(struct panvk_cmd_buffer *cmdbuf,
 #endif
 
    /* We mask the dirty sysvals by the shader usage, and only flag
-    * the push uniforms dirty if those intersect. */
-   BITSET_DECLARE(dirty_shader_sysvals, MAX_SYSVAL_FAUS);
-   BITSET_AND(dirty_shader_sysvals, dirty_sysvals, vs->fau.used_sysvals);
-   if (!BITSET_IS_EMPTY(dirty_shader_sysvals))
+    * the push uniforms dirty if those intersect.
+    *
+    * rk3588gpu-win：硬件顶点阶段读的位图按 panvk_draw_vertex_used_sysvals 取。绑了网格
+    * 着色器时是网格的光栅段，网格管线没有顶点着色器，vs 是空指针。元操作内部的
+    * 图形管线没有网格阶段，绑定处不改应用的指针，这里遇到 vk_meta 按没有网格
+    * 着色器处理（同 csf/panvk_vX_cmd_draw.c 的 get_ms）。 */
+   const struct panvk_shader *ms =
+      cmdbuf->state.gfx.vk_meta ? NULL : cmdbuf->state.gfx.ms.shader;
+   const BITSET_WORD *hw_vertex_used = panvk_draw_vertex_used_sysvals(
+      ms ? panvk_shader_ms_variant(ms, PANVK_MS_VARIANT_RAST)->fau.used_sysvals
+         : NULL,
+      vs ? vs->fau.used_sysvals : NULL);
+
+   if (panvk_draw_vertex_push_dirty(hw_vertex_used, dirty_sysvals,
+                                    BITSET_WORDS(MAX_SYSVAL_FAUS)))
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+
+   BITSET_DECLARE(dirty_shader_sysvals, MAX_SYSVAL_FAUS);
 
    if (fs) {
       BITSET_AND(dirty_shader_sysvals, dirty_sysvals, fs->fau.used_sysvals);

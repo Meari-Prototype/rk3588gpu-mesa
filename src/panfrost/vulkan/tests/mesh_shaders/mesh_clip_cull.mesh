@@ -1,0 +1,41 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * 网格着色器的裁剪与剔除距离：一份着色器同时写 gl_ClipDistance[0] 与
+ * gl_CullDistance[0]，每个顶点各写一个值。
+ *
+ * 4 个顶点、2 个三角形，工作组 32×1×1。逐顶点写位置与两个距离：裁剪距离是
+ * 0.5、0.75、1.0、1.25（都非负），剔除距离是 -1.5、3.0、-3.5、5.0（一正一负，
+ * 按顶点交替）。片元端剔除判据读的"在内侧"插值量因此应为 0、1、0、1。
+ *
+ * 编（在 Vulkan SDK 1.4.363.0 上，于本目录执行）：
+ *   C:\VulkanSDK\1.4.363.0\Bin\glslc.exe --target-env=vulkan1.2 -fshader-stage=mesh -o mesh_clip_cull.spv mesh_clip_cull.mesh
+ * 生成头文件（于本目录执行，spv2h.py 在 rk3588gpu-win 工作树的 mesa\tests\tools）：
+ *   python -I ..\..\..\..\..\..\..\tests\tools\spv2h.py mesh_clip_cull.spv mesh_clip_cull_spv.h mesh_clip_cull_spv
+ */
+// 文档：VK-GTS-MESH
+#version 450
+#extension GL_EXT_mesh_shader : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 4, max_primitives = 2) out;
+
+void main()
+{
+   SetMeshOutputsEXT(4, 2);
+
+   for (uint i = 0; i < 4; i++) {
+      const float x = float(i);
+
+      gl_MeshVerticesEXT[i].gl_Position = vec4(x, 0.0, 0.0, 1.0);
+      gl_MeshVerticesEXT[i].gl_ClipDistance[0] = 0.5 + 0.25 * x;
+      gl_MeshVerticesEXT[i].gl_CullDistance[0] =
+         (i % 2u == 0u) ? -1.5 - x : 2.0 + x;
+   }
+
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   gl_PrimitiveTriangleIndicesEXT[1] = uvec3(1, 2, 3);
+}

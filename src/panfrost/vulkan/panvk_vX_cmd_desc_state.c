@@ -15,10 +15,12 @@
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
+#include "panvk_descriptor_calc.h"
 #include "panvk_entrypoints.h"
 
 #include "pan_pool.h"
 
+#include "util/log.h"
 #include "util/rounding.h"
 
 #include "vk_alloc.h"
@@ -269,19 +271,17 @@ panvk_per_arch(cmd_fill_dyn_bufs)(
    }
 }
 
-VkResult
-panvk_per_arch(cmd_prepare_shader_res_table)(
-   struct panvk_cmd_buffer *cmdbuf,
-   const struct panvk_descriptor_state *desc_state,
-   const struct panvk_shader_variant *shader,
-   struct panvk_shader_desc_state *shader_desc_state, uint32_t repeat_count)
+/* used_set_mask 是要进表的用户集；驱动集（第 0 项）的地址与大小从
+ * shader_desc_state 取。几何着色器四段共用一张表时由调用方先并好掩码。
+ */
+static VkResult
+prepare_res_table(struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_descriptor_state *desc_state,
+                  uint32_t used_set_mask,
+                  struct panvk_shader_desc_state *shader_desc_state,
+                  uint32_t repeat_count)
 {
-   if (!shader) {
-      shader_desc_state->res_table = 0;
-      return VK_SUCCESS;
-   }
-
-   uint32_t first_unused_set = util_last_bit(shader->desc_info.used_set_mask);
+   uint32_t first_unused_set = util_last_bit(used_set_mask);
    uint32_t res_count =
       ALIGN_POT(1 + first_unused_set, MALI_RESOURCE_TABLE_SIZE_ALIGNMENT);
    struct pan_ptr ptr =
@@ -305,17 +305,36 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
 
       for (uint32_t i = 0; i < first_unused_set; i++) {
          const struct panvk_descriptor_set *set = desc_state->sets[i];
+         struct panvk_resource_table_entry entry;
+         const enum panvk_resource_table_entry_status status =
+            panvk_resource_table_entry_calc(
+               used_set_mask & BITFIELD_BIT(i), set != NULL,
+               set ? set->descs.dev : 0, set ? set->desc_count : 0,
+               PANVK_DESCRIPTOR_SIZE, &entry);
+
+         if (status != PANVK_RESOURCE_TABLE_ENTRY_OK) {
+            /* used NULL 不是合法空集；非空集地址 0 与尺寸无效也不能生成表项。 */
+            const VkResult error =
+               status == PANVK_RESOURCE_TABLE_ENTRY_INVALID_SIZE
+                  ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                  : VK_ERROR_UNKNOWN;
+
+            mesa_loge(
+               "panvk: command buffer %p rejected descriptor resource table "
+               "entry (set=%u, status=%d, address=0x%llx, desc_count=%llu, "
+               "descriptor_size=%u)",
+               (void *)cmdbuf, i, status,
+               (unsigned long long)(set ? set->descs.dev : 0),
+               (unsigned long long)(set ? set->desc_count : 0),
+               PANVK_DESCRIPTOR_SIZE);
+            vk_command_buffer_set_error(&cmdbuf->vk, error);
+            return error;
+         }
 
          pan_pack(&res_table[i + 1], RESOURCE, cfg) {
-            if (shader->desc_info.used_set_mask & BITFIELD_BIT(i)) {
-               cfg.address = set->descs.dev;
-               cfg.contains_descriptors = true;
-               cfg.size = set->desc_count * PANVK_DESCRIPTOR_SIZE;
-            } else {
-               cfg.address = 0;
-               cfg.contains_descriptors = false;
-               cfg.size = 0;
-            }
+            cfg.address = entry.address;
+            cfg.contains_descriptors = entry.contains_descriptors;
+            cfg.size = entry.size;
          }
       }
       for (uint32_t i = first_unused_set + 1; i < res_count; i++) {
@@ -331,6 +350,81 @@ panvk_per_arch(cmd_prepare_shader_res_table)(
 
    shader_desc_state->res_table = ptr.gpu | res_count;
    return VK_SUCCESS;
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_shader_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader_variant *shader,
+   struct panvk_shader_desc_state *shader_desc_state, uint32_t repeat_count)
+{
+   if (!shader) {
+      shader_desc_state->res_table = 0;
+      return VK_SUCCESS;
+   }
+
+   return prepare_res_table(cmdbuf, desc_state, shader->desc_info.used_set_mask,
+                            shader_desc_state, repeat_count);
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_gs_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state, const struct panvk_shader *gs,
+   struct panvk_shader_desc_state *shader_desc_state)
+{
+   if (!gs) {
+      shader_desc_state->res_table = 0;
+      return VK_SUCCESS;
+   }
+
+   /* 四段共用一张表：集合掩码取并集，描述符地址取当前绑定的用户集。 */
+   return prepare_res_table(cmdbuf, desc_state,
+                            panvk_shader_gs_used_set_mask(gs), shader_desc_state,
+                            1);
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_tcs_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader *tcs,
+   struct panvk_shader_desc_state *shader_desc_state)
+{
+   if (!tcs) {
+      shader_desc_state->res_table = 0;
+      return VK_SUCCESS;
+   }
+
+   /* 外壳着色器只有一个变体，集合掩码就是那一份。 */
+   return prepare_res_table(
+      cmdbuf, desc_state,
+      panvk_shader_only_variant(tcs)->desc_info.used_set_mask,
+      shader_desc_state, 1);
+}
+
+VkResult
+panvk_per_arch(cmd_prepare_tes_res_table)(
+   struct panvk_cmd_buffer *cmdbuf,
+   const struct panvk_descriptor_state *desc_state,
+   const struct panvk_shader *tes,
+   struct panvk_shader_desc_state *shader_desc_state)
+{
+   if (!tes) {
+      shader_desc_state->res_table = 0;
+      return VK_SUCCESS;
+   }
+
+   /* 硬件与软件变体共用一张表：描述符降低只做一次，两变体的收集结果相同，
+    * 这里仍取并集。 */
+   uint32_t used_set_mask = 0;
+
+   for (unsigned i = 0; i < PANVK_TES_VARIANTS; i++)
+      used_set_mask |= tes->variants[i].desc_info.used_set_mask;
+
+   return prepare_res_table(cmdbuf, desc_state, used_set_mask,
+                            shader_desc_state, 1);
 }
 #endif
 
@@ -370,8 +464,16 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
+   /* rk3588gpu-win：网格与任务阶段不在 VK_SHADER_STAGE_ALL_GRAPHICS 里（该值是 5 个图形
+    * 阶段位的合成）。两者都走图形绑定点这一份描述符状态：主段是计算作业，但描述符
+    * 降低按图形状态收集，资源表也从这一份取。
+    */
+   const VkShaderStageFlags gfx_stages =
+      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT |
+      VK_SHADER_STAGE_TASK_BIT_EXT;
+
    /* TODO: Invalidate only if the shader tables are disturbed */
-   if (pBindDescriptorSetsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+   if (pBindDescriptorSetsInfo->stageFlags & gfx_stages) {
       cmd_desc_state_bind_sets(&cmdbuf->state.gfx.desc_state,
                                pBindDescriptorSetsInfo);
 
@@ -384,6 +486,18 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
+
+#if PAN_ARCH >= 10
+   /* rk3588gpu-win：光追绑定点。光追阶段的阶段位不在上面两组里，按这些位落到
+    * 光追一组。三组各存一份，绑定一组不扰动其他两组。 */
+   if (pBindDescriptorSetsInfo->stageFlags & PANVK_RT_SHADER_STAGE_BITS) {
+      cmd_desc_state_bind_sets(&cmdbuf->state.rt.desc_state,
+                               pBindDescriptorSetsInfo);
+
+      panvk_cmd_compute_state_set_dirty(&cmdbuf->state.rt,
+                                        PANVK_CMD_COMPUTE_DIRTY_DESC_STATE);
+   }
+#endif
 }
 
 static void
@@ -419,7 +533,14 @@ panvk_per_arch(CmdPushDescriptorSet2KHR)(
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
-   if (pPushDescriptorSetInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS) {
+   /* rk3588gpu-win：网格与任务阶段同样走图形绑定点这一份描述符状态，理由见
+    * CmdBindDescriptorSets2KHR。
+    */
+   const VkShaderStageFlags gfx_stages =
+      VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT |
+      VK_SHADER_STAGE_TASK_BIT_EXT;
+
+   if (pPushDescriptorSetInfo->stageFlags & gfx_stages) {
       push_desc_set_write(cmdbuf, &cmdbuf->state.gfx.desc_state,
                           pPushDescriptorSetInfo);
 
@@ -432,6 +553,18 @@ panvk_per_arch(CmdPushDescriptorSet2KHR)(
 
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
+
+#if PAN_ARCH >= 10
+   /* rk3588gpu-win：光追绑定点的推描述符集，落点与理由同
+    * CmdBindDescriptorSets2KHR。 */
+   if (pPushDescriptorSetInfo->stageFlags & PANVK_RT_SHADER_STAGE_BITS) {
+      push_desc_set_write(cmdbuf, &cmdbuf->state.rt.desc_state,
+                          pPushDescriptorSetInfo);
+
+      panvk_cmd_compute_state_set_dirty(&cmdbuf->state.rt,
+                                        PANVK_CMD_COMPUTE_DIRTY_DESC_STATE);
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -463,8 +596,13 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
    push_set->descs.dev = 0;
    push_set->layout = NULL;
 
+   /* 按绑定点把刚写的那一组标脏：图形、计算与光追各一份（JM 架构没有光追组）。 */
+#if PAN_ARCH >= 10
+   panvk_cmd_desc_state_set_dirty(cmdbuf, template->bind_point);
+#else
    if (template->bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS)
       gfx_state_set_dirty(cmdbuf, DESC_STATE);
    else
       compute_state_set_dirty(cmdbuf, DESC_STATE);
+#endif
 }
