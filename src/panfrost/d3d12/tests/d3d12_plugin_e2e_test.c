@@ -54,7 +54,7 @@
  *      着色器）：后端补只有序言的片元段，插件返回 S_OK、不存值、交 0 个键；驱动
  *      建同一条管线状态时不查缓存、仍然编一次。
  *
- * 输入取语料本身：cs1 的 ShaderCodeHash 用开发板实测的 16 字节
+ * 输入取语料本身：cs_empty 的 ShaderCodeHash 用开发板实测的 16 字节
  * （29a4312707fb6d52260225ae95006af0），其余语料没有实测哈希，按两个编译单测的
  * 做法传全 0。语料的 IO 签名为空（语料的顶点着色器不声明输入），与
  * d3d12_compile_device_test 的建管线用例相同；带输入布局的那一例另给顶点着色器
@@ -129,8 +129,8 @@ static size_t umd_log_len;
 static char plugin_log[128 * 1024];
 static size_t plugin_log_len;
 
-/* 开发板实测的 cs1 哈希（d3d12_shader_compile_test 的 board_hash）；其余语料没有
- * 实测哈希，按两个编译单测的做法传全 0。 */
+/* 开发板实测的一份哈希（d3d12_shader_compile_test 的 board_hash），配
+ * cs_empty；其余语料没有实测哈希，按两个编译单测的做法传全 0。 */
 static const unsigned char board_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
    0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
    0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
@@ -702,7 +702,7 @@ case_fill_root_signature(struct case_input *in)
    in->root_signature.NodeMask = 1;
 }
 
-/* 一个阶段的着色器描述：语料、开发板实测的哈希（只有 cs1 有）与空 IO 签名。 */
+/* 一个阶段的着色器描述：语料、开发板实测的哈希（只配 cs_empty）与空 IO 签名。 */
 static void
 case_fill_shader(D3D12DDI_COMPILER_SHADER_DESC *desc, int corpus)
 {
@@ -713,7 +713,7 @@ case_fill_shader(D3D12DDI_COMPILER_SHADER_DESC *desc, int corpus)
    desc->IOSignatures.Standard = NULL;
    desc->Flags = D3D12DDI_CREATE_SHADER_FLAG_NONE;
    memcpy(desc->ShaderCodeHash.Hash,
-          corpus == D3D12_DXIL_CORPUS_CS1 ? board_hash : zero_hash,
+          corpus == D3D12_DXIL_CORPUS_CS_EMPTY ? board_hash : zero_hash,
           D3D12_DXIL_SHADER_HASH_BYTES);
 }
 
@@ -851,8 +851,9 @@ struct compute_case {
 
 /* 与 d3d12_compile_device_test 的计算语料同一张表，另加形态、浮点与 6.9 的三份。 */
 static const struct compute_case compute_cases[] = {
-   { "cs1", D3D12_DXIL_CORPUS_CS1, RSIG_NONE },
    { "cs_empty", D3D12_DXIL_CORPUS_CS_EMPTY, RSIG_NONE },
+   /* DXIL 入口名是 cs：管线状态交给编译入口的是 SPIR-V 的 main。 */
+   { "cs_entry_cs", D3D12_DXIL_CORPUS_CS_ENTRY_CS, RSIG_NONE },
    { "cs_root_uav_raw", D3D12_DXIL_CORPUS_CS_ROOT_UAV_RAW, RSIG_ROOT_UAV },
    { "cs_root_cbv", D3D12_DXIL_CORPUS_CS_ROOT_CBV, RSIG_ROOT_CBV_UAV },
    { "cs_root_constants", D3D12_DXIL_CORPUS_CS_ROOT_CONSTANTS,
@@ -2000,8 +2001,8 @@ case_second_compile(void)
    printf("-- the same pipeline state compiled twice\n");
    log_begin();
    memset(&in, 0, sizeof(in));
-   in.name = "cs1";
-   in.cs = D3D12_DXIL_CORPUS_CS1;
+   in.name = "cs_empty";
+   in.cs = D3D12_DXIL_CORPUS_CS_EMPTY;
    in.vs = in.ps = in.gs = in.hs = in.ds = -1;
    in.rsig = RSIG_NONE;
    in.topology_type = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
@@ -2084,7 +2085,7 @@ case_value_type_flags(void)
 
       memset(&in, 0, sizeof(in));
       in.name = f->name;
-      in.cs = D3D12_DXIL_CORPUS_CS1;
+      in.cs = D3D12_DXIL_CORPUS_CS_EMPTY;
       in.vs = in.ps = in.gs = in.hs = in.ds = -1;
       in.rsig = RSIG_NONE;
       in.topology_type = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
@@ -2296,8 +2297,8 @@ case_compiler_version_mismatch(void)
    memset(&session, 0, sizeof(session));
    session.handle = &rt;
    memset(&in, 0, sizeof(in));
-   in.name = "cs1";
-   in.cs = D3D12_DXIL_CORPUS_CS1;
+   in.name = "cs_empty";
+   in.cs = D3D12_DXIL_CORPUS_CS_EMPTY;
    in.vs = in.ps = in.gs = in.hs = in.ds = -1;
    in.rsig = RSIG_NONE;
    in.topology_type = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;
@@ -2342,10 +2343,10 @@ case_compiler_version_mismatch(void)
    CHECK(mismatched >= 3,
          "the session holds the metadata values of the three stages");
 
-   /* cs1：一份值，未命中一次、未用回调一次、仍然编译。 */
+   /* cs_empty：一份值，未命中一次、未用回调一次、仍然编译。 */
    memset(&in, 0, sizeof(in));
-   in.name = "cs1 with another compiler version";
-   in.cs = D3D12_DXIL_CORPUS_CS1;
+   in.name = "cs_empty with another compiler version";
+   in.cs = D3D12_DXIL_CORPUS_CS_EMPTY;
    in.vs = in.ps = in.gs = in.hs = in.ds = -1;
    in.rsig = RSIG_NONE;
    in.topology_type = D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED;

@@ -49,9 +49,10 @@
  *      段、外壳与域段、流输出、视图实例化、深度范围测试补空片元段）各单独为真时
  *      回假，全假时回真；五项的 32 种组合里只有全假那一种回真。
  *
- * 输入说明：ShaderCodeHash 与码流长度取开发板实测的一份——开发板落盘的 cs1
- * 计算着色器，848 字节，16 字节哈希 29a4312707fb6d52260225ae95006af0（
- * d3d12_shader_compile_test.c 的 board_hash 与 d3d12_dxil_corpus.h 的说明）。
+ * 输入说明：ShaderCodeHash 与码流长度取开发板实测的一份——驱动日志里一份计算
+ * 着色器的 848 字节与 16 字节哈希 29a4312707fb6d52260225ae95006af0（哈希同
+ * d3d12_shader_compile_test.c 的 board_hash；两项只作键的输入，不对应语料里的
+ * 程序）。
  * 顶点变体键取 d3d12_element_layout_test.c 的翻译用例（三个输入，位置号 0、1、
  * 2，掩码 0x7、0x1、0x1，分量类型 FLOAT32）。根签名布局取 d3d12_root_signature_test.c
  * 的典型签名（1_2 版，四个根参数各一类、两个描述符范围、一个静态采样器、13 个
@@ -161,14 +162,14 @@ _Static_assert(D3D12_GFX_SHADER_VERTEX == 1, "the vertex stage is 1");
  * DXIL_SPV_API_VERSION_* 宏给出（升级子项目时随宏变化，不写死数值）。 */
 _Static_assert(D3D12_CACHE_DXIL_VERSION_WORDS == 3u, "three version words");
 
-/* 开发板实测的 cs1 ShaderCodeHash。 */
+/* 开发板实测的一份 ShaderCodeHash。 */
 static const uint8_t board_hash[D3D12_CACHE_HASH_BYTES] = {
    0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
    0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
 };
 
-/* 开发板落盘的 cs1 码流长度（d3d12_dxil_corpus.h 的说明）。 */
-#define CS1_BYTES 848u
+/* 开发板日志里同一份计算着色器的码流长度。 */
+#define BOARD_CS_BYTES 848u
 
 /* 开发板实测的 GPU 号原值 0xa8670005：架构号在高 4 位（0xa，即 v10）。0x000C0050
  * 是 D3D12DDI 接口版本，不是 GPU 号。 */
@@ -302,7 +303,7 @@ vertex_input(const struct d3d12_gfx_shader_key *gfx_key,
 
    memset(&in, 0, sizeof(in));
    memcpy(in.shader_code_hash, board_hash, sizeof(in.shader_code_hash));
-   in.bytecode_size = CS1_BYTES;
+   in.bytecode_size = BOARD_CS_BYTES;
    in.root_signature_hash = rsig_hash;
    in.gfx_key = gfx_key;
    d3d12_cache_compiler_id_init(&in.compiler);
@@ -331,7 +332,7 @@ case_key_stable(void)
    CHECK(memcmp(a.bytes + D3D12_CACHE_KEY_OFF_HASH, board_hash,
                 sizeof(board_hash)) == 0);
    CHECK(d3d12_cache_read_u64(a.bytes + D3D12_CACHE_KEY_OFF_CODE_SIZE) ==
-         CS1_BYTES);
+         BOARD_CS_BYTES);
    CHECK(d3d12_cache_read_u64(a.bytes + D3D12_CACHE_KEY_OFF_RSIG_HASH) ==
          rsig_hash);
    CHECK(a.bytes[D3D12_CACHE_KEY_OFF_STAGE] == D3D12_GFX_SHADER_VERTEX);
@@ -385,7 +386,7 @@ case_key_parts(void)
 
    /* 码流字节数。 */
    in = base_in;
-   in.bytecode_size = CS1_BYTES + 1u;
+   in.bytecode_size = BOARD_CS_BYTES + 1u;
    d3d12_cache_key_make(&key, &in);
    CHECK(!d3d12_cache_key_equal(&base, &key));
 

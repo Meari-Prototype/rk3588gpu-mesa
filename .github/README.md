@@ -38,8 +38,11 @@ D3D10UMD/D3D9 front ends, rusticl, the Rockchip video code). `git log` shows the
 The project's own changes are MIT. Files derived from third parties keep their original
 license and copyright headers; the SPDX identifier in each file is authoritative. Mesa itself is
 mostly MIT, with Khronos headers under Apache-2.0 and a few components under other licenses —
-see `licenses/` for the full list. `THIRD-PARTY-NOTICES.md` in rk3588gpu-win lists the
-third-party components used by the driver package.
+see `licenses/` for the full list. Third-party material added by this fork (test shaders
+derived from VK-GL-CTS and Godot, the sampler feedback shaders ported from vkd3d-proton under
+LGPL-2.1-or-later, codec tables and test bitstreams) is listed in [THIRD-PARTY.md](THIRD-PARTY.md),
+with the license texts in [licenses/](licenses/). `THIRD-PARTY-NOTICES.md` in rk3588gpu-win lists
+the third-party components used by the driver package.
 
 ## Reporting problems
 

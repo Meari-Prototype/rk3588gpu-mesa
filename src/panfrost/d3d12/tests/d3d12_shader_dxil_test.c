@@ -8,9 +8,11 @@
  *
  * 被测函数：d3d12_shader_dxil_translate。程序头经 d3d12_dxil_program_read。
  * 用例：
- *   1. 开发板实测的 cs1（848 字节，哈希从 0x29 到 0xf0）与空根签名
+ *   1. cs_empty（888 字节）配开发板实测的哈希（从 0x29 到 0xf0）与空根签名
  *      （1.2 版、0 个参数、0 个静态采样器、Flags=0、NodeMask=1）。
- *      入口为 cs，工作组 1×1×1。
+ *      入口为 main，工作组 1×1×1。cs_entry_cs（884 字节，DXIL 入口函数名 cs）
+ *      在同一根签名下译出：翻译报告的入口名是 DXIL 一侧的 cs，SPIR-V 模块里
+ *      计算阶段的 OpEntryPoint 名字是 main，工作组 1×1×1。
  *   2. cs_empty。入口为 main，工作组 1×1×1。根签名为空与空根签名各译一次，
  *      两份 SPIR-V 逐字相同。
  *   3. 带资源的程序在根签名覆盖它的资源时译成功：根 UAV、根 CBV、根常量、
@@ -660,6 +662,14 @@ case_callbacks(void)
    printf("callbacks: table sampler accepted at heap offset 2\n");
 }
 
+/* 定义在后面（SPIR-V 指令流的核对一组）。 */
+static int spirv_entry_point_is(const void *spirv, size_t size, unsigned model,
+                                const char *name);
+
+/* SPIR-V 的执行模型 GLCompute（src/compiler/spirv/spirv.h 的
+ * SpvExecutionModelGLCompute）。 */
+#define SPIRV_EXEC_MODEL_GL_COMPUTE 5u
+
 static void
 case_success(void)
 {
@@ -668,10 +678,11 @@ case_success(void)
    const struct d3d12_root_signature *root;
    struct d3d12_shader_dxil_output with_rs;
    struct d3d12_shader_dxil_output no_rs;
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   struct d3d12_shader_dxil_output entry_cs;
    const struct d3d12_dxil_corpus_entry *empty =
       &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
+   const struct d3d12_dxil_corpus_entry *cs_entry_cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ENTRY_CS];
 
    board_empty_args(&rs, &args);
    sink_reset();
@@ -680,8 +691,23 @@ case_success(void)
    if (root == NULL)
       return;
    sink_reset();
-   expect_success("cs1", cs1, board_hash, root, "cs", NULL);
-   CHECK(cs1->size == 848);
+   expect_success("cs_empty-board-rs", empty, board_hash, root, "main", NULL);
+   CHECK(empty->size == 888);
+   /* DXIL 一侧的入口名是 cs：翻译把它原样报告出来，SPIR-V 模块里的入口点仍是
+    * 翻译库写的 main（编译入口按后者查找）。 */
+   sink_reset();
+   memset(&entry_cs, 0, sizeof(entry_cs));
+   expect_success("cs_entry_cs", cs_entry_cs, board_hash, root, "cs",
+                  &entry_cs);
+   CHECK(cs_entry_cs->size == 884);
+   if (entry_cs.spirv != NULL) {
+      CHECK(spirv_entry_point_is(entry_cs.spirv, entry_cs.spirv_size,
+                                 SPIRV_EXEC_MODEL_GL_COMPUTE,
+                                 D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT));
+      CHECK(!spirv_entry_point_is(entry_cs.spirv, entry_cs.spirv_size,
+                                  SPIRV_EXEC_MODEL_GL_COMPUTE, "cs"));
+   }
+   d3d12_shader_dxil_output_free(&entry_cs);
    destroy_root_signature();
    CHECK(d3d12_root_signature_live_count() == 0);
 
@@ -2695,8 +2721,8 @@ case_resources(void)
 static void
 case_parse_fail(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs_empty =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    unsigned char *extra = NULL;
@@ -2704,7 +2730,7 @@ case_parse_fail(void)
 
    /* 位码在魔数之后被改乱时，翻译库的解码器会断言并退出进程。
     * 在合法位码末尾多一个字节时，顶层块能读完，解析因流没有结束而返回失败。 */
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs_empty->code, cs_empty->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
    CHECK(reason == NULL);
@@ -2794,8 +2820,8 @@ side_file(char *path, size_t cap, const char *hash_hex, const char *ext)
 static void
 case_dump(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs_empty =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    const struct d3d12_dxil_corpus_entry *uav =
       &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ROOT_UAV_RAW];
    struct d3d12_dxil_program prog;
@@ -2819,14 +2845,14 @@ case_dump(void)
 
    SetEnvironmentVariableA("RK_D3D12_DUMP_SHADERS", "1");
    sink_reset();
-   expect_success("cs1-dump", cs1, board_hash, NULL, "cs", &out);
+   expect_success("cs_empty-dump", cs_empty, board_hash, NULL, "main", &out);
    CHECK(sink_contains("DXIL program written to"));
    CHECK(sink_contains("SPIR-V written to"));
    CHECK(read_file(board_dxil, filebuf, sizeof(filebuf), &got));
-   CHECK(got == cs1->size);
-   CHECK(got == 848);
-   if (got == cs1->size)
-      CHECK(memcmp(filebuf, cs1->code, cs1->size) == 0);
+   CHECK(got == cs_empty->size);
+   CHECK(got == 888);
+   if (got == cs_empty->size)
+      CHECK(memcmp(filebuf, cs_empty->code, cs_empty->size) == 0);
    if (out.spirv != NULL) {
       CHECK(read_file(board_spv, filebuf, sizeof(filebuf), &got));
       CHECK(got == out.spirv_size);
@@ -2861,7 +2887,8 @@ case_dump(void)
       SetEnvironmentVariableA("RK_D3D12_DUMP_SHADERS", bad_values[i]);
       DeleteFileA(board_dxil);
       sink_reset();
-      expect_success("cs1-dump-off", cs1, board_hash, NULL, "cs", NULL);
+      expect_success("cs_empty-dump-off", cs_empty, board_hash, NULL, "main",
+                     NULL);
       CHECK(!sink_contains("DXIL program written to"));
       CHECK(GetFileAttributesA(board_dxil) == INVALID_FILE_ATTRIBUTES);
    }
@@ -6023,11 +6050,11 @@ case_raytracing_exports(void)
    CHECK(out.spirv != NULL);
    d3d12_shader_dxil_output_free(&out);
 
-   /* 计算着色器的码流当库交入：入口种类是库（6），计算着色器是 5。cs1 是开发板
-    * 实测的内部计算着色器。 */
+   /* 计算着色器的码流当库交入：入口种类是库（6），计算着色器是 5。cs_empty 是
+    * 语料里的空计算着色器。 */
    rtp_expect_reject("rt export compute stream",
-                     d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1].code,
-                     d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1].size,
+                     d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY].code,
+                     d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY].size,
                      "?rtp_raygen@@YAXXZ", "rtp_raygen", "kind=5",
                      "entry kind=6");
 

@@ -11,8 +11,8 @@
  * docs/d3d12/cache/shader-cache/）。假的运行时（d3d12_fake_rt.c）给两个缓存回调
  * 与一份进程内缓存，按字节记键与值；着色器用真的 PanVK 逻辑设备编出（假 kmod 设备
  * 上的内部实例、物理设备与逻辑设备，与 d3d12_shader_compile_test 同一套），缓存键
- * 按 d3d12_cache_rules.h 拼——ShaderCodeHash 取开发板实测的 cs1 哈希，字节码长度取
- * 语料里 cs1 的字节数，根签名布局的哈希取一份真建出的根签名（1_2 版、四个根参数、
+ * 按 d3d12_cache_rules.h 拼——ShaderCodeHash 取开发板实测的一份哈希，字节码长度取
+ * 语料里 cs_empty 的字节数，根签名布局的哈希取一份真建出的根签名（1_2 版、四个根参数、
  * 两个描述符范围、一个静态采样器）。
  *
  * 用例：
@@ -153,7 +153,7 @@ log_discard(const char *line, void *user)
 /* 假 kmod 设备有 1 MiB 的假映射区，放静态区不放栈上。 */
 static struct d3d12_fake_kmod fk;
 
-/* 开发板实测的 cs1 ShaderCodeHash（与翻译单测同一份，d3d12_dxil_corpus.h 的说明）。 */
+/* 开发板实测的一份 ShaderCodeHash（与翻译单测同一份），配 cs_empty 用。 */
 static const unsigned char board_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
    0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
    0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
@@ -343,14 +343,14 @@ cache_rsig_from_signature(struct d3d12_cache_rsig_layout *out,
    out->samplers = samplers;
 }
 
-/* 把 cs1 用真的 PanVK 逻辑设备编出一个着色器对象（与 d3d12_shader_compile_test
+/* 把 cs_empty 用真的 PanVK 逻辑设备编出一个着色器对象（与 d3d12_shader_compile_test
  * 的编译路径相同）。 */
 static struct panvk_shader *
 cache_compile_shader(struct panvk_device *ldev,
                      const struct panvk_d3d12_binding_layouts *layouts)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    struct panvk_d3d12_shader_info info;
@@ -360,12 +360,12 @@ cache_compile_shader(struct panvk_device *ldev,
 
    memset(&out, 0, sizeof(out));
    memset(&info, 0, sizeof(info));
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash, &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
-   CHECK(reason == NULL && out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && out.spirv != NULL, "cs_empty translated to SPIR-V");
    if (reason != NULL || out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&out);
       return NULL;
@@ -374,7 +374,7 @@ cache_compile_shader(struct panvk_device *ldev,
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
       layouts, 0, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
-         "cs1 compiled to a PanVK shader object");
+         "cs_empty compiled to a PanVK shader object");
    d3d12_shader_dxil_output_free(&out);
    return result == VK_SUCCESS ? shader : NULL;
 }
@@ -4503,7 +4503,7 @@ main(void)
    if (cache_shader == NULL)
       goto out;
 
-   /* 基准键的材料：真根签名的布局哈希、开发板实测的 cs1 哈希与字节数、编译器
+   /* 基准键的材料：真根签名的布局哈希、开发板实测的哈希、cs_empty 的字节数、编译器
     * 标识。计算着色器没有图形变体键。 */
    rs = rsig_create();
    CHECK(rs != NULL, "the typical 1.2 root signature is created");
@@ -4521,9 +4521,10 @@ main(void)
 
    memset(&cache_key_input, 0, sizeof(cache_key_input));
    memcpy(cache_key_input.shader_code_hash, board_hash, sizeof(board_hash));
-   cache_key_input.bytecode_size = d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1].size;
-   CHECK(cache_key_input.bytecode_size == 848u,
-         "the cs1 bytecode is the 848 bytes measured on the board");
+   cache_key_input.bytecode_size =
+      d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY].size;
+   CHECK(cache_key_input.bytecode_size == 888u,
+         "the cs_empty bytecode is 888 bytes");
    cache_key_input.root_signature_hash = rsig_hash;
    cache_key_input.gfx_key = NULL;
    d3d12_cache_compiler_id_init(&cache_key_input.compiler);

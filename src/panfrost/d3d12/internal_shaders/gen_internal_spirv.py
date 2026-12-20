@@ -232,7 +232,9 @@ def generate(glslang):
     out = []
     out.append("""/*
  * Copyright © 2026 Meari
- * SPDX-License-Identifier: MIT
+ * Copyright 2016-2024 the vkd3d-proton project authors (see the file AUTHORS for a
+ * complete list)
+ * SPDX-License-Identifier: MIT AND LGPL-2.1-or-later
  */""")
     out.append("")
     out.append("""/*
@@ -255,6 +257,10 @@ def generate(glslang):
  * 各份与 d3d12_internal_shader.h 的结构体由单测 d3d12_internal_shader_test.c
  * 逐成员核对；video_copy_words 一份由 d3d12_internal_shader.h 中 struct
  * d3d12_internal_video_copy_push 的 static_assert 与本脚本的 --check 核对。
+ *
+ * 许可：sfb_ 开头的六份由移植自 vkd3d-proton 的 GLSL 编出（来源与版权见
+ * internal_shaders/sfb_common.glsl 的文件头），这六个数组按 SPDX 行的后一项
+ * 发布；其余各份按 MIT。
  */""")
     out.append("")
     out.append("#ifndef D3D12_INTERNAL_SPIRV_H")

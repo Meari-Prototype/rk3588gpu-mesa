@@ -1180,7 +1180,7 @@ main(void)
    create_device();
    setup_table();
 
-   /* 根签名：空签名（cs1 配它）、根常量加根 UAV 的两个对象（两份管线状态分
+   /* 根签名：空签名（cs_empty 配它）、根常量加根 UAV 的两个对象（两份管线状态分
     * 别建在它们上，摘要相同）与单个根常量的一个对象（只有列表用它，摘要与
     * 两份管线状态都不符）。 */
    h_empty = create_root_signature(make_device(), rsig_empty_mem, NULL, 0);
@@ -1200,8 +1200,9 @@ main(void)
          create_root_signature(make_device(), rsig_mismatch_mem, params, 1);
    }
 
-   /* 管线状态：cs1 配空签名、cs_root_constants 配根常量加根 UAV 的两份。 */
-   create_pipeline(make_device(), &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1],
+   /* 管线状态：cs_empty 配空签名、cs_root_constants 配根常量加根 UAV 的两份。 */
+   create_pipeline(make_device(),
+                   &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
                    shader_empty_mem, h_empty, pso_empty_mem);
    create_pipeline(make_device(),
                    &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ROOT_CONSTANTS],

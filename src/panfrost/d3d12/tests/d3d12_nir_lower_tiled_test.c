@@ -17,7 +17,7 @@
  *    辅助数组从第 2 套 0 号读、驻留表经全局读，txd 的钳制降成 txl。带反馈的二维
  *    txf 的 lod 取 −1 与 16（越出视图级数）时，辅助取值的表地址不为 0 则状态折叠为
  *    常量 0、为 0 则为常量 1；lod 取 0 时状态取决于驻留表，不折叠。
- * 4. 编译接入：假 kmod 设备上的内部逻辑设备，cs1 的码流插入 OpCapability
+ * 4. 编译接入：假 kmod 设备上的内部逻辑设备，cs_empty 的码流插入 OpCapability
  *    SparseResidency（41）或 MinLod（42）：没有登记降级时拒绝
  *    （VK_ERROR_FEATURE_NOT_PRESENT），登记后放行并调用回调，撤销后又拒绝。
  * 5. 探针 -tile -tier2 的两份计算着色器（反馈与钳制，DXIL 取自
@@ -797,7 +797,7 @@ counting_lower(struct nir_shader *nir, uint32_t ssbo_addr_format)
    return d3d12_nir_lower_tiled(nir, ssbo_addr_format);
 }
 
-/* cs1 的码流在头之后插入一条 OpCapability cap（与 d3d12_shader_compile_test 的
+/* cs_empty 的码流在头之后插入一条 OpCapability cap（与 d3d12_shader_compile_test 的
  * 能力矩阵同一做法），经编译前半段译成 NIR。 */
 static VkResult
 spirv_with_capability(struct panvk_device *ldev,
@@ -826,8 +826,8 @@ spirv_with_capability(struct panvk_device *ldev,
 static void
 case_capability_gate(struct panvk_device *ldev)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    const uint32_t caps[2] = { 41u, 42u };
    const char *names[2] = { "SparseResidency", "MinLod" };
    struct d3d12_dxil_program prog;
@@ -838,11 +838,11 @@ case_capability_gate(struct panvk_device *ldev)
    printf("compile hook: SparseResidency and MinLod follow the lowering "
           "registration\n");
    memset(&out, 0, sizeof(out));
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, zero_hash, &prog);
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
-   CHECK(reason == NULL && out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && out.spirv != NULL, "cs_empty translated to SPIR-V");
    if (reason != NULL || out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&out);
       return;

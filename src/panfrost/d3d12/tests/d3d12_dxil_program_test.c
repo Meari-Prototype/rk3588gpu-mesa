@@ -8,9 +8,9 @@
  *
  * 被测代码：d3d12_dxil_program.h。长度与容器部分表经 d3d12_shader_code_read_info。
  * 用例：
- *   1. 开发板实测的 cs1（848 字节）与语料里其余程序，入口为计算，哈希为运行时给出的
- *      16 字节。cs1 的程序版本 0x00050060，212 个双字，DXIL 版本 0x100，位码偏移
- *      16，位码 824 字节，以 BC C0DE 开头。
+ *   1. 语料里的全部程序，哈希为运行时给出的 16 字节。cs_empty（888 字节）入口为
+ *      计算，程序版本 0x00050060，222 个双字，DXIL 版本 0x100，位码偏移 16，位码
+ *      864 字节，以 BC C0DE 开头。
  *   2. 类型 0～5、13、14、0xFFF0、0xFFFF；着色器模型 5.1、6.0、6.1、6.5、6.6、
  *      6.7、6.8、6.9：6.0～6.9 放行，5.1 与 6.10 拒绝；低 16 位带着高字节（0x0160）
  *      同样落在区间之外。放行时 model_major/model_minor 按低 16 位的高、低半字节
@@ -164,7 +164,7 @@ case_corpus(void)
       unsigned bc_off;
       unsigned bc_size;
       const unsigned char *hash =
-         i == D3D12_DXIL_CORPUS_CS1 ? board_hash : other_hash;
+         i == D3D12_DXIL_CORPUS_CS_EMPTY ? board_hash : other_hash;
 
       CHECK(e->size >= D3D12_DXIL_PROGRAM_HEADER_SIZE);
       version = rd32(e->code);
@@ -199,20 +199,20 @@ case_corpus(void)
    }
 
    {
-      const struct d3d12_dxil_corpus_entry *cs1 =
-         &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+      const struct d3d12_dxil_corpus_entry *cs_empty =
+         &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
       struct d3d12_dxil_program prog;
 
-      CHECK(cs1->size == 848);
-      d3d12_dxil_program_read(cs1->code, cs1->size, D3D12_DXIL_SHADER_COMPUTE,
-                              board_hash, &prog);
+      CHECK(cs_empty->size == 888);
+      d3d12_dxil_program_read(cs_empty->code, cs_empty->size,
+                              D3D12_DXIL_SHADER_COMPUTE, board_hash, &prog);
       CHECK(prog.reason == NULL);
       CHECK(prog.program_version == 0x00050060u);
       CHECK(prog.dxil_version == 0x100);
       CHECK(prog.bitcode_offset == 16);
-      CHECK(prog.bitcode_size == 824);
-      CHECK(rd32(cs1->code + 4) == 212);
-      printf("cs1: kind=%u model=%u.%u dxil=0x%x bitcode=%u hash_ok=1\n",
+      CHECK(prog.bitcode_size == 864);
+      CHECK(rd32(cs_empty->code + 4) == 222);
+      printf("cs_empty: kind=%u model=%u.%u dxil=0x%x bitcode=%u hash_ok=1\n",
              prog.kind, prog.model_major, prog.model_minor, prog.dxil_version,
              prog.bitcode_size);
    }
@@ -345,8 +345,8 @@ case_bounds(void)
 {
    unsigned char buf[128];
    unsigned n;
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs_empty =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
 
    n = build_cs60(buf, sizeof(buf), D3D12_DXIL_SHADER_COMPUTE,
                   D3D12_DXIL_SHADER_MODEL_6_0, 1);
@@ -395,7 +395,7 @@ case_bounds(void)
    expect_fail("empty bitcode", buf, 24, D3D12_DXIL_SHADER_COMPUTE, board_hash,
                "first4=absent");
 
-   expect_fail("cs1 one short", cs1->code, cs1->size - 1,
+   expect_fail("cs_empty one short", cs_empty->code, cs_empty->size - 1,
                D3D12_DXIL_SHADER_COMPUTE, board_hash, "exceeds the readable");
 }
 
@@ -435,8 +435,8 @@ case_container_and_null(void)
    unsigned program_size;
    unsigned total;
    struct d3d12_dxil_program prog;
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs_empty =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    unsigned char token[32];
 
    program_size = build_cs60(program, sizeof(program),
@@ -452,12 +452,12 @@ case_container_and_null(void)
    CHECK(memcmp(prog.hash, board_hash, D3D12_DXIL_SHADER_HASH_BYTES) == 0);
 
    total = build_container(container, sizeof(container), D3D12_DXIL_FOURCC,
-                           cs1->code, cs1->size);
+                           cs_empty->code, cs_empty->size);
    CHECK(d3d12_dxil_program_read(container, total, D3D12_DXIL_SHADER_COMPUTE,
                                  board_hash, &prog) == NULL);
    CHECK(prog.program_version == 0x00050060u);
-   CHECK(prog.bitcode_size == 824);
-   CHECK(memcmp(prog.bitcode, cs1->code + 24, 824) == 0);
+   CHECK(prog.bitcode_size == 864);
+   CHECK(memcmp(prog.bitcode, cs_empty->code + 24, 864) == 0);
 
    total = build_container(container, sizeof(container),
                            (unsigned)'S' | ((unsigned)'H' << 8) |
@@ -519,7 +519,7 @@ case_container_and_null(void)
    }
    {
       const char *reason = d3d12_dxil_program_read(
-         NULL, 848, D3D12_DXIL_SHADER_COMPUTE, board_hash, &prog);
+         NULL, 888, D3D12_DXIL_SHADER_COMPUTE, board_hash, &prog);
 
       CHECK(reason != NULL && strstr(reason, "pShaderCode=NULL") != NULL);
       CHECK(memcmp(prog.hash, board_hash, D3D12_DXIL_SHADER_HASH_BYTES) == 0);

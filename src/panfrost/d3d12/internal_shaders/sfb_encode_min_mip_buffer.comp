@@ -1,7 +1,16 @@
 #version 450
 /*
+ * Copyright 2016-2024 the vkd3d-proton project authors (see the file AUTHORS for a
+ * complete list)
  * Copyright © 2026 Meari
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ * 移植自 vkd3d-proton（提交 8293130ebe37）的 libs/vkd3d/shaders/
+ * cs_sampler_feedback_encode_buffer_min_mip.comp。
+ * 原文件没有文件头，第一行版权照 vkd3d-proton 的 COPYING 原样抄录；许可全文见
+ * vkd3d-proton 的 LICENSE。
+ * 2026 年 Meari 的改动：源改经缓冲设备地址按字节读，不用纹素缓冲
+ * 视图；越界的调用提前返回。
  */
 
 #extension GL_GOOGLE_include_directive : require

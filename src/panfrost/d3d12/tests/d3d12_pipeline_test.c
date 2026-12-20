@@ -13,7 +13,7 @@
  *      D3D12DDIARG_CREATE_PIPELINE_STATE_0099 的字段次序与大小、
  *      D3D12DDI_PIPELINE_STATE_FLAGS 的取值；按区填表换六项，五个图形阶段的建
  *      着色器入口保持不动。
- *   2. 开发板实测的建管线状态参数与 cs1：建成行与原格式逐字段相同、后端收到的
+ *   2. 开发板实测的建管线状态参数与 cs_empty：建成行与原格式逐字段相同、后端收到的
  *      SPIR-V 与入口名、推常量 0 双字、摘要（程序版本、哈希、工作组、共享内存、
  *      二进制、根签名布局）。
  *   3. NodeMask 取 0、1、2：前两个建成，2 拒绝。
@@ -29,6 +29,9 @@
  *   8. 映射失败（带资源的着色器，空根签名不覆盖 u0，翻译时映射函数写原因拒绝）：
  *      回 E_INVALIDARG，不调翻译与编译。
  *   9. 编译失败（假后端注入）：内存不足回 E_OUTOFMEMORY，其余回 E_FAIL。
+ *      cs_entry_cs（DXIL 入口函数名 cs）编译失败时原因行写 entry point "cs"
+ *      (DXIL), SPIR-V entry "main"；编译入口收到的入口名在失败与建成时都是
+ *      SPIR-V 一侧的 main。
  *  10. 销毁次序：先拆着色器对象、后拆管线状态；存活着色器与管线状态计数归零；
  *      销毁设备之后的未释放行五项都是 0。
  *  11. 并入第 2 条：管线状态不引用着色器对象的内存，拆掉着色器对象并改写它的
@@ -45,7 +48,8 @@
  *      都回 E_INVALIDARG，原因写出类别、种类、空间与寄存器。
  *  15. 管线状态层的上限拒绝：假后端把编译交回的工作组换成 (1025,1,1)、(1,1,65)、
  *      (32,32,2)，共享内存换成 32772，四次都回 E_INVALIDARG，原因写出越限项、
- *      取值与上限；恢复编译结果之后同一个对象建成。
+ *      取值与上限；恢复编译结果之后同一个对象建成。cs_entry_cs 的拒绝行同样
+ *      分写 DXIL 一侧的 cs 与 SPIR-V 一侧的 main。
  *  16. DXBC 令牌流的计算管线状态（tests/dxbc 语料的 DDI 形式）：七份计算语料
  *      各建一个着色器对象与一个计算管线状态，建成行的资源计数与工作组与同形
  *      DXIL 语料的相同（翻译收 DXBC）。
@@ -55,8 +59,8 @@
  * 0xffffffff、IBStripCutValue=0、PrimitiveTopologyType=0、NumRenderTargets=0、
  * RTVFormats 全 0、DSVFormat=0、SampleDesc=1/0、NodeMask=0x1、
  * LibraryReference.hLibrary=NULL、PipelineIndex=0、ViewInstanceCount=0、
- * Flags=0x0）。代码取语料里的 cs1（与开发板落盘的 d3d12umd-9888-cs1.hex 逐字节
- * 相同），根签名取开发板实测的空签名（1.2 版、0 个参数、0 个静态采样器、
+ * Flags=0x0）。代码取语料里自编的 cs_empty（工作组 1×1×1、没有资源），根签名
+ * 取开发板实测的空签名（1.2 版、0 个参数、0 个静态采样器、
  * Flags=0、NodeMask=1）。
  *
  * 设备经假后端建出（PC 上没有本驱动的适配器），编译入口交回固定取值：二进制
@@ -100,6 +104,12 @@ static const unsigned char board_hash[16] = {
    0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
    0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
 };
+
+/* 编译失败与编译后上限拒绝的原因行里的两个入口名：前一个是 DXIL 一侧的名字，
+ * 后一个是交给编译入口的 SPIR-V 入口名（翻译库恒写 main）。cs_empty 两侧都是
+ * main；cs_entry_cs 的 DXIL 入口函数名是 cs，两侧不同。 */
+#define ENTRY_LINE_MAIN "entry point \"main\" (DXIL), SPIR-V entry \"main\""
+#define ENTRY_LINE_CS "entry point \"cs\" (DXIL), SPIR-V entry \"main\""
 
 /* ---- 日志收集器 ------------------------------------------------------------ */
 
@@ -176,7 +186,7 @@ static union {
 } rs_mem2;
 static _Alignas(8) unsigned char pso_mem[256];
 
-/* 着色器对象的私有内存：cs1 是 848 字节，对象头加取整后的代码不超过 1 KiB。 */
+/* 着色器对象的私有内存：cs_empty 是 888 字节，对象头加取整后的代码不超过 1 KiB。 */
 static _Alignas(8) unsigned char shader_mem[4096];
 static _Alignas(8) unsigned char shader_mem2[4096];
 
@@ -590,13 +600,13 @@ case_ddi_contract(void)
    d3d12_ddi_area_pipelines(&tables);
 }
 
-/* ---- 2. 开发板实测的 cs1 与建管线状态参数 ---------------------------------- */
+/* ---- 2. 开发板实测的建管线状态参数与 cs_empty ----------------------------- */
 
 static void
 case_board_pipeline(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
@@ -608,8 +618,8 @@ case_board_pipeline(void)
    char want[320];
 
    setup();
-   CHECK(cs1->size == 848);
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(cs->size == 888);
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 私有内存只取决于对象头：与参数无关，且放得下。 */
@@ -626,7 +636,7 @@ case_board_pipeline(void)
    CHECK(live_shaders() == 2);
 
    /* 建成行：地址、类型与模型、哈希、工作组、共享内存、二进制、推常量、资源的
-    * 各类个数与两段耗时。编译取值来自假后端；cs1 没有资源，四项都为 0。 */
+    * 各类个数与两段耗时。编译取值来自假后端；cs_empty 没有资源，四项都为 0。 */
    snprintf(want, sizeof(want),
             "pfnCreatePipelineState: pipeline state %p created: CS sm 6.0, hash "
             "29a4312707fb6d52260225ae95006af0, workgroup 8x8x1, shared 1024 "
@@ -638,7 +648,7 @@ case_board_pipeline(void)
    CHECK(!sink_contains("ddi stub"));
    CHECK(!sink_contains("ddi trace:")); /* 详细开关没开 */
 
-   /* 后端收到的编译参数：真的 SPIR-V、码流里的入口名 main（DXIL 一侧的名字 cs
+   /* 后端收到的编译参数：真的 SPIR-V、码流里的入口名 main（DXIL 一侧的名字
     * 仅写入日志）、推常量 0 字节。 */
    CHECK(d3d12_fake_backend_shader_call_count() == 1);
    compile = d3d12_fake_backend_shader_call(0);
@@ -694,15 +704,15 @@ case_board_pipeline(void)
 static void
 case_node_mask(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
    D3D12DDI_HSHADER hShader;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 0 与 1 都建成（0 是 D3D12 API 的缺省值，1 是开发板实测值）。 */
@@ -744,8 +754,8 @@ case_node_mask(void)
 static void
 case_flags(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
@@ -754,7 +764,7 @@ case_flags(void)
    char want[320];
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 0：什么都不写。 */
@@ -796,10 +806,10 @@ case_flags(void)
    /* 着色器的 Flags 非 0：建着色器与建管线状态各写一行，旗标只记录、不改行为，
     * 管线状态仍建成；第二次建管线状态不再写。 */
    reset_log();
-   CHECK(create_shader_flags(cs1, shader_mem2, h_rs,
+   CHECK(create_shader_flags(cs, shader_mem2, h_rs,
                              (D3D12DDI_CREATE_SHADER_FLAGS)0x3, &hShader2));
    snprintf(want, sizeof(want),
-            "pfnCreateComputeShader: shader %p created: cs_6_0, 848 bytes",
+            "pfnCreateComputeShader: shader %p created: cs_6_0, 888 bytes",
             (void *)shader_mem2);
    CHECK(sink_contains(want));
    /* 旗标一行与建成行各一行，没有重复。 */
@@ -827,8 +837,8 @@ case_flags(void)
 static void
 case_library_reference(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    static _Alignas(16) unsigned char library_mem[1024];
    D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 library_args;
    D3D12DDI_HPIPELINELIBRARY hLibrary;
@@ -840,7 +850,7 @@ case_library_reference(void)
    unsigned compiles_before;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
 
    /* 建一个空的管线库：库头与设备标识都不碰 PANVK，假的运行时也够。 */
    memset(&library_args, 0, sizeof(library_args));
@@ -885,8 +895,8 @@ case_library_reference(void)
 static void
 case_shader_handles(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
@@ -895,7 +905,7 @@ case_shader_handles(void)
    void *mesh = (void *)(UINT_PTR)0x0000028087196000ull;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 计算句柄为空、顶点句柄也为空：两个入口按句柄分路，没有着色器时回
@@ -988,8 +998,8 @@ case_shader_handles(void)
 static void
 case_null_handles(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
@@ -997,7 +1007,7 @@ case_null_handles(void)
    char want[320];
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
    args.hRootSignature.pDrvPrivate = NULL;
 
@@ -1239,14 +1249,15 @@ case_remap_failed_srv_cbv(void)
 
 /* ---- 15. 管线状态层的上限拒绝 ---------------------------------------------- */
 
-/* 换掉编译结果的一项，建一次管线状态：四次拒绝各断言原因串的越限项、取值与
- * 上限，另断言回码、收尾的日志与计数。 */
+/* 换掉编译结果的一项，建一次管线状态：每次拒绝各断言原因串的越限项、取值与
+ * 上限、两个入口名（entry 是期望的整段，DXIL 一侧与 SPIR-V 一侧），另断言回码、
+ * 收尾的日志与计数。 */
 static void
 expect_compiled_limits(D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
                        D3D12DDI_HPIPELINESTATE hPso,
                        D3D12DDI_HRTPIPELINESTATE hRTPso, unsigned x,
                        unsigned y, unsigned z, unsigned shared,
-                       const char *want)
+                       const char *want, const char *entry)
 {
    d3d12_fake_backend_set_shader_compile_result(x, y, z, shared);
    reset_log();
@@ -1256,7 +1267,7 @@ expect_compiled_limits(D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
    CHECK(sink_contains("rejected after compile: compute shader limits: "));
    CHECK(sink_contains(want));
    CHECK(sink_contains("hash 29a4312707fb6d52260225ae95006af0"));
-   CHECK(sink_contains("entry point \"cs\""));
+   CHECK(sink_contains(entry));
    CHECK(sink_contains("binary 4096 bytes"));
    CHECK(sink_contains("the compiled shader is released and no count changes"));
    CHECK(sink_contains("E_INVALIDARG (0x80070057) returned to the runtime"));
@@ -1268,34 +1279,36 @@ case_compiled_limits(void)
 {
    /* 工作组在编译前按 DXIL 的 numthreads 判一次，编译之后按 PanVK 的编译结果再
     * 判一次；共享内存只有编译结果才有。这里经假后端换掉编译交回的工作组与共享
-    * 内存，逐项越过上限。cs1 没有资源，空根签名就能走到编译之后。 */
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+    * 内存，逐项越过上限。cs_empty 没有资源，空根签名就能走到编译之后。 */
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
    D3D12DDI_HSHADER hShader;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 工作组的 X：1025 超过 1024。 */
    expect_compiled_limits(&args, hPso, hRTPso, 1025, 1, 1, 1024,
                           "workgroup x=1025 exceeds 1024, workgroup 1025x1x1, "
-                          "threads=1025, shared=1024 bytes");
+                          "threads=1025, shared=1024 bytes",
+                          ENTRY_LINE_MAIN);
    /* 工作组的 Z：65 超过 64。 */
    expect_compiled_limits(&args, hPso, hRTPso, 1, 1, 65, 1024,
                           "workgroup z=65 exceeds 64, workgroup 1x1x65, "
-                          "threads=65, shared=1024 bytes");
+                          "threads=65, shared=1024 bytes", ENTRY_LINE_MAIN);
    /* 三个维度的乘积：32×32×2 是 2048 个线程，超过 1024。 */
    expect_compiled_limits(&args, hPso, hRTPso, 32, 32, 2, 1024,
                           "workgroup 32x32x2 is 2048 threads, which exceeds "
-                          "1024 threads per group, shared=1024 bytes");
+                          "1024 threads per group, shared=1024 bytes",
+                          ENTRY_LINE_MAIN);
    /* 共享内存：32772 字节超过 32768。 */
    expect_compiled_limits(&args, hPso, hRTPso, 8, 8, 1, 32772,
                           "shared memory 32772 bytes exceeds 32768 bytes, "
-                          "workgroup 8x8x1, threads=64");
+                          "workgroup 8x8x1, threads=64", ENTRY_LINE_MAIN);
    /* 四次拒绝各调了一次编译与一次销毁；被拒绝的编译结果没有留下着色器。 */
    CHECK(d3d12_fake_backend_shader_call_count() == 8);
    CHECK(live_shaders() == 1);
@@ -1309,6 +1322,23 @@ case_compiled_limits(void)
    d3d12_pipeline_destroy(device_handle(), hPso);
    d3d12_shader_destroy(device_handle(), hShader);
    teardown();
+
+   /* DXIL 入口函数名是 cs 的一份（cs_entry_cs）：编译之后的拒绝行写 DXIL 一侧的
+    * cs 与交给编译入口的 SPIR-V 入口名 main，两个名字不混。重新建设备，假后端
+    * 的调用记录从头记。 */
+   setup();
+   CHECK(create_shader(&d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ENTRY_CS],
+                       shader_mem, h_rs, &hShader));
+   args = board_args(hShader, h_rs);
+   expect_compiled_limits(&args, hPso, hRTPso, 1025, 1, 1, 1024,
+                          "workgroup x=1025 exceeds 1024, workgroup 1025x1x1, "
+                          "threads=1025, shared=1024 bytes", ENTRY_LINE_CS);
+   CHECK(!sink_contains("entry point \"main\""));
+   /* 一次编译、一次销毁；被拒绝的编译结果没有留下着色器。 */
+   CHECK(d3d12_fake_backend_shader_call_count() == 2);
+   CHECK(live_shaders() == 1);
+   d3d12_shader_destroy(device_handle(), hShader);
+   teardown();
 }
 
 /* ---- 9. 编译失败 ----------------------------------------------------------- */
@@ -1316,16 +1346,17 @@ case_compiled_limits(void)
 static void
 case_compile_failed(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
    D3D12DDI_HSHADER hShader;
+   const struct d3d12_fake_backend_shader_call *compile;
    int calls;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &hShader));
+   CHECK(create_shader(cs, shader_mem, h_rs, &hShader));
    args = board_args(hShader, h_rs);
 
    /* 内存不足：回 E_OUTOFMEMORY。 */
@@ -1335,7 +1366,7 @@ case_compile_failed(void)
          E_OUTOFMEMORY);
    CHECK(sink_contains("pfnCreatePipelineState: compile failed: the shader "
                        "compiler returned 0x8007000e"));
-   CHECK(sink_contains("entry point \"cs\" (DXIL), SPIR-V entry \"main\""));
+   CHECK(sink_contains(ENTRY_LINE_MAIN));
    CHECK(sink_contains("return E_OUTOFMEMORY (0x8007000e)"));
    CHECK(live_pipeline_states() == 0);
 
@@ -1373,6 +1404,44 @@ case_compile_failed(void)
    CHECK(live_pipeline_states() == 0);
    d3d12_shader_destroy(device_handle(), hShader);
    teardown();
+
+   /* DXIL 入口函数名是 cs 的一份（cs_entry_cs）：编译入口收到的是 SPIR-V 的入口名
+    * main，不是 DXIL 一侧的 cs；失败行把两个名字分开写。重新建设备，假后端的
+    * 调用记录从头记。 */
+   setup();
+   CHECK(create_shader(&d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ENTRY_CS],
+                       shader_mem, h_rs, &hShader));
+   args = board_args(hShader, h_rs);
+   d3d12_fake_backend_fail_shader_compile(E_OUTOFMEMORY);
+   reset_log();
+   CHECK(d3d12_pipeline_create(device_handle(), &args, hPso, hRTPso) ==
+         E_OUTOFMEMORY);
+   CHECK(sink_contains("pfnCreatePipelineState: compile failed: the shader "
+                       "compiler returned 0x8007000e"));
+   CHECK(sink_contains(ENTRY_LINE_CS));
+   CHECK(!sink_contains("entry point \"main\""));
+   CHECK(live_pipeline_states() == 0);
+   CHECK(d3d12_fake_backend_shader_call_count() == 1);
+   compile = d3d12_fake_backend_shader_call(0);
+   CHECK(compile != NULL && strcmp(compile->name, "shader:compile") == 0);
+   CHECK(compile != NULL && compile->entry_point != NULL &&
+         strcmp(compile->entry_point, "main") == 0);
+
+   /* 恢复成功路径：编译入口收到的仍是 main，管线状态建成。 */
+   d3d12_fake_backend_fail_shader_compile(S_OK);
+   reset_log();
+   CHECK(d3d12_pipeline_create(device_handle(), &args, hPso, hRTPso) == S_OK);
+   CHECK(live_pipeline_states() == 1);
+   CHECK(d3d12_fake_backend_shader_call_count() == 2);
+   compile = d3d12_fake_backend_shader_call(1);
+   CHECK(compile != NULL && strcmp(compile->name, "shader:compile") == 0);
+   CHECK(compile != NULL && compile->entry_point != NULL &&
+         strcmp(compile->entry_point, "main") == 0);
+
+   d3d12_pipeline_destroy(device_handle(), hPso);
+   CHECK(live_pipeline_states() == 0);
+   d3d12_shader_destroy(device_handle(), hShader);
+   teardown();
 }
 
 /* ---- 10. 销毁次序与计数 ---------------------------------------------------- */
@@ -1380,8 +1449,8 @@ case_compile_failed(void)
 static void
 case_destroy_order(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();
@@ -1389,8 +1458,8 @@ case_destroy_order(void)
    D3D12DDI_HSHADER second;
 
    setup();
-   CHECK(create_shader(cs1, shader_mem, h_rs, &first));
-   CHECK(create_shader(cs1, shader_mem2, h_rs, &second));
+   CHECK(create_shader(cs, shader_mem, h_rs, &first));
+   CHECK(create_shader(cs, shader_mem2, h_rs, &second));
    CHECK(live_shaders() == 2);
 
    args = board_args(first, h_rs);
@@ -1549,7 +1618,7 @@ sink_field(const char *key, char *out, size_t out_size)
 /* 七份计算语料各建一个着色器对象与一个计算管线状态，建成行的资源计数与工作组
  * 与同形 DXIL 语料的相同。六份有同形的 DXIL 条目，根签名也相同；空间 1 的
  * 语料在 DXIL 一侧没有空间 1 的条目，它的资源计数按语料自身的形状核（一个根
- * UAV 加一个根 CBV，与 cs_root_cbv 同形），工作组与空语料 cs1 比。 */
+ * UAV 加一个根 CBV，与 cs_root_cbv 同形），工作组与空语料 cs_empty 比。 */
 static void
 case_dxbc_pipeline(void)
 {
@@ -1567,7 +1636,7 @@ case_dxbc_pipeline(void)
       { D3D12_DXBC_CORPUS_CS_5_0_ROOT_CONSTANTS,
         D3D12_DXIL_CORPUS_CS_ROOT_CONSTANTS, 1 },
       { D3D12_DXBC_CORPUS_CS_5_0_ROOT_CBV, D3D12_DXIL_CORPUS_CS_ROOT_CBV, 1 },
-      { D3D12_DXBC_CORPUS_CS_5_1_SPACE1, D3D12_DXIL_CORPUS_CS1, 0 },
+      { D3D12_DXBC_CORPUS_CS_5_1_SPACE1, D3D12_DXIL_CORPUS_CS_EMPTY, 0 },
    };
    D3D12DDI_HPIPELINESTATE hPso = pipeline_handle();
    D3D12DDI_HRTPIPELINESTATE hRTPso = rt_pipeline_handle();

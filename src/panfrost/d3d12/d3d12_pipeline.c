@@ -980,7 +980,7 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
       /* 编译入口接收的是 SPIR-V 码流里的入口点名字（d3d12_device.h 后端表
        * shader_compile 的约定，vk_spirv_to_nir 按它在码流里查找）：翻译库写码流时
        * 一律写 main（D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT，依据见该宏）。
-       * translated.entry_point 是 DXIL 一侧的名字（cs1 为 cs），与码流里的不同，
+       * translated.entry_point 是 DXIL 一侧的名字，可以与码流里的不同，
        * 仅写入日志。 */
       hr = dev->backend->shader_compile(dev, translated.spirv,
                                         translated.spirv_size,

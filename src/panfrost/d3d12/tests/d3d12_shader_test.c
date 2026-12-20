@@ -14,7 +14,7 @@
  *      大小；按区填表换十四项着色器表项（下标 22、23、24 的细分三入口、下标
  *      20、21 的带流输出两入口与下标 118、119、120 的网格与放大三入口在内，按
  *      成员在表内的偏移核对序号），管线状态三项不为空。
- *   2. 开发板实测的 cs1（848 字节）：私有内存的大小与 8 字节对齐、建成行的原文、
+ *   2. 语料的 cs_empty（888 字节）配开发板实测的参数：私有内存的大小与 8 字节对齐、建成行的原文、
  *      整段代码复制（原缓冲改写后副本不变）、不保存运行时的代码指针、根签名句柄
  *      与哈希、存活着色器计数。
  *   3. 开发板实测的内部顶点着色器（vs_6_0、1064 字节、没有输入、一个 SV_Position
@@ -60,8 +60,8 @@
  * 42-umd-arm64.log 第 37 行：设备 00000280871418D0、根签名 0000028087172A90、
  * 着色器 0000028087194840、ShaderCodeHash 29a4312707fb6d52260225ae95006af0、
  * IOSignatures 非空、Flags=0x0、LibraryReference.hLibrary=NULL、PipelineIndex=0；
- * 程序 848 字节，程序版本 0x00050060）。代码取语料里的 cs1（与开发板落盘的
- * d3d12umd-9888-cs1.hex 逐字节相同）。第 3 条取自开发板的
+ * 程序 848 字节，程序版本 0x00050060）。代码取语料里自编的 cs_empty（888 字节，
+ * 程序版本同为 0x00050060）。第 3 条取自开发板的
  * RK_D3D12_LEVEL=11_0 用户态日志（开发板实测）：
  * 程序 vs_6_0（0x00010060）1064 字节（266 个双字）、位码 1040 字节、
  * ShaderCodeHash d4d971d33763af7a2354fa0e1614dc04、IOSignatures 的 in=0 out=1，
@@ -416,13 +416,13 @@ case_ddi_contract(void)
    d3d12_ddi_area_pipelines(&tables);
 }
 
-/* ---- 2. 开发板实测的 cs1 --------------------------------------------------- */
+/* ---- 2. 开发板实测的参数与 cs_empty -------------------------------------- */
 
 static void
 case_board_shader(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_shader_info info;
    D3D12DDIARG_CREATE_SHADER_0026 args;
    D3D12DDI_HSHADER hShader;
@@ -431,23 +431,23 @@ case_board_shader(void)
    char want[256];
    SIZE_T size;
 
-   CHECK(cs1->size == 848);
+   CHECK(cs->size == 888);
    setup();
    hDevice = device_handle();
-   memcpy(code, cs1->code, cs1->size);
+   memcpy(code, cs->code, cs->size);
    args = board_args(code);
    hShader.pDrvPrivate = shader_mem;
 
    size = d3d12_shader_calc_private_size(hDevice, &args);
-   CHECK(size == d3d12_shader_private_size(cs1->size));
-   CHECK(size >= cs1->size + 8);
+   CHECK(size == d3d12_shader_private_size(cs->size));
+   CHECK(size >= cs->size + 8);
    CHECK(size % D3D12_SHADER_CODE_ALIGN == 0);
 
    d3d12_shader_create_compute(hDevice, &args, hShader);
    CHECK(d3d12_fake_rt_error_count(&rt) == 0);
    CHECK(live_shaders() == 1);
    snprintf(want, sizeof(want),
-            "pfnCreateComputeShader: shader %p created: cs_6_0, 848 bytes, "
+            "pfnCreateComputeShader: shader %p created: cs_6_0, 888 bytes, "
             "hash 29a4312707fb6d52260225ae95006af0",
             (void *)shader_mem);
    CHECK(sink_contains(want));
@@ -457,19 +457,19 @@ case_board_shader(void)
 
    /* 对象里的内容：整段复制的代码、根签名、Flags、哈希与程序版本。 */
    CHECK(d3d12_shader_get_info((const struct d3d12_shader *)shader_mem, &info));
-   CHECK(info.code_size == cs1->size);
+   CHECK(info.code_size == cs->size);
    CHECK(info.program_version == 0x00050060u);
    CHECK(info.root_signature.pDrvPrivate == BOARD_ROOT_SIGNATURE);
    CHECK(info.flags == D3D12DDI_CREATE_SHADER_FLAG_NONE);
    CHECK(memcmp(info.hash.Hash, board_hash, sizeof(board_hash)) == 0);
-   CHECK(info.code != code && info.code != cs1->code);
+   CHECK(info.code != code && info.code != cs->code);
    CHECK((UINT_PTR)info.code > (UINT_PTR)shader_mem &&
          (UINT_PTR)info.code < (UINT_PTR)shader_mem + sizeof(shader_mem));
-   CHECK(memcmp(info.code, cs1->code, cs1->size) == 0);
+   CHECK(memcmp(info.code, cs->code, cs->size) == 0);
 
    /* 改写运行时的缓冲：对象里的副本不变，说明没有保存运行时的代码指针。 */
-   memset(code, 0x5a, cs1->size);
-   CHECK(memcmp(info.code, cs1->code, cs1->size) == 0);
+   memset(code, 0x5a, cs->size);
+   CHECK(memcmp(info.code, cs->code, cs->size) == 0);
 
    d3d12_shader_destroy(hDevice, hShader);
    CHECK(live_shaders() == 0);
@@ -893,8 +893,8 @@ static struct d3d12_device_backend library_backend = {
 static void
 case_library_reference(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    static _Alignas(16) unsigned char library_mem[1024];
    D3D12DDIARG_CREATE_PIPELINE_LIBRARY_0010 library_args;
    D3D12DDI_HPIPELINELIBRARY hLibrary;
@@ -919,14 +919,14 @@ case_library_reference(void)
    hLibrary.pDrvPrivate = library_mem;
    CHECK(d3d12_pipeline_library_create(hDevice, &library_args, hLibrary) == S_OK);
 
-   args = board_args(cs1->code);
+   args = board_args(cs->code);
    args.LibraryReference.hLibrary = hLibrary;
    args.LibraryReference.PipelineIndex = 7;
    hShader.pDrvPrivate = shader_mem;
 
    /* 私有内存的大小只取决于代码，库引用不在 pfnCalcPrivateShaderSize 里拒绝。 */
    CHECK(d3d12_shader_calc_private_size(hDevice, &args) ==
-         d3d12_shader_private_size(cs1->size));
+         d3d12_shader_private_size(cs->size));
 
    sink_reset();
    d3d12_shader_create_compute(hDevice, &args, hShader);
@@ -990,8 +990,8 @@ case_private_size_and_flags(void)
 static void
 case_live_counts(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    D3D12DDIARG_CREATE_SHADER_0026 args;
    D3D12DDI_HSHADER first;
    D3D12DDI_HSHADER second;
@@ -999,7 +999,7 @@ case_live_counts(void)
 
    setup();
    hDevice = device_handle();
-   args = board_args(cs1->code);
+   args = board_args(cs->code);
    first.pDrvPrivate = shader_mem;
    second.pDrvPrivate = shader_mem2;
 

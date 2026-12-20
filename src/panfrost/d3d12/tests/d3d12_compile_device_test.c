@@ -508,8 +508,9 @@ struct compute_case {
 };
 
 static const struct compute_case compute_cases[] = {
-   { "cs1", D3D12_DXIL_CORPUS_CS1, RSIG_NONE },
    { "cs_empty", D3D12_DXIL_CORPUS_CS_EMPTY, RSIG_NONE },
+   /* DXIL 入口名是 cs：管线状态交给编译入口的是 SPIR-V 的 main。 */
+   { "cs_entry_cs", D3D12_DXIL_CORPUS_CS_ENTRY_CS, RSIG_NONE },
    { "cs_root_uav_raw", D3D12_DXIL_CORPUS_CS_ROOT_UAV_RAW, RSIG_ROOT_UAV },
    { "cs_root_cbv", D3D12_DXIL_CORPUS_CS_ROOT_CBV, RSIG_ROOT_CBV_UAV },
    { "cs_root_constants", D3D12_DXIL_CORPUS_CS_ROOT_CONSTANTS,

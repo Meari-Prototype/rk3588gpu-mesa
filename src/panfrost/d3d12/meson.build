@@ -2734,24 +2734,23 @@ if with_tests and host_machine.cpu_family() in ['x86_64', 'x86']
     # 第 3 套布局的绑定与描述符下标核对读 PanVK 的布局结构
     # （panvk_descriptor_set_layout.h 不定义 PAN_ARCH 即报错），因此与
     # panvk_d3d12_gfx_shader.c 同取 10；读的字段（binding_count、desc_idx）不含
-    # 按架构展开的成员，在 v10、v12、v13 上相同。开发板取回的 GEMM 原件从
-    # tests/board/ 读（D3D12_BOARD_SHADER_DIR，与 D12-DXIL-DXSPV (board) 同一目录）。
+    # 按架构展开的成员，在 v10、v12、v13 上相同。GEMM 一例的输入由
+    # tests/d3d12_test_gemm.c 在运行时经本机 fxc 与 dxilconv 现编（与
+    # D12-DXIL-DXSPV (board) 同一份），本机没有这两个 DLL 时该例跳过。
     test(
       'D12-DXIL-HOOK',
       executable(
         'd3d12_shader_compile_test',
         files('tests/d3d12_shader_compile_test.c', 'tests/d3d12_fake_kmod.c',
-              'tests/d3d12_fake_rt.c', 'tests/d3d12_fake_backend.c'),
+              'tests/d3d12_fake_rt.c', 'tests/d3d12_fake_backend.c',
+              'tests/d3d12_test_gemm.c'),
         include_directories : [
           inc_include,
           inc_src,
           inc_panfrost,
           include_directories('../vulkan'),
         ],
-        c_args : [no_override_init_args, '-DPAN_ARCH=10'] + drv_inc_args + [
-          '-DD3D12_BOARD_SHADER_DIR="@0@"'.format(
-            (meson.current_source_dir() / 'tests' / 'board').replace('\\', '/')),
-        ],
+        c_args : [no_override_init_args, '-DPAN_ARCH=10'] + drv_inc_args,
         link_with : d3d12_test_link,
         dependencies : d3d12_panvk_dev_deps + [dxil_spirv_dep],
         link_language : 'cpp',
@@ -2980,9 +2979,10 @@ if with_tests and host_machine.cpu_family() in ['x86_64', 'x86']
     ),
     suite : ['d3d12', 'd3d12-dxil'],
   )
-  # 开发板取回的着色器原件离线翻译与翻译库中止的拦截（模块文档
-  # rk3588gpu-win/docs/d3d12/shaders/dxil-spirv/testing.md）。原件以文件存放在
-  # tests/board/，单测按编译期写入的目录读取（命令行第一个参数可换目录）。
+  # SM 5 着色器经运行时转出的 DXIL 的离线翻译与翻译库中止的拦截（模块文档
+  # rk3588gpu-win/docs/d3d12/shaders/dxil-spirv/testing.md）。输入不存二进制：
+  # tests/d3d12_test_gemm.c 在运行时经本机 fxc（d3dcompiler_47.dll）与
+  # dxilconv.dll 现编，本机没有时只跑拦截用例、以 77 退出（meson 记为跳过）。
   # 中止跨过 C++ 栈帧的用例在 tests/d3d12_dxil_board_test_cpp.cpp。翻译库是
   # C++，链接语言取 cpp。
   test(
@@ -2991,12 +2991,9 @@ if with_tests and host_machine.cpu_family() in ['x86_64', 'x86']
       'd3d12_dxil_board_test',
       files('tests/d3d12_dxil_board_test.c',
             'tests/d3d12_dxil_board_test_cpp.cpp', 'tests/d3d12_fake_rt.c',
-            'tests/d3d12_fake_backend.c'),
+            'tests/d3d12_fake_backend.c', 'tests/d3d12_test_gemm.c'),
       include_directories : [inc_include, inc_src],
-      c_args : drv_inc_args + [
-        '-DD3D12_BOARD_SHADER_DIR="@0@"'.format(
-          (meson.current_source_dir() / 'tests' / 'board').replace('\\', '/')),
-      ],
+      c_args : drv_inc_args,
       link_with : d3d12_test_link,
       dependencies : d3d12_panvk_dev_deps + [dxil_spirv_dep],
       link_language : 'cpp',
@@ -3565,7 +3562,7 @@ if with_tests and host_machine.cpu_family() in ['x86_64', 'x86']
   # d3d12_cache_rules.h，不建设备、不调 Vulkan。键的六段按固定偏移拼成 1884 字节，
   # 依次只改一段核对键都不同；条目头的魔数、格式版本、键长与键的完整副本逐项校验，
   # 库头另核编译器标识、设备标识与条目数，每处不符给一个原因码。输入取开发板实测
-  # 的 ShaderCodeHash 与 cs1 码流长度、典型根签名布局与开发板的 GPU 号。
+  # 的 ShaderCodeHash 与码流长度、典型根签名布局与开发板的 GPU 号。
   test(
     'D12-CACH-SHC+D12-CACH-PLIB (rules)',
     executable(
@@ -3616,7 +3613,7 @@ if with_tests and host_machine.cpu_family() in ['x86_64', 'x86']
   # 着色器缓存的查与存（模块文档 rk3588gpu-win/docs/d3d12/cache/shader-cache/）：两个入口在假
   # 运行时的缓存回调上运行。着色器用真的 PanVK 内部逻辑设备编出（假 kmod 设备，
   # 与 d3d12_shader_compile_test 同一套），键按 d3d12_cache_rules.h 拼：ShaderCodeHash
-  # 取开发板实测的 cs1 哈希、码流长度取语料的 848 字节、根签名布局的哈希取真建出的
+  # 取开发板实测的一份哈希、码流长度取语料 cs_empty 的 888 字节、根签名布局的哈希取真建出的
   # 1.2 版签名。假运行时按字节记每次读写的键与长度，另可设取值与存值回调失败、改
   # 两次之间报出的长度、改坏与截短已存的值；用例核对未命中、存入的值（头 + 序列化
   # 字节逐字节）、命中后的往返字节、六段键各改一段的未命中、五类失败的一行原因与

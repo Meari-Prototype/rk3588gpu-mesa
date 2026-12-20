@@ -4,30 +4,27 @@
  */
 
 /*
- * 开发板取回的着色器原件离线翻译与翻译库中止的拦截（meson test，套件 d3d12，
- * 名称 D12-DXIL-DXSPV (board)）。
+ * SM 5 着色器经运行时转出的 DXIL 的离线翻译与翻译库中止的拦截（meson test，
+ * 套件 d3d12，名称 D12-DXIL-DXSPV (board)；名称沿用开发板原件的那一版）。
  *
- * 原件在 tests/board/（编译期写入目录 D3D12_BOARD_SHADER_DIR，命令行第一个参数
- * 可换成别的目录；第二个参数给出已存在的目录时，两份 SPIR-V 另写进该目录供
- * spirv-val 核对）：
- *   - dml-gemm-4d9f51c9.dxbc：DirectML 的 GEMM 计算着色器，应用交给 D3D12 运行时
- *     的 SM 5 DXBC 容器（8840 字节，ISGN、OSGN、SHEX、RTS0 四个部件，cs_5_0，
- *     numthreads 16×8×1，6 条 udiv）。开发板实测：从 dmlprobe 断言退出时的进程
- *     转储里按 DXBC 魔数与 ShaderCodeHash 取出，两个架构四份逐字节相同。
- *   - dml-gemm-4d9f51c9.dxil：同一着色器经运行时转成的 DXIL 程序，即驱动在
- *     pfnCreateComputeShader 收到的字节（7696 字节，程序版本 0x00050060 即
- *     cs_6_0，位码偏移 16、位码 7672 字节）。开发板实测：同一转储里按驱动日志
- *     记下的程序头前 64 字节取出，两个架构各两份逐字节相同。
+ * 输入在运行时现做，不在仓库里存二进制（d3d12_test_gemm.h）：自写的分块矩阵乘
+ * HLSL 经本机 fxc（d3dcompiler_47.dll）编成 cs_5_0 的 DXBC 容器，再经本机
+ * dxilconv.dll 转成 cs_6_0 的 DXIL 程序。这正是 D3D12 运行时处理应用交来的
+ * SM 5 DXBC（例如 DirectML 的 GEMM 算子着色器：开发板上它的 udiv 让翻译库断言，
+ * 见补丁 0002）的路径。本机缺这两个 DLL 或编译、转换失败时，只跑不依赖着色器的
+ * 用例 3，标准输出写一行 SKIP 与原因，以退出码 77（meson 记为跳过）结束。
+ * 命令行第一个参数给出已存在的目录时，两份 SPIR-V 另写进该目录供 spirv-val
+ * 核对。
  *
- * 根签名照开发板日志与容器的 RTS0：1.2 版，参数 0 是一张描述符表（一个 UAV
- * 范围，u0 起 4 个，空间 0，Flags 3），参数 1 是 b0 的 60 个根常量。
+ * 根签名与开发板上 DirectML 的 GEMM 同形：1.2 版，参数 0 是一张描述符表（一个
+ * UAV 范围，u0 起 4 个，空间 0，Flags 3），参数 1 是 b0 的 60 个根常量。
  *
  * 用例：
- *   1. DXIL 原件经计算入口译成功：入口 main，工作组 16×8×1，SPIR-V 带名为 UDiv
- *      与 UMod 的辅助函数，两者的 OpFunction 返回类型是 OpTypeInt 32 0（DXIL
- *      的 UDiv 运算，打过翻译库补丁 0002 才是这个类型；没打补丁且关掉断言时
- *      返回类型是结构体）。
- *   2. DXBC 原件的令牌流（SHEX 部件）经 DXBC 入口译成功，工作组与用例 1 相同。
+ *   1. DXIL 程序经计算入口译成功：入口 main，工作组 16×8×1，4 个 UAV、1 个
+ *      CBV，SPIR-V 带名为 UDiv 与 UMod 的辅助函数，两者的 OpFunction 返回类型是
+ *      OpTypeInt 32 0（DXIL 的 UDiv 运算，打过翻译库补丁 0002 才是这个类型；没打
+ *      补丁且关掉断言时返回类型是结构体）。
+ *   2. DXBC 容器的令牌流（SHEX 部件）经 DXBC 入口译成功，工作组与用例 1 相同。
  *   3. 拦截本身：保护区内调用 abort() 时 d3d12_abort_guard_run 返回 1、进程继续；
  *      连续两次都拦得住（处理函数每次重新装上）；带断言的构建里 C 运行库的
  *      _wassert（失败的 assert 调用它）同样拦得住；嵌套时内层的中止只回到
@@ -38,7 +35,7 @@
  *   4. 翻译库在解析、建转换器、转换三步里各中止一次（测试钩子在第 N 个保护区里
  *      调用 abort()）：翻译回失败，原因写出 "aborted in parse" 或
  *      "aborted in convert"，日志一行"<步骤> failed"；连续两次在转换一步中止时
- *      只写一行，原因写明库对象泄漏；之后同一线程再译一次 DXIL 原件仍然成功。
+ *      只写一行，原因写明库对象泄漏；之后同一线程再译一次 DXIL 程序仍然成功。
  *      DXBC 入口的转换一步同样拦得住。
  *   4b. 中止跨过 C++ 栈帧（d3d12_dxil_board_test_cpp.cpp）：带析构的局部对象往
  *      下两层后 assert(false)，拦截返回 1、进程继续、之后仍然译出 GEMM；析构
@@ -61,6 +58,7 @@
 #include "d3d12_shader.h"
 #include "d3d12_shader_dxbc.h"
 #include "d3d12_shader_dxil.h"
+#include "d3d12_test_gemm.h"
 
 #include <assert.h>
 #include <signal.h>
@@ -68,10 +66,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifndef D3D12_BOARD_SHADER_DIR
-#error "D3D12_BOARD_SHADER_DIR is set by meson.build"
-#endif
 
 static int fails;
 
@@ -83,23 +77,11 @@ static int fails;
       }                                                                      \
    } while (0)
 
-/* 开发板实测的 ShaderCodeHash（容器头的摘要，也是驱动日志的 hash）。 */
-static const unsigned char gemm_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
-   0x4d, 0x9f, 0x51, 0xc9, 0x5e, 0x51, 0x59, 0xac,
-   0x7b, 0xe1, 0x4c, 0xe2, 0x4a, 0x44, 0x77, 0xe2,
-};
+/* 现编的 GEMM：DXBC 容器、DXIL 程序与当作 ShaderCodeHash 的容器摘要。 */
+static struct d3d12_test_gemm gemm;
 
-static const char gemm_hash_hex[] = "4d9f51c95e5159ac7be14ce24a4477e2";
-
-#define GEMM_DXIL_BYTES 7696u
-#define GEMM_DXBC_BYTES 8840u
-
-static const char *board_dir = D3D12_BOARD_SHADER_DIR;
-
-static unsigned char gemm_dxil[16 * 1024];
-static size_t gemm_dxil_size;
-static unsigned char gemm_dxbc[16 * 1024];
-static size_t gemm_dxbc_size;
+_Static_assert(D3D12_TEST_GEMM_HASH_BYTES == D3D12_DXIL_SHADER_HASH_BYTES,
+               "the container digest is used as ShaderCodeHash");
 
 #define SINK_BYTES (128 * 1024)
 
@@ -165,27 +147,6 @@ read_file(const char *path, unsigned char *buf, size_t cap, size_t *got)
    return 1;
 }
 
-static int
-load_board_file(const char *name, unsigned char *buf, size_t cap,
-                size_t *got, size_t want)
-{
-   char path[MAX_PATH];
-
-   snprintf(path, sizeof(path), "%s/%s", board_dir, name);
-   if (!read_file(path, buf, cap, got)) {
-      fprintf(stderr, "FAIL cannot read %s\n", path);
-      fails++;
-      return 0;
-   }
-   if (*got != want) {
-      fprintf(stderr, "FAIL %s: %u bytes, %u expected\n", path,
-              (unsigned)*got, (unsigned)want);
-      fails++;
-      return 0;
-   }
-   return 1;
-}
-
 #define PRIV_BYTES 8192
 
 static union {
@@ -215,8 +176,8 @@ make_root_signature(void)
    return h;
 }
 
-/* 开发板日志的根签名：参数 0 是 u0 起 4 个 UAV 的描述符表（RTS0 的范围 Flags 为
- * 3，即描述符与数据都可变），参数 1 是 b0 的 60 个根常量。 */
+/* 与开发板上 DirectML 的 GEMM 同形的根签名：参数 0 是 u0 起 4 个 UAV 的描述符
+ * 表（范围 Flags 为 3，即描述符与数据都可变），参数 1 是 b0 的 60 个根常量。 */
 static const struct d3d12_root_signature *
 create_gemm_root_signature(void)
 {
@@ -333,15 +294,15 @@ check_udiv_helpers(const struct d3d12_shader_dxil_output *out)
 
       if (!spirv_function_returns_u32(out->spirv, out->spirv_size, names[i],
                                       &why)) {
-         fprintf(stderr, "FAIL dml-gemm DXIL: SPIR-V function %s: %s\n",
+         fprintf(stderr, "FAIL gemm DXIL: SPIR-V function %s: %s\n",
                  names[i], why);
          fails++;
       }
    }
 }
 
-/* 命令行第二个参数给出时，两份 SPIR-V 写进该目录（dml-gemm-dxil.spv、
- * dml-gemm-dxbc.spv），供 spirv-val 核对。目录须已存在。 */
+/* 命令行第一个参数给出时，两份 SPIR-V 写进该目录（gemm-dxil.spv、
+ * gemm-dxbc.spv），供 spirv-val 核对。目录须已存在。 */
 static const char *spv_out_dir;
 
 static void
@@ -368,11 +329,11 @@ read_gemm_dxil(struct d3d12_dxil_program *program)
    const char *reason;
 
    memset(program, 0, sizeof(*program));
-   reason = d3d12_dxil_program_read(gemm_dxil, (unsigned)gemm_dxil_size,
-                                    D3D12_DXIL_SHADER_COMPUTE, gemm_hash,
+   reason = d3d12_dxil_program_read(gemm.dxil, (unsigned)gemm.dxil_size,
+                                    D3D12_DXIL_SHADER_COMPUTE, gemm.hash,
                                     program);
    if (reason != NULL) {
-      fprintf(stderr, "FAIL read dml-gemm DXIL: %s\n", reason);
+      fprintf(stderr, "FAIL read gemm DXIL: %s\n", reason);
       fails++;
       return 0;
    }
@@ -384,28 +345,8 @@ read_gemm_dxil(struct d3d12_dxil_program *program)
 static int
 gemm_token_stream(const unsigned char **token, unsigned *size)
 {
-   uint32_t count;
-   uint32_t i;
-
-   if (gemm_dxbc_size < 32 || memcmp(gemm_dxbc, "DXBC", 4) != 0)
-      return 0;
-   memcpy(&count, gemm_dxbc + 28, 4);
-   for (i = 0; i < count && 32 + 4 * (i + 1) <= gemm_dxbc_size; i++) {
-      uint32_t off;
-      uint32_t len;
-
-      memcpy(&off, gemm_dxbc + 32 + 4 * i, 4);
-      if (off > gemm_dxbc_size - 8)
-         return 0;
-      memcpy(&len, gemm_dxbc + off + 4, 4);
-      if (memcmp(gemm_dxbc + off, "SHEX", 4) == 0 &&
-          len <= gemm_dxbc_size - off - 8) {
-         *token = gemm_dxbc + off + 8;
-         *size = len;
-         return 1;
-      }
-   }
-   return 0;
+   return d3d12_test_dxbc_find_part(gemm.dxbc, gemm.dxbc_size, "SHEX", token,
+                                    size);
 }
 
 static int
@@ -417,7 +358,7 @@ read_gemm_dxbc(struct d3d12_dxil_program *program,
    const char *reason;
 
    if (!gemm_token_stream(&token, &size)) {
-      fprintf(stderr, "FAIL dml-gemm DXBC: no SHEX part\n");
+      fprintf(stderr, "FAIL gemm DXBC: no SHEX part\n");
       fails++;
       return 0;
    }
@@ -427,12 +368,12 @@ read_gemm_dxbc(struct d3d12_dxil_program *program,
    info->bytecode = D3D12_DXBC_BYTECODE_DXBC;
    info->code = token;
    info->code_size = size;
-   memcpy(info->hash.Hash, gemm_hash, D3D12_DXIL_SHADER_HASH_BYTES);
+   memcpy(info->hash.Hash, gemm.hash, D3D12_DXIL_SHADER_HASH_BYTES);
    memset(program, 0, sizeof(*program));
    reason = d3d12_dxil_program_read(token, size, D3D12_DXIL_SHADER_COMPUTE,
-                                    gemm_hash, program);
+                                    gemm.hash, program);
    if (reason != NULL) {
-      fprintf(stderr, "FAIL read dml-gemm DXBC token stream: %s\n", reason);
+      fprintf(stderr, "FAIL read gemm DXBC token stream: %s\n", reason);
       fails++;
       return 0;
    }
@@ -454,7 +395,7 @@ case_gemm_dxil(void)
    sink_reset();
    reason = d3d12_shader_dxil_translate(&program, gemm_rs, &out);
    if (reason != NULL) {
-      fprintf(stderr, "FAIL dml-gemm DXIL: %s\n%s", reason, sink_buf);
+      fprintf(stderr, "FAIL gemm DXIL: %s\n%s", reason, sink_buf);
       fails++;
       return;
    }
@@ -470,8 +411,8 @@ case_gemm_dxil(void)
       CHECK(!spirv_function_returns_u32(out.spirv, out.spirv_size, "main",
                                         &why));
    }
-   write_spv("dml-gemm-dxil.spv", &out);
-   printf("dml-gemm DXIL: entry=%s workgroup=%ux%ux%u uav=%u cbv=%u "
+   write_spv("gemm-dxil.spv", &out);
+   printf("gemm DXIL: entry=%s workgroup=%ux%ux%u uav=%u cbv=%u "
           "spirv=%u\n",
           out.entry_point != NULL ? out.entry_point : "(null)",
           out.workgroup_x, out.workgroup_y, out.workgroup_z, out.uav, out.cbv,
@@ -495,14 +436,14 @@ case_gemm_dxbc(void)
    sink_reset();
    reason = d3d12_shader_dxbc_translate(&program, &info, gemm_rs, &out);
    if (reason != NULL) {
-      fprintf(stderr, "FAIL dml-gemm DXBC: %s\n%s", reason, sink_buf);
+      fprintf(stderr, "FAIL gemm DXBC: %s\n%s", reason, sink_buf);
       fails++;
       return;
    }
    CHECK(out.spirv != NULL && out.spirv_size >= 20 && out.spirv_size % 4 == 0);
    CHECK(out.workgroup_x == 16 && out.workgroup_y == 8 && out.workgroup_z == 1);
-   write_spv("dml-gemm-dxbc.spv", &out);
-   printf("dml-gemm DXBC: entry=%s workgroup=%ux%ux%u spirv=%u\n",
+   write_spv("gemm-dxbc.spv", &out);
+   printf("gemm DXBC: entry=%s workgroup=%ux%ux%u spirv=%u\n",
           out.entry_point != NULL ? out.entry_point : "(null)",
           out.workgroup_x, out.workgroup_y, out.workgroup_z,
           (unsigned)out.spirv_size);
@@ -699,7 +640,7 @@ case_translate_abort(void)
       CHECK(reason != NULL && strstr(reason, steps[i].where) != NULL);
       CHECK(out.spirv == NULL && out.entry_point == NULL);
       CHECK(sink_find("failed: dxil_spv_result=") != NULL);
-      CHECK(sink_find(gemm_hash_hex) != NULL);
+      CHECK(sink_find(gemm.hash_hex) != NULL);
       if (reason != NULL)
          printf("abort at guarded call %d: %s\n", steps[i].at, reason);
       d3d12_shader_dxil_output_free(&out);
@@ -849,9 +790,9 @@ case_dump_before_translate(void)
       return;
    CHECK(make_tmp_dirs());
    snprintf(dxil_path, sizeof(dxil_path), "%s\\d3d12umd-%lu-%s.dxil", dump_dir,
-            (unsigned long)GetCurrentProcessId(), gemm_hash_hex);
+            (unsigned long)GetCurrentProcessId(), gemm.hash_hex);
    snprintf(spv_path, sizeof(spv_path), "%s\\d3d12umd-%lu-%s.spv", dump_dir,
-            (unsigned long)GetCurrentProcessId(), gemm_hash_hex);
+            (unsigned long)GetCurrentProcessId(), gemm.hash_hex);
 
    SetEnvironmentVariableA("RK_D3D12_DUMP_SHADERS", "1");
    SetEnvironmentVariableA("RK_D3D12_DUMP_DIR", dump_dir);
@@ -865,9 +806,9 @@ case_dump_before_translate(void)
    CHECK(written != NULL && failed != NULL && written < failed);
    CHECK(sink_find(dxil_path) != NULL);
    CHECK(read_file(dxil_path, filebuf, sizeof(filebuf), &got));
-   CHECK(got == gemm_dxil_size);
-   if (got == gemm_dxil_size)
-      CHECK(memcmp(filebuf, gemm_dxil, got) == 0);
+   CHECK(got == gemm.dxil_size);
+   if (got == gemm.dxil_size)
+      CHECK(memcmp(filebuf, gemm.dxil, got) == 0);
    CHECK(sink_find("SPIR-V not written") != NULL);
    CHECK(GetFileAttributesA(spv_path) == INVALID_FILE_ATTRIBUTES);
    d3d12_shader_dxil_output_free(&out);
@@ -886,7 +827,7 @@ case_dump_before_translate(void)
    if (read_gemm_dxbc(&program, &info)) {
       snprintf(dxbc_path, sizeof(dxbc_path), "%s\\d3d12umd-%lu-%s.dxbc",
                dump_dxbc_dir, (unsigned long)GetCurrentProcessId(),
-               gemm_hash_hex);
+               gemm.hash_hex);
       SetEnvironmentVariableA("RK_D3D12_DUMP_DIR", dump_dxbc_dir);
       sink_reset();
       arm_hook(3);
@@ -898,7 +839,7 @@ case_dump_before_translate(void)
       CHECK(written != NULL && failed != NULL && written < failed);
       CHECK(read_file(dxbc_path, filebuf, sizeof(filebuf), &got));
       CHECK(got > 32 && memcmp(filebuf, "DXBC", 4) == 0 &&
-            memcmp(filebuf + 4, gemm_hash, sizeof(gemm_hash)) == 0);
+            memcmp(filebuf + 4, gemm.hash, sizeof(gemm.hash)) == 0);
       d3d12_shader_dxil_output_free(&out);
       sink_reset();
       reason = d3d12_shader_dxbc_translate(&program, &info, gemm_rs, &out);
@@ -918,19 +859,21 @@ case_dump_before_translate(void)
 int
 main(int argc, char **argv)
 {
+   char why[256];
+   int have_gemm;
+
    if (argc > 1)
-      board_dir = argv[1];
-   if (argc > 2)
-      spv_out_dir = argv[2];
+      spv_out_dir = argv[1];
    d3d12_log_set_sink(sink_collect, NULL);
    SetEnvironmentVariableA("RK_D3D12_DUMP_SHADERS", NULL);
    SetEnvironmentVariableA("RK_D3D12_DUMP_DIR", NULL);
    d3d12_fake_backend_install();
    d3d12_fake_backend_set_writable_mapping(1);
-   if (load_board_file("dml-gemm-4d9f51c9.dxil", gemm_dxil, sizeof(gemm_dxil),
-                       &gemm_dxil_size, GEMM_DXIL_BYTES) &&
-       load_board_file("dml-gemm-4d9f51c9.dxbc", gemm_dxbc, sizeof(gemm_dxbc),
-                       &gemm_dxbc_size, GEMM_DXBC_BYTES)) {
+   have_gemm = d3d12_test_gemm_build(&gemm, why, sizeof(why));
+   if (have_gemm) {
+      printf("gemm: fxc cs_5_0 container %u bytes, dxilconv cs_6_0 program %u "
+             "bytes, hash %s\n",
+             (unsigned)gemm.dxbc_size, (unsigned)gemm.dxil_size, gemm.hash_hex);
       gemm_rs = create_gemm_root_signature();
       CHECK(gemm_rs != NULL);
       if (gemm_rs != NULL) {
@@ -942,10 +885,19 @@ main(int argc, char **argv)
          case_dump_before_translate();
          d3d12_root_signature_destroy(make_device(), make_root_signature());
       }
+   } else {
+      /* 不依赖着色器的拦截用例照跑；其余用例跳过。 */
+      printf("SKIP gemm cases: %s\n", why);
+      case_guard();
    }
    CHECK(d3d12_root_signature_live_count() == 0);
    d3d12_log_set_sink(NULL, NULL);
    d3d12_fake_rt_test_device_release();
+   d3d12_test_gemm_free(&gemm);
+   if (fails == 0 && !have_gemm) {
+      printf("d3d12_dxil_board_test: SKIP (%s)\n", why);
+      return 77;
+   }
    printf("d3d12_dxil_board_test: %s (%d checks failed)\n",
           fails ? "FAIL" : "PASS", fails);
    return fails ? 1 : 0;

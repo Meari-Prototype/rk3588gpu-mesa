@@ -1,15 +1,15 @@
 # Copyright © 2026 Meari
 # SPDX-License-Identifier: MIT
 
-# 由同目录的 HLSL 与开发板实测的十六进制文本生成 d3d12_dxil_corpus.h。
+# 由同目录的 HLSL 与十六进制文本生成 d3d12_dxil_corpus.h。
 # 文档：D12-DXIL-CONT
 # 手工运行，不进入构建。
 #
 # 用法（在 mesa 源码树的根目录）：
 #   python -I src\panfrost\d3d12\tests\dxil\gen_dxil_corpus.py
-#       --dxc <dxc.exe> --board-hex <cs1.hex> --out src\panfrost\d3d12\tests\d3d12_dxil_corpus.h
-# cs1.hex 是开发板实测的内部计算着色器（848 字节），每行 16 字节、行首是 8 位
-# 十六进制偏移。
+#       --dxc <dxc.exe> --out src\panfrost\d3d12\tests\d3d12_dxil_corpus.h
+# 十六进制文本（gfx_hs_fxc_passthrough.hex）每行 16 字节、行首是 8 位十六进制
+# 偏移。
 #
 # 语料用两个 dxc 生成，按程序版本分开：6.0～6.8 的条目用 Windows SDK
 # 10.0.26100.0 的 dxc（Windows Kits 10\bin\10.0.26100.0\x64\dxc.exe，1.8.2502.11），
@@ -122,8 +122,6 @@ PROFILE_KINDS = {
     "ms_6_5": 13,
     "as_6_5": 14,
 }
-BOARD_BYTES = 848
-
 COUNT_KEYS = (
     "srv",
     "srv_structured",
@@ -334,7 +332,7 @@ SHADERS = [
 # （输入控制点数、输出控制点数、域与输出图元；域段没有输出图元与 PSV 的
 # Domain 行）。signature 对细分段按签名条目的行数核对（dumpbin 的
 # SigInputElements / SigOutputElements）。gfx_vs_patch 与各份外壳的控制点
-# 输入对位。这几份排在 cs1（开发板实测）之后：既有的下标不变，只追加。
+# 输入对位。这几份排在 gfx_vs_layer 之后：既有的下标不变，只追加。
 # dxc 拒绝 [outputcontrolpoints(0)]（"number of control points 0 is outside
 # the valid range of [1..32]"），输出 0 个控制点的一份不进语料。
 TESS_SHADERS = [
@@ -784,6 +782,14 @@ SER_LIB_SHADERS = [
            entry="ser_rgen", source_text=SER_LIB_HLSL),
 ]
 
+# 入口名不是 main 的空计算着色器一份，排在最后：既有的下标不变，只追加。
+# cs_entry_cs 与 cs_empty 同形（cs_6_0、工作组 1×1×1、没有资源），入口函数名是
+# cs：DXIL 一侧的入口名与翻译库写进 SPIR-V 的 main 不同，单测据此核对入口名的
+# 透传、编译入口按 SPIR-V 的入口名查找与日志里两个名字分写。
+ENTRY_SHADERS = [
+    shader("cs_entry_cs", (1, 1, 1), entry="cs"),
+]
+
 
 def parse_hex_dump(path):
     data = bytearray()
@@ -1215,8 +1221,8 @@ def emit_header(entries):
         " *",
         " * 根描述符与描述符表由配对的根签名决定，程序里没有这一差别。",
         " *",
-        " * cs1 是开发板实测的内部计算着色器：848 字节，程序版本 0x00050060，",
-        " * 入口名 cs，工作组 1×1×1，没有资源。其余计算着色器的入口名是 main。",
+        " * 计算着色器的入口名是 main（同一份源文件多个入口的几组与 cs_entry_cs 除外，",
+        " * 见下文）。",
         " *",
         " * gfx_vs_position 是图形阶段的同形顶点着色器：vs_6_0、没有输入、只输出",
         " * SV_Position（4 个分量），与开发板实测的内部着色器同形；gfx_vs_cbv 在它",
@@ -1256,7 +1262,7 @@ def emit_header(entries):
         " *",
         " * kind 是程序头高 16 位的种类：0 像素、1 顶点、2 几何、5 计算。",
         " *",
-        " * 细分阶段的语料（D12-GTS-TESS）排在 cs1 之后：gfx_vs_patch 与各份",
+        " * 细分阶段的语料（D12-GTS-TESS）排在 gfx_vs_layer 之后：gfx_vs_patch 与各份",
         " * 外壳的控制点输入对位；外壳 gfx_hs_tri_integer_cw（三角、整数、顺时针、",
         " * 3 进 3 出）、gfx_hs_quad_fodd_ccw（四边形、分数奇、逆时针、4 进 4 出）、",
         " * gfx_hs_iso_feven_line（等值线、分数偶、线、2 进 2 出；dxc 对等值线的",
@@ -1395,6 +1401,11 @@ def emit_header(entries):
         " * 载荷；加速结构在根 SRV t2、记录缓冲在描述符表的 u0。这一份由 Vulkan SDK",
         " * 1.4.363.0 的 dxc 1.9.0.5512 编出，程序版本 0x00060069。",
         " *",
+        " * 入口名不是 main 的空计算着色器一份排在最后：cs_entry_cs 与 cs_empty 同形",
+        " * （cs_6_0、工作组 1×1×1、没有资源），入口函数名是 cs。翻译库写进 SPIR-V 的",
+        " * 入口名恒为 main，这一份的 DXIL 入口名与它不同，单测据此核对入口名的透传、",
+        " * 编译入口按 SPIR-V 的入口名查找与日志里两个名字分写。",
+        " *",
         " * 数组下标与 enum d3d12_dxil_corpus_id 的取值相同。",
         " * 文档：D12-DXIL-CONT",
         " */",
@@ -1461,24 +1472,6 @@ def compile_shader(dxc, hlsl_dir, spec, work):
     return spec
 
 
-def board_entry(path):
-    program = dxil_program_from_part("cs1", parse_hex_dump(path), CS_6_0)
-    if len(program) != BOARD_BYTES:
-        fail(f"cs1 is {len(program)} bytes, expected {BOARD_BYTES}")
-    if program[:4] == DXBC_MAGIC:
-        fail("cs1 starts with DXBC; the runtime passes a DXIL program")
-    return {
-        "name": "cs1",
-        "profile": "cs_6_0",
-        "workgroup": (1, 1, 1),
-        "signature": None,
-        "counts": {key: 0 for key in COUNT_KEYS},
-        "wave": 0,
-        "int64": 0,
-        "code": program,
-    }
-
-
 # 运行时转出的外壳：fxc 按 hs_5_0 编、D3D12 运行时经 dxilconv 转成的 hs_6_0 程序
 # （d3d12probe 的 gts_tess_fxc_hs，四边形域、整数划分、顺时针三角形、4 进 4 出）。
 # fxc 把只原样传递控制点的控制点阶段省掉，dxilconv 转出的入口元数据是
@@ -1524,28 +1517,24 @@ def stored_arrays(path):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Generate d3d12_dxil_corpus.h from HLSL and a board hex dump.")
+        description="Generate d3d12_dxil_corpus.h from HLSL and a hex dump.")
     parser.add_argument("--dxc", required=True, type=Path)
     parser.add_argument("--dxc69", type=Path, default=None,
                         help="dxc for the cs_6_9 entries (Vulkan SDK 1.4.363.0); "
                              "without it the entries already in --out are kept")
-    parser.add_argument("--board-hex", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     if not args.dxc.is_file():
         fail(f"dxc not found: {args.dxc}")
     if args.dxc69 is not None and not args.dxc69.is_file():
         fail(f"dxc not found: {args.dxc69}")
-    if not args.board_hex.is_file():
-        fail(f"board hex not found: {args.board_hex}")
     if not args.out.parent.is_dir():
         fail(f"output directory does not exist: {args.out.parent}")
     hlsl_dir = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="dxil-corpus-") as temp:
         work = Path(temp)
         entries = [compile_shader(args.dxc, hlsl_dir, spec, work) for spec in SHADERS]
-    entries.append(board_entry(args.board_hex))
-    # 细分语料排在 cs1 之后：既有的下标不变，这几项只追加。
+    # 细分语料排在 gfx_vs_layer 之后：既有的下标不变，这几项只追加。
     with tempfile.TemporaryDirectory(prefix="dxil-corpus-tess-") as temp:
         work = Path(temp)
         entries += [compile_shader(args.dxc, hlsl_dir, spec, work)
@@ -1672,8 +1661,13 @@ def main():
             kept += 1
         print(f"corpus: --dxc69 not given, kept {kept} of "
               f"{len(SER_LIB_SHADERS)} lib_6_9 entries from {args.out}")
+    # 入口名为 cs 的一份排在最后：既有的下标不变，只追加。
+    with tempfile.TemporaryDirectory(prefix="dxil-corpus-entry-") as temp:
+        work = Path(temp)
+        entries += [compile_shader(args.dxc, hlsl_dir, spec, work)
+                    for spec in ENTRY_SHADERS]
     args.out.write_text(emit_header(entries), encoding="utf-8", newline="\n")
-    print(f"corpus ok: {len(entries)} entries, cs1 {BOARD_BYTES} bytes")
+    print(f"corpus ok: {len(entries)} entries")
     for spec in entries:
         wx, wy, wz = spec["workgroup"]
         print(f"  {spec['name']}: {len(spec['code'])} bytes, workgroup {wx}x{wy}x{wz}")

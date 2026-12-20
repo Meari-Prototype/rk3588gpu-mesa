@@ -963,7 +963,7 @@ struct plugin_case {
 };
 
 static const struct plugin_case plugin_cases[] = {
-   { "compute (cs1)", D3D12_DXIL_CORPUS_CS1, -1, -1,
+   { "compute (cs_empty)", D3D12_DXIL_CORPUS_CS_EMPTY, -1, -1,
      D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, 0 },
    { "vertex and constant-color fragment", -1, D3D12_DXIL_CORPUS_GFX_VS_POSITION,
      D3D12_DXIL_CORPUS_GFX_PS_CONSTANT,
@@ -992,11 +992,11 @@ static _Alignas(16) unsigned char compiler_mem[256];
 static struct d3d12_fake_compiler_rt rt;
 
 /* 语料的着色器描述。语料没有实测的代码哈希（运行时总会交来 16 字节），传全 0；
- * cs1 用开发板实测的那一份（d3d12_shader_compile_test 的 board_hash）。 */
+ * cs_empty 用开发板实测的那一份（d3d12_shader_compile_test 的 board_hash）。 */
 static void
 plugin_fill_shader(D3D12DDI_COMPILER_SHADER_DESC *desc, int corpus)
 {
-   static const unsigned char cs1_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
+   static const unsigned char board_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
       0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
       0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
    };
@@ -1005,8 +1005,9 @@ plugin_fill_shader(D3D12DDI_COMPILER_SHADER_DESC *desc, int corpus)
    memset(desc, 0, sizeof(*desc));
    desc->pShaderCode = (const UINT *)e->code;
    desc->Flags = D3D12DDI_CREATE_SHADER_FLAG_NONE;
-   if (corpus == D3D12_DXIL_CORPUS_CS1)
-      memcpy(desc->ShaderCodeHash.Hash, cs1_hash, D3D12_DXIL_SHADER_HASH_BYTES);
+   if (corpus == D3D12_DXIL_CORPUS_CS_EMPTY)
+      memcpy(desc->ShaderCodeHash.Hash, board_hash,
+             D3D12_DXIL_SHADER_HASH_BYTES);
 }
 
 static void
@@ -1187,7 +1188,7 @@ case_compile(D3D12DDI_HCOMPILERDDI h_plugin)
                                                 "PERFORMANCE_DATA" };
       /* 每种取值要存的值个数：只有目标代码与元数据两位各存一份。 */
       static const unsigned flag_values_stored[] = { 0, 1, 1, 0, 0 };
-      struct plugin_case c = { "cs1", D3D12_DXIL_CORPUS_CS1, -1, -1,
+      struct plugin_case c = { "cs_empty", D3D12_DXIL_CORPUS_CS_EMPTY, -1, -1,
                                D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, 0 };
       struct plugin_args a;
       unsigned f;
@@ -1279,7 +1280,7 @@ case_compile(D3D12DDI_HCOMPILERDDI h_plugin)
 
    /* 同一编译设备连续编两次同一管线状态：第二次之后不留下主机分配与离线分配。 */
    {
-      struct plugin_case c = { "cs1", D3D12_DXIL_CORPUS_CS1, -1, -1,
+      struct plugin_case c = { "cs_empty", D3D12_DXIL_CORPUS_CS_EMPTY, -1, -1,
                                D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED, 0 };
       struct plugin_args a;
       unsigned stores, values, keys;

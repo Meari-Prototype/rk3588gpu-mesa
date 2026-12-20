@@ -28,7 +28,7 @@
  * 输入说明：两块管线状态的私有内存按 DDI 日志里的地址 0x0000011FCA650000 与
  * 0x0000011FCA651000 用 VirtualAlloc 固定映射，因此期望文本里的地址逐字相同；
  * 两个管线状态的段散列、统计与反汇编由假后端按段散列交回（与 calc_expect 第 D 节
- * 的输入相同）。计算着色器取语料 cs1、图形取 gfx_vs_position 与 gfx_ps_constant；
+ * 的输入相同）。计算着色器取语料 cs_empty、图形取 gfx_vs_position 与 gfx_ps_constant；
  * ShaderCodeHash 的前 8 字节按期望的散列填。真后端（PanVK）的可执行文件统计与
  * 反汇编在开发板上验证，电脑上的用例只经假后端。
  *
@@ -584,7 +584,7 @@ case_compute(void)
    memset(&sig, 0, sizeof(sig));
    fill_shader_hash(&hash, 0x1122334455667788ull);
    CHECK(create_shader(D3D12_DXIL_SHADER_COMPUTE,
-                       &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1],
+                       &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
                        shader_compute, sizeof(shader_compute), hRootSignature,
                        &sig, hash, &hShader));
    args = compute_args(hShader, hRootSignature);

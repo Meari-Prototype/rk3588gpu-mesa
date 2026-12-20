@@ -1483,7 +1483,8 @@ setup_entries(void)
    pso_ps = create_pso_shader(2,
                               &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_GFX_PS_CONSTANT],
                               pso_ps_mem, NULL, 0, NULL, 0);
-   pso_cs = create_pso_shader(1, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1],
+   pso_cs = create_pso_shader(1,
+                              &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
                               pso_cs_mem, NULL, 0, NULL, 0);
 
    memset(&blend_desc, 0, sizeof(blend_desc));

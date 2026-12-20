@@ -1,6 +1,16 @@
 /*
+ * Copyright 2016-2024 the vkd3d-proton project authors (see the file AUTHORS for a
+ * complete list)
  * Copyright © 2026 Meari
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LGPL-2.1-or-later
+ *
+ * 移植自 vkd3d-proton（提交 8293130ebe37）的 libs/vkd3d/shaders/
+ * sampler_feedback_encode.h 与 sampler_feedback_decode.h（编码、解码与
+ * MipRegionUsed 的函数、推常量块）。原文件没有文件头，第一行版权照
+ * vkd3d-proton 的 COPYING 原样抄录；许可全文见 vkd3d-proton 的 LICENSE。
+ * 2026 年 Meari 的改动：两份头文件合成一份、函数名加 sfb_ 前缀；绑定改成两张
+ * 无格式存储图像的数组，取四邻由 textureGather 改成 imageLoad 加边缘钳位；推常量
+ * 块加缓冲设备地址（GL_EXT_buffer_reference）与反馈图的填充尺寸。
  */
 
 /* 采样器反馈图转码六份计算着色器的公共部分（模块文档

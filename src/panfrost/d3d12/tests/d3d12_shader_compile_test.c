@@ -17,8 +17,9 @@
  *      GetDescriptorSetLayoutSupport 在编译之前核对，建布局成功即表示它被接受。
  *      第 3 套另读布局结构核对：绑定 i 的描述符下标是 i，即集合内存的
  *      i × 32 字节（PanVK 的一个描述符 32 字节）。
- *   2. 两个空程序（开发板实测的 cs1 与 cs_empty）不带根签名编译成功，二进制
- *      0 字节、工作组 1×1×1。mesa 的 Valhall 打包器有意让空程序保持零字节
+ *   2. 两个空程序（cs_empty 与 DXIL 入口函数名为 cs 的 cs_entry_cs）不带根签名
+ *      编译成功，二进制 0 字节、工作组 1×1×1；后者交给编译入口的是 SPIR-V 的
+ *      入口名 main。mesa 的 Valhall 打包器有意让空程序保持零字节
  *      （bifrost/valhall/va_pack.c 的 bi_pack_valhall：空程序可以整个省掉，填成
  *      一条全零的指令反而会触发编码错误），PanVK 也不上传空的代码块。
  *   3. 带资源的语料各配一个覆盖它的根签名，在假 kmod 设备上编成非空的 Mali
@@ -58,11 +59,12 @@
  *      _tex3d、_buf 与 _cmpxchg，资源格式 R32G32_UINT）：译出的 SPIR-V 声明
  *      Int64ImageEXT、图像格式是 R64ui，经 PanVK 编成非空的 Mali 二进制；内部
  *      逻辑设备的 shaderImageInt64Atomics 临时置假时，同一码流按能力核对被拒绝。
- *   3f. 开发板取回的 DirectML GEMM（tests/board/，cs_5_0 的 DXBC 与运行时转出的
- *      cs_6_0 DXIL，含 6 条 udiv）：DXIL 经计算入口、DXBC 的令牌流经 DXBC 入口
- *      各译一次，在开发板日志的根签名（u0 起 4 个 UAV 的表加 b0 的 60 个根常量）
- *      下经 PanVK 编成非空的 Mali 二进制，工作组 16×8×1，共享内存不少于
- *      4096 字节。
+ *   3f. 运行时现编的 GEMM（d3d12_test_gemm.h：自写 HLSL 经本机 fxc 编成 cs_5_0
+ *      的 DXBC，再经本机 dxilconv 转成 cs_6_0 的 DXIL，含 udiv；本机缺这两个 DLL
+ *      时只写一行 SKIP，不计失败）：DXIL 经计算入口、DXBC 的令牌流经 DXBC 入口
+ *      各译一次，在与开发板上 DirectML 的 GEMM 同形的根签名（u0 起 4 个 UAV 的表
+ *      加 b0 的 60 个根常量）下经 PanVK 编成非空的 Mali 二进制，工作组 16×8×1，
+ *      共享内存不少于 4096 字节。
  *   4. 参数不合法（空设备、空输出、空指针、非计算阶段、坏的 SPIR-V 头、空的或
  *      缺一套的布局）在进编译器之前被拒绝，返回 VK_ERROR_INITIALIZATION_FAILED，
  *      对象没有交出去。
@@ -71,11 +73,13 @@
  *      没有泄漏。
  *   6. 开发板的建管线状态路径（pfnCreatePipelineState；开发板实测：运行时建设备时
  *      在建成计算着色器之后调用它，入口名 cs 交给编译入口后探针以 0x80000003
- *      退出）：设备对象就地构造，四套绑定布局经真的后端表入口建出，cs1（开发板
- *      落盘的 848 字节，DXIL 入口名 cs）建成，摘要为工作组 1×1×1、二进制 0 字节；
- *      拆着色器与拆管线状态按开发板实测的次序。
+ *      退出）：设备对象就地构造，四套绑定布局经真的后端表入口建出，cs_empty
+ *      （888 字节，DXIL 入口名 main）与 cs_entry_cs（884 字节，DXIL 入口名 cs，
+ *      管线状态交给编译入口的是 SPIR-V 的 main）各建成一次，摘要为工作组
+ *      1×1×1、二进制 0 字节；拆着色器与拆管线状态按开发板实测的次序。
  *   7. 经后端表的编译入口注入一个码流里没有的入口名 nope：返回 E_FAIL、不交出
- *      对象、进程不中断，同一码流用 main 仍能编出。名字原样交给
+ *      对象、进程不中断，同一码流用 main 仍能编出。cs_entry_cs 译出的码流交入
+ *      DXIL 一侧的入口名 cs 同样返回 E_FAIL（SPIR-V 里只有 main），用 main 编出。名字原样交给
  *      vk_spirv_to_nir；它的 vtn_fail 在调试版会先把进程停在断点上（开发板实测
  *      0x80000003），PanVK 一侧的编译入口设了 skip_os_break_in_debug_build，
  *      因此返回空而不中断。
@@ -86,7 +90,7 @@
  *  10. 码流声明的 SPIR-V 能力按内部逻辑设备的启用状态判定：描述符、地址、
  *      内存模型与既有能力放行，未启用及物理设备也不报告的能力拒绝；
  *      FragmentFullyCoveredEXT 另覆盖完整编译入口。
- *  11. 序列化往返（模块文档 docs/d3d12/cache/shader-cache/）：cs1 编出的着色器
+ *  11. 序列化往返（模块文档 docs/d3d12/cache/shader-cache/）：cs_empty 编出的着色器
  *      经 PanVK 一侧的序列化入口写出运行时的字节（头 80 字节加阶段号、编译环境
  *      与各变体），读回的对象再序列化一次，字节与第一次相同；末尾截掉 1 字节与
  *      长度 0 的输入按运行时的头核对失败，不交出对象、不崩溃。
@@ -114,16 +118,13 @@
 #include "d3d12_shader.h"
 #include "d3d12_shader_dxbc.h"
 #include "d3d12_shader_dxil.h"
+#include "d3d12_test_gemm.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/spirv/spirv.h"
 #include "util/format/u_format.h"
 
 #include <stdint.h>
-
-#ifndef D3D12_BOARD_SHADER_DIR
-#error "D3D12_BOARD_SHADER_DIR is set by meson.build"
-#endif
 
 /* 序列化往返的用例把序列化字节装在 blob 里（PanVK 一侧的入口写这个缓冲）。 */
 #include "util/blob.h"
@@ -281,13 +282,13 @@ range_init(D3D12DDI_DESCRIPTOR_RANGE_0013 *range,
    range->OffsetInDescriptorsFromTableStart = D3D12_RSIG_APPEND;
 }
 
-/* 开发板实测的 cs1 ShaderCodeHash（与翻译单测同一份）。 */
+/* 开发板实测的一份 ShaderCodeHash（与翻译单测同一份），配 cs_empty 用。 */
 static const unsigned char board_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
    0x29, 0xa4, 0x31, 0x27, 0x07, 0xfb, 0x6d, 0x52,
    0x26, 0x02, 0x25, 0xae, 0x95, 0x00, 0x6a, 0xf0,
 };
 
-/* cs_empty 与 cs_wave 没有开发板实测哈希。运行时总会交来 16 字节
+/* cs_wave 等语料没有开发板实测哈希。运行时总会交来 16 字节
  * 哈希（为空时程序头一读就被拒绝），这里用全 0，只求与运行时的调用形状相同。 */
 static const unsigned char zero_hash[D3D12_DXIL_SHADER_HASH_BYTES] = { 0 };
 
@@ -306,7 +307,7 @@ log_discard(const char *line, void *user)
  * 对象就地构造（仅编译接入用到的字段有取值），四套绑定布局经真的后端表入口
  * （d3d12_device_panvk.c 的 d3d12_device_backend_panvk）建出与收回，kmod 设备
  * 采用公共的假 kmod 设备。用例：
- *   - 开发板落盘的 cs1（848 字节，入口名 cs）经 pfnCreatePipelineState 建成；
+ *   - 语料的 cs_empty（888 字节，入口名 main）经 pfnCreatePipelineState 建成；
  *   - 向编译入口注入一个码流里没有的入口名，断言写原因、返回错误、进程不中断。
  */
 
@@ -444,23 +445,21 @@ pso_create_root_signature(void)
    return h;
 }
 
-/* 开发板实测的建着色器参数：cs1 的 848 字节、实测哈希、两份 0 项的签名。建在
- * pso_shader_mem 上。 */
+/* 开发板实测的建着色器参数：语料的码流（空程序 cs_empty 或 cs_entry_cs）、实测
+ * 哈希、两份 0 项的签名。建在 pso_shader_mem 上。 */
 static D3D12DDI_HSHADER
-pso_create_shader(D3D12DDI_HROOTSIGNATURE hRootSignature)
+pso_create_shader(D3D12DDI_HROOTSIGNATURE hRootSignature,
+                  const struct d3d12_dxil_corpus_entry *cs)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
    D3D12DDIARG_CREATE_SHADER_0026 args;
    D3D12DDIARG_STAGE_IO_SIGNATURES sig;
    D3D12DDI_HSHADER h;
    SIZE_T size;
 
-   CHECK(cs1->size == 848, "cs1 is the 848 bytes from the board");
    memset(&sig, 0, sizeof(sig));
    memset(&args, 0, sizeof(args));
    args.hRootSignature = hRootSignature;
-   args.pShaderCode = (const UINT *)cs1->code;
+   args.pShaderCode = (const UINT *)cs->code;
    args.IOSignatures.Standard = &sig;
    args.Flags = D3D12DDI_CREATE_SHADER_FLAG_NONE;
    args.LibraryReference.hLibrary.pDrvPrivate = NULL;
@@ -501,12 +500,15 @@ pso_board_args(D3D12DDI_HSHADER hShader, D3D12DDI_HROOTSIGNATURE hRootSignature)
    return args;
 }
 
-/* cs1 经 pfnCreatePipelineState 在真的编译接入上建成：编译结果的工作组
+/* 空程序经 pfnCreatePipelineState 在真的编译接入上建成：编译结果的工作组
  * 1×1×1、空程序的二进制 0 字节；按开发板实测的次序建着色器 → 建管线状态 →
- * 拆着色器 → 拆管线状态。 */
+ * 拆着色器 → 拆管线状态。cs_empty 的 DXIL 入口名是 main；cs_entry_cs 的是 cs，
+ * 管线状态交给编译入口的是 SPIR-V 的 main，vk_spirv_to_nir 按它找得到入口点
+ * 才能建成。bytes 是语料的字节数。 */
 static void
-case_pso_path_board(void)
+case_pso_path_board(enum d3d12_dxil_corpus_id id, unsigned bytes)
 {
+   const struct d3d12_dxil_corpus_entry *cs = &d3d12_dxil_corpus[id];
    D3D12DDI_HROOTSIGNATURE h_rs;
    D3D12DDI_HSHADER h_shader;
    D3D12DDIARG_CREATE_PIPELINE_STATE_0099 args;
@@ -515,11 +517,15 @@ case_pso_path_board(void)
    struct d3d12_device_live_counts live;
    struct d3d12_pipeline_info info;
    char want[320];
+   char what[128];
 
+   printf("-- %s through pfnCreatePipelineState\n", cs->name);
+   snprintf(what, sizeof(what), "%s is %u bytes", cs->name, bytes);
+   CHECK(cs->size == bytes, what);
    pso_case_begin();
    CHECK(pso_device_build(), "four binding layouts built via the real backend");
    h_rs = pso_create_root_signature();
-   h_shader = pso_create_shader(h_rs);
+   h_shader = pso_create_shader(h_rs, cs);
    args = pso_board_args(h_shader, h_rs);
    memset(&h_pso, 0, sizeof(h_pso));
    h_pso.pDrvPrivate = pso_pso_mem;
@@ -529,16 +535,19 @@ case_pso_path_board(void)
             d3d12_pipeline_private_size(),
          "pipeline state private size is the object header");
 
+   snprintf(what, sizeof(what),
+            "%s built through pfnCreatePipelineState on the real compile hook",
+            cs->name);
    CHECK(d3d12_pipeline_create(pso_device_handle(), &args, h_pso, h_rt_pso) ==
             S_OK,
-         "cs1 built through pfnCreatePipelineState on the real compile hook");
+         what);
    CHECK(pso_error_count == 0, "creation reported no error to the core layer");
    d3d12_device_live_objects(&pso_dev, &live);
    CHECK(live.pipeline_states == 1, "one pipeline state is live");
    CHECK(live.shaders == 1, "one shader object is live");
 
-   /* 建成行：哈希是 cs1 的实测值；cs1 是空函数，二进制 0 字节、工作组
-    * 1×1×1、共享内存 0。 */
+   /* 建成行：哈希是开发板实测的那一份；两份语料都是空函数，二进制 0 字节、
+    * 工作组 1×1×1、共享内存 0。 */
    snprintf(want, sizeof(want),
             "pfnCreatePipelineState: pipeline state %p created: CS sm 6.0, "
             "hash 29a4312707fb6d52260225ae95006af0, workgroup 1x1x1, shared 0 "
@@ -575,8 +584,10 @@ case_pso_path_board(void)
 static void
 case_pso_path_wrong_entry(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
+   const struct d3d12_dxil_corpus_entry *cs_entry =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ENTRY_CS];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    struct d3d12_device_shader_info info;
@@ -587,15 +598,15 @@ case_pso_path_wrong_entry(void)
    pso_case_begin();
    CHECK(pso_device_build(), "four binding layouts built via the real backend");
 
-   /* cs1 翻译出的 SPIR-V：码流里的入口点是 main（翻译库 emit_entry_point 固定写
+   /* cs_empty 翻译出的 SPIR-V：码流里的入口点是 main（翻译库 emit_entry_point 固定写
     * main），注入的名字是 nope。 */
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
    CHECK(reason == NULL && out.spirv != NULL && out.spirv_size >= 20,
-         "cs1 translated to SPIR-V");
+         "cs_empty translated to SPIR-V");
 
    hr = d3d12_device_backend_panvk.shader_compile(
       &pso_dev, out.spirv, out.spirv_size, "nope", 0, &shader, &info);
@@ -614,8 +625,37 @@ case_pso_path_wrong_entry(void)
          "the same code stream compiles with the module's entry point");
    CHECK(info.binary_size == 0, "empty program compiles to zero bytes");
    d3d12_device_backend_panvk.shader_destroy(&pso_dev, shader);
-
    d3d12_shader_dxil_output_free(&out);
+
+   /* cs_entry_cs：DXIL 一侧的入口名是 cs，翻译库写进码流的仍是 main。把翻译报告
+    * 的 DXIL 名字交给编译入口找不到入口点，返回 E_FAIL；用码流里的 main 编出。 */
+   memset(&out, 0, sizeof(out));
+   reason = d3d12_dxil_program_read(cs_entry->code, cs_entry->size,
+                                    D3D12_DXIL_SHADER_COMPUTE, board_hash,
+                                    &prog);
+   CHECK(reason == NULL, "cs_entry_cs program header read");
+   if (reason == NULL)
+      reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
+   CHECK(reason == NULL && out.spirv != NULL && out.spirv_size >= 20,
+         "cs_entry_cs translated to SPIR-V");
+   CHECK(out.entry_point != NULL && strcmp(out.entry_point, "cs") == 0,
+         "the translation reports the DXIL entry name cs");
+   if (reason == NULL && out.spirv != NULL) {
+      shader = NULL;
+      hr = d3d12_device_backend_panvk.shader_compile(
+         &pso_dev, out.spirv, out.spirv_size, "cs", 0, &shader, &info);
+      CHECK(hr == E_FAIL && shader == NULL,
+            "the DXIL entry name cs is not in the SPIR-V module: E_FAIL");
+      shader = NULL;
+      hr = d3d12_device_backend_panvk.shader_compile(
+         &pso_dev, out.spirv, out.spirv_size, "main", 0, &shader, &info);
+      CHECK(hr == S_OK && shader != NULL,
+            "cs_entry_cs compiles with the SPIR-V entry name main");
+      if (shader != NULL)
+         d3d12_device_backend_panvk.shader_destroy(&pso_dev, shader);
+   }
+   d3d12_shader_dxil_output_free(&out);
+
    pso_device_teardown();
    pso_log_end();
 }
@@ -625,12 +665,12 @@ case_pso_path_wrong_entry(void)
  * 一侧按非法值拒绝，返回 E_FAIL。拓扑类型补片（4）换成 VK_PRIMITIVE_TOPOLOGY_
  * PATCH_LIST 交给 PanVK：没有外壳与域两段的编译不接受它，同样回 E_FAIL，原因行
  * 由 PanVK 一侧写出（不进前端的日志钩子，log 取 NULL 不核）。PanVK 一侧在解析
- * 码流之前就核对状态，码流取 cs1 译出的 SPIR-V 即可。 */
+ * 码流之前就核对状态，码流取 cs_empty 译出的 SPIR-V 即可。 */
 static void
 case_gfx_bad_state(void)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    static const struct {
       uint32_t topology_type;
       uint32_t sample_count;
@@ -654,13 +694,13 @@ case_gfx_bad_state(void)
    memset(&out, 0, sizeof(out));
    pso_case_begin();
    CHECK(pso_device_build(), "four binding layouts built via the real backend");
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
-   CHECK(reason == NULL && out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && out.spirv != NULL, "cs_empty translated to SPIR-V");
    for (i = 0; reason == NULL && i < sizeof(cases) / sizeof(cases[0]); i++) {
       void *vs = NULL;
       void *ps = NULL;
@@ -694,8 +734,8 @@ static void
 case_direct_wrong_entry(struct panvk_device *ldev,
                         const struct panvk_d3d12_binding_layouts *layouts)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    struct panvk_d3d12_shader_info info;
@@ -705,14 +745,14 @@ case_direct_wrong_entry(struct panvk_device *ldev,
 
    memset(&out, 0, sizeof(out));
    memset(&info, 0, sizeof(info));
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    if (reason != NULL)
       return;
    reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
-   CHECK(reason == NULL && out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && out.spirv != NULL, "cs_empty translated to SPIR-V");
    if (reason != NULL || out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&out);
       return;
@@ -739,7 +779,7 @@ case_direct_wrong_entry(struct panvk_device *ldev,
    d3d12_shader_dxil_output_free(&out);
 }
 
-/* 码流声明了内部逻辑设备未启用、物理设备也不报告的 SPIR-V 能力：把 cs1
+/* 码流声明了内部逻辑设备未启用、物理设备也不报告的 SPIR-V 能力：把 cs_empty
  * 译出的码流里第一条 OpCapability 的操作数改成 FragmentFullyCoveredEXT（5265，像素着色器读 SV_InnerCoverage 时
  * 翻译库声明的能力；它要 VK_EXT_conservative_rasterization，PanVK 不报告）。
  * PanVK 一侧的编译入口在译成 NIR 之前拒绝，返回 VK_ERROR_FEATURE_NOT_PRESENT、
@@ -751,8 +791,8 @@ static void
 case_unsupported_capability(struct panvk_device *ldev,
                             const struct panvk_d3d12_binding_layouts *layouts)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    struct panvk_d3d12_shader_info info;
@@ -765,13 +805,13 @@ case_unsupported_capability(struct panvk_device *ldev,
    VkResult result;
 
    memset(&out, 0, sizeof(out));
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
-   CHECK(reason == NULL && out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && out.spirv != NULL, "cs_empty translated to SPIR-V");
    if (reason != NULL || out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&out);
       return;
@@ -809,7 +849,7 @@ case_unsupported_capability(struct panvk_device *ldev,
 }
 
 /* 能力检查按内部逻辑设备启用的特性与扩展判定，属性与核心版本仍按物理设备。
- * 在 cs1 码流的头之后插入一条能力；能力本身与执行模型无关，这里只核对前半段
+ * 在 cs_empty 码流的头之后插入一条能力；能力本身与执行模型无关，这里只核对前半段
  * 收不收它。放行之后译成 NIR 可以因这条人为插入的能力返回 VK_ERROR_UNKNOWN，
  * 只有 VK_ERROR_FEATURE_NOT_PRESENT 表示能力检查拒绝。
  *
@@ -918,21 +958,21 @@ case_enabled_capability_matrix(struct panvk_device *ldev)
       { "Float64", 10, false, CAP_FOLLOW_NONE },
       { "MinLod", 42, false, CAP_FOLLOW_NONE },
    };
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output out;
    const char *reason;
 
    memset(&out, 0, sizeof(out));
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "capability matrix: cs1 program header read");
+   CHECK(reason == NULL, "capability matrix: cs_empty program header read");
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &out);
    CHECK(reason == NULL && out.spirv != NULL,
-         "capability matrix: cs1 translated to SPIR-V");
+         "capability matrix: cs_empty translated to SPIR-V");
    if (reason != NULL || out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&out);
       return;
@@ -1055,14 +1095,15 @@ layouts_cleared(const struct panvk_d3d12_binding_layouts *layouts)
 }
 
 /* 翻译一条语料并编译。调用方始终把设备的四套布局交进编译入口；根签名可以为空
- * （空程序与 cs1 不需要推常量），带了根签名时按它的布局交出推常量字节数。
+ * （空程序不需要推常量），带了根签名时按它的布局交出推常量字节数。
  * caps 是设备上判定的着色器能力，传给带能力的翻译入口；为空时不带能力，原有语料
  * 的翻译与编出结果不变。
  *
  * 交给编译入口的入口名是 SPIR-V 模块里的那个：翻译库发出码流时统一写成
  * "main"（dxil_converter.cpp 的 emit_entry_point），与 DXIL 的入口名无关。翻译
- * 入口另报告编译后的入口名，那是 DXIL 一侧的名字（cs1 为 "cs"，语料里自写的
- * 着色器为 "main"），仅写入日志，管线状态不保存它，也不是 SPIR-V 的入口名。 */
+ * 入口另报告编译后的入口名，那是 DXIL 一侧的名字（cs_entry_cs 为 "cs"，其余
+ * 单入口的计算语料为 "main"），仅写入日志，管线状态不保存它，也不是 SPIR-V 的
+ * 入口名。 */
 static void
 compile_entry(struct panvk_device *ldev,
               const struct panvk_d3d12_binding_layouts *layouts,
@@ -1166,30 +1207,11 @@ compile_with_root(struct panvk_device *ldev,
    rsig_destroy();
 }
 
-/* 开发板取回的 DirectML GEMM 计算着色器（原件与来历见 d3d12_dxil_board_test.c
- * 的文件头）：tests/board/ 下的 DXIL 程序（运行时由 SM 5 DXBC 转出，驱动在
- * pfnCreateComputeShader 收到的字节）与 DXBC 容器的 SHEX 令牌流各译一次、编一
- * 次。根签名照开发板日志：u0 起 4 个 UAV 的描述符表加 b0 的 60 个根常量。两份
- * 都编成非空的 Mali 二进制，工作组 16×8×1，共享内存不少于两段 TGSM 的
- * 2048 + 2048 字节。 */
-static int
-read_board_file(const char *name, unsigned char *buf, size_t cap, size_t *got)
-{
-   char path[260];
-   FILE *f;
-
-   *got = 0;
-   snprintf(path, sizeof(path), "%s/%s", D3D12_BOARD_SHADER_DIR, name);
-   f = fopen(path, "rb");
-   if (f == NULL)
-      return 0;
-   *got = fread(buf, 1, cap, f);
-   if (!feof(f))
-      *got = 0;
-   fclose(f);
-   return *got > 0;
-}
-
+/* 运行时现编的 GEMM 计算着色器（d3d12_test_gemm.h）：dxilconv 转出的 DXIL 程序
+ * （运行时由 SM 5 DXBC 转出、驱动在 pfnCreateComputeShader 收到的那种字节）与
+ * DXBC 容器的 SHEX 令牌流各译一次、编一次。根签名与开发板上 DirectML 的 GEMM
+ * 同形：u0 起 4 个 UAV 的描述符表加 b0 的 60 个根常量。两份都编成非空的 Mali
+ * 二进制，工作组 16×8×1，共享内存不少于两段组共享内存的 2048 + 2048 字节。 */
 static void
 compile_board_spirv(struct panvk_device *ldev,
                     const struct panvk_d3d12_binding_layouts *layouts,
@@ -1227,12 +1249,8 @@ static void
 case_board_gemm(struct panvk_device *ldev,
                 const struct panvk_d3d12_binding_layouts *layouts)
 {
-   static const unsigned char gemm_hash[D3D12_DXIL_SHADER_HASH_BYTES] = {
-      0x4d, 0x9f, 0x51, 0xc9, 0x5e, 0x51, 0x59, 0xac,
-      0x7b, 0xe1, 0x4c, 0xe2, 0x4a, 0x44, 0x77, 0xe2,
-   };
-   static unsigned char dxil[16 * 1024];
-   static unsigned char dxbc[16 * 1024];
+   struct d3d12_test_gemm gemm;
+   char why[256];
    D3D12DDI_ROOT_PARAMETER_0013 params[2];
    D3D12DDI_DESCRIPTOR_RANGE_0013 range;
    struct d3d12_root_signature_layout layout;
@@ -1242,61 +1260,46 @@ case_board_gemm(struct panvk_device *ldev,
    const struct d3d12_root_signature *rs;
    const unsigned char *token = NULL;
    unsigned token_size = 0;
-   size_t dxil_size = 0;
-   size_t dxbc_size = 0;
    const char *reason;
-   uint32_t count = 0;
-   uint32_t i;
 
-   CHECK(read_board_file("dml-gemm-4d9f51c9.dxil", dxil, sizeof(dxil),
-                         &dxil_size) && dxil_size == 7696,
-         "board DXIL program dml-gemm-4d9f51c9.dxil read (7696 bytes)");
-   CHECK(read_board_file("dml-gemm-4d9f51c9.dxbc", dxbc, sizeof(dxbc),
-                         &dxbc_size) && dxbc_size == 8840,
-         "board DXBC container dml-gemm-4d9f51c9.dxbc read (8840 bytes)");
-   if (dxil_size != 7696 || dxbc_size != 8840)
+   if (!d3d12_test_gemm_build(&gemm, why, sizeof(why))) {
+      printf("  SKIP 3f GEMM built at run time: %s\n", why);
       return;
+   }
+   printf("  info 3f GEMM: fxc cs_5_0 container %u bytes, dxilconv cs_6_0 "
+          "program %u bytes\n",
+          (unsigned)gemm.dxbc_size, (unsigned)gemm.dxil_size);
 
    range_init(&range, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV, 0, 0, 4);
    table_param(&params[0], &range, 1);
    root_constants_param(&params[1], 0, 0, 60);
    rs = rsig_create(params, 2, NULL, 0);
-   CHECK(rs != NULL, "root signature created for the board GEMM");
-   if (rs == NULL)
+   CHECK(rs != NULL, "root signature created for the GEMM");
+   if (rs == NULL) {
+      d3d12_test_gemm_free(&gemm);
       return;
+   }
    memset(&layout, 0, sizeof(layout));
    d3d12_root_signature_get_layout(rs, &layout);
 
    memset(&out, 0, sizeof(out));
-   reason = d3d12_dxil_program_read(dxil, (unsigned)dxil_size,
-                                    D3D12_DXIL_SHADER_COMPUTE, gemm_hash, &prog);
-   CHECK(reason == NULL, "board GEMM DXIL program header read");
+   reason = d3d12_dxil_program_read(gemm.dxil, (unsigned)gemm.dxil_size,
+                                    D3D12_DXIL_SHADER_COMPUTE, gemm.hash, &prog);
+   CHECK(reason == NULL, "GEMM DXIL program header read");
    if (reason == NULL) {
       reason = d3d12_shader_dxil_translate(&prog, rs, &out);
       CHECK(reason == NULL && out.spirv != NULL,
-            "board GEMM DXIL translated to SPIR-V");
+            "GEMM DXIL translated to SPIR-V");
       if (reason == NULL && out.spirv != NULL)
-         compile_board_spirv(ldev, layouts, "dml-gemm DXIL", &out,
+         compile_board_spirv(ldev, layouts, "gemm DXIL", &out,
                              layout.push_constant_dwords * 4u);
       d3d12_shader_dxil_output_free(&out);
    }
 
    /* DXBC 容器里找 SHEX 部件：着色器对象存的是这段令牌流。 */
-   memcpy(&count, dxbc + 28, 4);
-   for (i = 0; i < count && 32 + 4 * (i + 1) <= dxbc_size; i++) {
-      uint32_t off;
-      uint32_t len;
-
-      memcpy(&off, dxbc + 32 + 4 * i, 4);
-      if (off > dxbc_size - 8)
-         break;
-      memcpy(&len, dxbc + off + 4, 4);
-      if (memcmp(dxbc + off, "SHEX", 4) == 0 && len <= dxbc_size - off - 8) {
-         token = dxbc + off + 8;
-         token_size = len;
-      }
-   }
-   CHECK(token != NULL, "board GEMM DXBC container has a SHEX part");
+   CHECK(d3d12_test_dxbc_find_part(gemm.dxbc, gemm.dxbc_size, "SHEX", &token,
+                                   &token_size),
+         "GEMM DXBC container has a SHEX part");
    if (token != NULL) {
       memset(&sinfo, 0, sizeof(sinfo));
       sinfo.kind = D3D12_DXIL_SHADER_COMPUTE;
@@ -1304,22 +1307,23 @@ case_board_gemm(struct panvk_device *ldev,
       sinfo.bytecode = D3D12_DXBC_BYTECODE_DXBC;
       sinfo.code = token;
       sinfo.code_size = token_size;
-      memcpy(sinfo.hash.Hash, gemm_hash, sizeof(gemm_hash));
+      memcpy(sinfo.hash.Hash, gemm.hash, sizeof(gemm.hash));
       reason = d3d12_dxil_program_read(token, token_size,
-                                       D3D12_DXIL_SHADER_COMPUTE, gemm_hash,
+                                       D3D12_DXIL_SHADER_COMPUTE, gemm.hash,
                                        &prog);
-      CHECK(reason == NULL, "board GEMM DXBC token stream read");
+      CHECK(reason == NULL, "GEMM DXBC token stream read");
       if (reason == NULL) {
          reason = d3d12_shader_dxbc_translate(&prog, &sinfo, rs, &out);
          CHECK(reason == NULL && out.spirv != NULL,
-               "board GEMM DXBC translated to SPIR-V");
+               "GEMM DXBC translated to SPIR-V");
          if (reason == NULL && out.spirv != NULL)
-            compile_board_spirv(ldev, layouts, "dml-gemm DXBC", &out,
+            compile_board_spirv(ldev, layouts, "gemm DXBC", &out,
                                 layout.push_constant_dwords * 4u);
          d3d12_shader_dxil_output_free(&out);
       }
    }
    rsig_destroy();
+   d3d12_test_gemm_free(&gemm);
 }
 
 /* SPIR-V 指令流的两项核对。码流按字节读，不要求对齐；头 5 个字之后逐条按字数走，
@@ -2156,7 +2160,7 @@ case_typed_i64_corpus(struct panvk_device *ldev,
    rsig_destroy();
 }
 
-/* 序列化往返（模块文档 docs/d3d12/cache/shader-cache/）：cs1 编出的着色器经
+/* 序列化往返（模块文档 docs/d3d12/cache/shader-cache/）：cs_empty 编出的着色器经
  * PanVK 一侧的序列化入口写出运行时的字节（头 80 字节：魔数 MesaVkShaderBin、
  * driverID、shaderBinaryUUID、版本、长度、SHA1；后面是阶段号、编译环境与各变体）。
  * 读回的对象再序列化一次，字节与第一次相同——说明读回时写出的每一项都填了回去。
@@ -2167,8 +2171,8 @@ static void
 case_serialize_round_trip(struct panvk_device *ldev,
                           const struct panvk_d3d12_binding_layouts *layouts)
 {
-   const struct d3d12_dxil_corpus_entry *cs1 =
-      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1];
+   const struct d3d12_dxil_corpus_entry *cs =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY];
    struct d3d12_dxil_program prog;
    struct d3d12_shader_dxil_output dxil_out;
    struct panvk_d3d12_shader_info info;
@@ -2183,13 +2187,13 @@ case_serialize_round_trip(struct panvk_device *ldev,
    blob_init(&first);
    blob_init(&second);
 
-   reason = d3d12_dxil_program_read(cs1->code, cs1->size,
+   reason = d3d12_dxil_program_read(cs->code, cs->size,
                                     D3D12_DXIL_SHADER_COMPUTE, board_hash,
                                     &prog);
-   CHECK(reason == NULL, "cs1 program header read");
+   CHECK(reason == NULL, "cs_empty program header read");
    if (reason == NULL)
       reason = d3d12_shader_dxil_translate(&prog, NULL, &dxil_out);
-   CHECK(reason == NULL && dxil_out.spirv != NULL, "cs1 translated to SPIR-V");
+   CHECK(reason == NULL && dxil_out.spirv != NULL, "cs_empty translated to SPIR-V");
    if (reason != NULL || dxil_out.spirv == NULL) {
       d3d12_shader_dxil_output_free(&dxil_out);
       goto done;
@@ -2199,7 +2203,7 @@ case_serialize_round_trip(struct panvk_device *ldev,
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, dxil_out.spirv, dxil_out.spirv_size,
       "main", layouts, 0, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
-         "cs1 compiled to a PanVK shader object");
+         "cs_empty compiled to a PanVK shader object");
    d3d12_shader_dxil_output_free(&dxil_out);
    if (result != VK_SUCCESS || shader == NULL)
       goto done;
@@ -2361,11 +2365,13 @@ main(void)
       }
    }
 
-   /* 2. 两条空语料各译一次、编一次：不带根签名，二进制 0 字节。 */
-   compile_entry(ldev, &layouts, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1],
-                 board_hash, NULL, 1, NULL);
+   /* 2. 两条空语料各译一次、编一次：不带根签名，二进制 0 字节。cs_entry_cs 的
+    *    DXIL 入口名是 cs，编译入口按 SPIR-V 的 main 查找。 */
    compile_entry(ldev, &layouts,
                  &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY], zero_hash,
+                 NULL, 1, NULL);
+   compile_entry(ldev, &layouts,
+                 &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ENTRY_CS], board_hash,
                  NULL, 1, NULL);
 
    /* 3. 带资源的语料各配一个覆盖它的根签名，编成非空的 Mali 二进制。 */
@@ -2550,7 +2556,8 @@ main(void)
    /* 3b. 开发板的建管线状态路径：真的 PanVK 编译接入加公共的假 kmod 设备；
     *     最后一条绕过码流守卫，直接核对编译入口的解析失败不中断进程。 */
    pso_ldev = ldev;
-   case_pso_path_board();
+   case_pso_path_board(D3D12_DXIL_CORPUS_CS_EMPTY, 888);
+   case_pso_path_board(D3D12_DXIL_CORPUS_CS_ENTRY_CS, 884);
    case_pso_path_wrong_entry();
    case_gfx_bad_state();
    case_direct_wrong_entry(ldev, &layouts);

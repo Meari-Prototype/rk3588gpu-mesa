@@ -2645,8 +2645,8 @@ setup_graphics_resources(void)
                               gfx_ps_mem, NULL, 0, NULL, 0);
    compute_shader =
       create_gfx_shader(TEST_SHADER_COMPUTE,
-                        &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1], gfx_cs_mem,
-                        NULL, 0, NULL, 0);
+                        &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
+                        gfx_cs_mem, NULL, 0, NULL, 0);
 
    /* 网格管线用的两段：网格段（顶点输出 SV_Position 与 COLOR0）与读 COLOR0 的
     * 像素段，签名与 d3d12_pipeline_gfx_test.c 的网格用例相同。 */

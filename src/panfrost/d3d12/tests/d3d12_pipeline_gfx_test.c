@@ -862,8 +862,8 @@ case_route(void)
 
    setup();
    CHECK(create_board_vertex_shader(&hVs));
-   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1], shader_ps,
-                       h_rs, NULL, 0, NULL, 0, &hCs));
+   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
+                       shader_ps, h_rs, NULL, 0, NULL, 0, &hCs));
    memset(&none, 0, sizeof(none));
 
    /* 只有顶点着色器：私有大小取图形对象，比计算对象大。 */
@@ -1584,8 +1584,8 @@ case_rejections(void)
                        shader_vs, h_rs, pos_in, 2, board_vs_out, 1, &hVs));
    CHECK(create_shader(0, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_GFX_PS_CBV],
                        shader_ps, h_rs, NULL, 0, NULL, 0, &hPsCbv));
-   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1], shader_cs,
-                       h_rs, NULL, 0, NULL, 0, &hCs));
+   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
+                       shader_cs, h_rs, NULL, 0, NULL, 0, &hCs));
 
    /* 计算与顶点着色器都给、都没有：分路拒绝。 */
    args = gfx_args(hVs, hNone);
@@ -2669,8 +2669,8 @@ case_compute_still_builds(void)
    struct d3d12_pipeline_info info;
 
    setup();
-   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS1], shader_vs,
-                       h_rs, NULL, 0, NULL, 0, &hCs));
+   CHECK(create_shader(5, &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_EMPTY],
+                       shader_vs, h_rs, NULL, 0, NULL, 0, &hCs));
    memset(&args, 0, sizeof(args));
    args.hComputeShader = hCs;
    args.hRootSignature = h_rs;
