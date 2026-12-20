@@ -6,6 +6,7 @@ use crate::api::types::IdpAccelProps;
 use crate::api::util::*;
 use crate::core::device::*;
 use crate::core::platform::*;
+use crate::core::semaphore::EXTERNAL_HANDLE_TYPES;
 use crate::core::version::*;
 
 use mesa_rust_gen::*;
@@ -88,6 +89,21 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             }
             CL_DEVICE_EXTENSIONS => v.write::<&str>(&dev.extension_string),
             CL_DEVICE_EXTENSIONS_WITH_VERSION => v.write::<&[cl_name_version]>(&dev.extensions),
+            // Provided by the cl_khr_external_memory extension.
+            CL_DEVICE_EXTERNAL_MEMORY_IMPORT_ASSUME_LINEAR_IMAGES_HANDLE_TYPES_KHR
+                if dev.are_external_memories_supported() =>
+            {
+                v.write::<&[cl_external_memory_handle_type_khr]>(&[
+                    CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR,
+                ])
+            }
+            CL_DEVICE_EXTERNAL_MEMORY_IMPORT_HANDLE_TYPES_KHR
+                if dev.are_external_memories_supported() =>
+            {
+                v.write::<&[cl_external_memory_handle_type_khr]>(&[
+                    CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR,
+                ])
+            }
             CL_DEVICE_GENERIC_ADDRESS_SPACE_SUPPORT => v.write::<bool>(false),
             CL_DEVICE_GLOBAL_MEM_CACHE_TYPE => v.write::<cl_device_mem_cache_type>(CL_NONE),
             CL_DEVICE_GLOBAL_MEM_CACHE_SIZE => v.write::<cl_ulong>(0),
@@ -200,8 +216,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_MAX_WORK_ITEM_DIMENSIONS => v.write::<cl_uint>(dev.max_grid_dimensions()),
             CL_DEVICE_MAX_WORK_ITEM_SIZES => v.write::<&[usize]>(&dev.max_block_sizes()),
             CL_DEVICE_MAX_WRITE_IMAGE_ARGS => v.write::<cl_uint>(dev.caps.max_write_images),
-            // TODO proper retrival from devices
-            CL_DEVICE_MEM_BASE_ADDR_ALIGN => v.write::<cl_uint>(0x1000),
+            CL_DEVICE_MEM_BASE_ADDR_ALIGN => v.write::<cl_uint>(dev.mem_base_addr_align_bits()),
             CL_DEVICE_MIN_DATA_TYPE_ALIGN_SIZE => {
                 v.write::<cl_uint>(16 * size_of::<cl_ulong>() as cl_uint)
             }
@@ -276,16 +291,12 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
             CL_DEVICE_SEMAPHORE_EXPORT_HANDLE_TYPES_KHR
                 if dev.are_external_semaphores_supported() =>
             {
-                v.write::<&[cl_external_semaphore_handle_type_khr]>(&[
-                    CL_SEMAPHORE_HANDLE_SYNC_FD_KHR,
-                ])
+                v.write::<&[cl_external_semaphore_handle_type_khr]>(EXTERNAL_HANDLE_TYPES)
             }
             CL_DEVICE_SEMAPHORE_IMPORT_HANDLE_TYPES_KHR
                 if dev.are_external_semaphores_supported() =>
             {
-                v.write::<&[cl_external_semaphore_handle_type_khr]>(&[
-                    CL_SEMAPHORE_HANDLE_SYNC_FD_KHR,
-                ])
+                v.write::<&[cl_external_semaphore_handle_type_khr]>(EXTERNAL_HANDLE_TYPES)
             }
             CL_DEVICE_SEMAPHORE_TYPES_KHR if dev.are_semaphores_supported() => {
                 v.write::<&[cl_semaphore_type_khr]>(&[CL_SEMAPHORE_TYPE_BINARY_KHR])
@@ -325,7 +336,7 @@ unsafe impl CLInfo<cl_device_info> for cl_device_id {
                     caps |= CL_DEVICE_SVM_COARSE_GRAIN_BUFFER;
                 }
 
-                if dev.system_svm_supported() {
+                if dev.api_svm_supported() && dev.system_svm_supported() {
                     caps |= CL_DEVICE_SVM_FINE_GRAIN_BUFFER | CL_DEVICE_SVM_FINE_GRAIN_SYSTEM;
                 }
 

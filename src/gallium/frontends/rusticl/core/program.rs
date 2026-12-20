@@ -137,8 +137,24 @@ impl ProgramBuild {
                     continue;
                 }
 
-                let build_result =
-                    convert_spirv_to_nir(build, kernel_name, &args, &self.spec_constants, dev);
+                let build_result = match convert_spirv_to_nir(
+                    build,
+                    kernel_name,
+                    &args,
+                    &self.spec_constants,
+                    dev,
+                ) {
+                    Ok(build_result) => build_result,
+                    Err(err) => {
+                        build.status = CL_BUILD_ERROR;
+                        build.log = format!(
+                            "Internal compilation error in kernel {}: {}",
+                            kernel_name,
+                            err.to_string_lossy()
+                        );
+                        return;
+                    }
+                };
                 kernel_info_set.insert(build_result.kernel_info);
 
                 self.builds_by_device.get_mut(dev).unwrap().kernels.insert(
@@ -195,12 +211,15 @@ impl DeviceProgramBuild {
         cache: Option<&DiskCacheBorrowed>,
         name: &str,
         spec_constants: &HashMap<u32, nir_const_value>,
+        libclc: &NirShader,
     ) -> Option<cache_key> {
         if let Some(cache) = cache {
             assert_eq!(self.status, CL_BUILD_SUCCESS as cl_build_status);
 
             let spirv = self.spirv.as_ref().unwrap();
             let mut bin = spirv.to_bin().to_vec();
+            // 内核的二进制还取决于 libclc，libclc 一变缓存就必须失效。
+            bin.extend_from_slice(libclc.source_hash());
             bin.extend_from_slice(name.as_bytes());
 
             for (k, v) in spec_constants {
@@ -582,7 +601,7 @@ impl Program {
 
         // If the caller did not provide a callback, block until build finishes.
         if callback.is_none() {
-            self.context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_build_closure(
                     Arc::clone(&self),
@@ -600,7 +619,7 @@ impl Program {
                 return Err(CL_BUILD_PROGRAM_FAILURE);
             }
         } else {
-            self.context.worker_queue.add_job(create_build_closure(
+            Platform::get().worker_queue.add_job(create_build_closure(
                 Arc::clone(&self),
                 devices,
                 options,
@@ -710,7 +729,7 @@ impl Program {
         // If the caller did not provide a callback, block until compile
         // finishes.
         if callback.is_none() {
-            self.context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_compile_closure(
                     Arc::clone(&self),
@@ -729,7 +748,7 @@ impl Program {
                 return Err(CL_COMPILE_PROGRAM_FAILURE);
             }
         } else {
-            self.context.worker_queue.add_job(create_compile_closure(
+            Platform::get().worker_queue.add_job(create_compile_closure(
                 Arc::clone(&self),
                 devices,
                 options,
@@ -781,8 +800,7 @@ impl Program {
         // If the caller did not provide a callback, block until compile
         // finishes.
         let status = if callback.is_none() {
-            program
-                .context
+            Platform::get()
                 .worker_queue
                 .add_job_sync(create_link_closure(
                     Arc::clone(&program),
@@ -801,7 +819,7 @@ impl Program {
                 CL_LINK_PROGRAM_FAILURE
             }
         } else {
-            program.context.worker_queue.add_job(create_link_closure(
+            Platform::get().worker_queue.add_job(create_link_closure(
                 Arc::clone(&program),
                 devices,
                 input_programs,

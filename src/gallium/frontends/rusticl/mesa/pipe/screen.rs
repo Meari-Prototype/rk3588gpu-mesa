@@ -43,7 +43,8 @@ pub struct PipeScreenOwned {
 pub struct PipeScreen(pipe_screen);
 
 pub const UUID_SIZE: usize = PIPE_UUID_SIZE as usize;
-const LUID_SIZE: usize = PIPE_LUID_SIZE as usize;
+// LUID 也是 8 字节，rusticl 的 D3D11 互操作按它拷（core/d3d11.rs、core/device.rs 都要用）
+pub const LUID_SIZE: usize = PIPE_LUID_SIZE as usize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ResourceType {
@@ -353,6 +354,106 @@ impl PipeScreen {
         self.resource_create_from_user(&tmpl, mem)
     }
 
+    // Windows 上没有 dmabuf：没有 fd 可以导入，本项目的 winsys_handle.handle 也是 HANDLE。
+    // 返回 None，由调用方按"不支持"报错。
+    #[cfg(windows)]
+    pub fn resource_import_dmabuf(
+        &self,
+        _handle: u32,
+        _modifier: u64,
+        _target: pipe_texture_target,
+        _format: pipe_format,
+        _stride: u32,
+        _width: u32,
+        _height: u32,
+        _depth: u16,
+        _array_size: u16,
+        _support_image: bool,
+    ) -> Option<PipeResourceOwned> {
+        None
+    }
+
+    // 外部内存与 GL 共享：按共享句柄导入分配。handle_type 是 winsys_handle 的
+    // WINSYS_HANDLE_TYPE_*：D3D11 建的资源与 GL 导出的对象走
+    // WINSYS_HANDLE_TYPE_WIN32_HANDLE（NT 句柄），D3D10 的 MISC_SHARED 与 D3D9Ex 的
+    // pSharedHandle 走 WINSYS_HANDLE_TYPE_SHARED（32 位全局共享句柄）；gallium 按它选
+    // 打开入口。plane 是平面号：D3D9 的 NV12 分两次导入（0 亮度、1 色度），其它共享
+    // 资源都是 0，gallium 按它算色度平面的偏移。行距、格式与大小由建侧的私有数据给，
+    // gallium 打开时核对。GL 导出的分配没有表面描述，布局取 handle 的 stride、offset、
+    // modifier 与这里的深度、层数；多层目标的 mip 级数写进模板的 last_level，让 gallium
+    // 按真实级数拒绝多级 mip。回来的资源不拥有底层分配：最后一放只关本进程这次打开
+    // 得到的句柄，D3D 一侧或 GL 一侧的分配归建侧。
+    #[cfg(windows)]
+    pub fn resource_import_win32_handle(
+        &self,
+        handle: u64,
+        handle_type: u32,
+        plane: u32,
+        modifier: u64,
+        target: pipe_texture_target,
+        format: pipe_format,
+        stride: u32,
+        width: u32,
+        height: u32,
+        depth: u16,
+        array_size: u16,
+        mip_levels: u8,
+        offset: u32,
+        support_image: bool,
+    ) -> Option<PipeResourceOwned> {
+        let resource_from_handle = self.screen().resource_from_handle?;
+
+        let mut tmpl = pipe_resource::default();
+        let mut handle = winsys_handle {
+            type_: handle_type,
+            handle: handle as usize as *mut c_void,
+            plane: plane,
+            modifier: modifier,
+            format: format as u64,
+            stride: stride,
+            offset: offset,
+            ..Default::default()
+        };
+
+        tmpl.set_target(target);
+        tmpl.set_format(format);
+        tmpl.width0 = width;
+        tmpl.height0 = height;
+        tmpl.depth0 = depth;
+        tmpl.array_size = array_size;
+        // 多层纹理的层距取决于 mip 级数：级数交给 gallium，让它按真实级数拒绝多级
+        // mip 的二维数组、三维与立方体。二维、矩形与缓冲只导入第 0 级，last_level 留
+        // 0，线性二维才能走显式行距；它们的第 0 级布局与级数无关。
+        let layered = matches!(
+            target,
+            pipe_texture_target::PIPE_TEXTURE_2D_ARRAY
+                | pipe_texture_target::PIPE_TEXTURE_3D
+                | pipe_texture_target::PIPE_TEXTURE_CUBE
+        );
+        tmpl.last_level = if layered && mip_levels > 0 {
+            mip_levels - 1
+        } else {
+            0
+        };
+
+        if target == pipe_texture_target::PIPE_BUFFER {
+            tmpl.bind = PIPE_BIND_GLOBAL
+        } else {
+            tmpl.bind = PIPE_BIND_SAMPLER_VIEW;
+            if support_image {
+                tmpl.bind |= PIPE_BIND_SHADER_IMAGE;
+            }
+        }
+
+        unsafe {
+            PipeResourceOwned::new(
+                resource_from_handle(self.pipe(), &tmpl, &mut handle, 0),
+                false,
+            )
+        }
+    }
+
+    #[cfg(not(windows))]
     pub fn resource_import_dmabuf(
         &self,
         handle: u32,
@@ -469,8 +570,9 @@ impl PipeScreen {
         &self,
         format: pipe_format,
         target: pipe_texture_target,
-        bindings: u32,
+        mut bindings: u32,
     ) -> bool {
+        bindings |= PIPE_BIND_OPENCL;
         unsafe {
             self.screen().is_format_supported.unwrap()(self.pipe(), format, target, 0, 0, bindings)
         }
@@ -486,6 +588,19 @@ impl PipeScreen {
 
     pub fn is_res_handle_supported(&self) -> bool {
         self.screen().resource_from_handle.is_some() && self.screen().resource_get_handle.is_some()
+    }
+
+    // 能不能按 NT 句柄导入外部内存。导入走 resource_from_handle，NT 句柄指向某个 WDDM
+    // 适配器上的分配，屏要在适配器上才打得开，所以两条都要：
+    //   - 提供 resource_from_handle；
+    //   - 提供 get_device_luid（屏在 WDDM 适配器上）。panfrost 只在 kmod 走 WDDM 后端时装
+    //     这个回调。
+    // x64 的 llvmpipe 有 resource_from_handle，但没有 get_device_luid：它在 Windows 上用
+    // null 软件 winsys，displaytarget_from_handle 恒回空，导入必失败，因此不报
+    // cl_khr_external_memory。
+    #[cfg(windows)]
+    pub fn supports_external_memory_import(&self) -> bool {
+        self.screen().resource_from_handle.is_some() && self.screen().get_device_luid.is_some()
     }
 
     pub fn is_fixed_address_supported(&self) -> bool {
@@ -528,6 +643,26 @@ impl PipeScreen {
         PipeFence::new(fence, self)
     }
 
+    /// 按 NT 句柄导入一块共享栅栏当信号量。返回 None 表示没导入成，原因驱动已写。
+    #[cfg(windows)]
+    pub fn create_fence_win32(&self, handle: usize) -> Option<PipeFence> {
+        let mut fence = ptr::null_mut();
+
+        // name 始终为空：本实现只认 NT 句柄，不认命名句柄。type 只描述意图，
+        // 驱动把四种取值都当"NT 句柄到监视栅栏"。
+        unsafe {
+            self.screen().create_fence_win32?(
+                self.pipe(),
+                &mut fence,
+                handle as *mut c_void,
+                ptr::null(),
+                pipe_fd_type::PIPE_FD_TYPE_NATIVE_SYNC,
+            );
+        }
+
+        PipeFence::new(fence, self)
+    }
+
     pub(super) fn unref_fence(&self, mut fence: *mut pipe_fence_handle) {
         unsafe {
             self.screen().fence_reference.unwrap()(self.pipe(), &mut fence, ptr::null_mut());
@@ -549,6 +684,25 @@ impl PipeScreen {
         unsafe { self.screen().fence_get_fd.unwrap()(self.pipe(), fence) }
     }
 
+    /// 导出信号量的 NT 句柄，句柄归调用方。返回 None 表示没导出成，原因驱动已写。
+    #[cfg(windows)]
+    pub(super) fn fence_get_win32_handle(
+        &self,
+        fence: *mut pipe_fence_handle,
+    ) -> Option<*mut c_void> {
+        let mut fence_value = 0u64;
+
+        let handle = unsafe {
+            self.screen().fence_get_win32_handle?(self.pipe(), fence, &mut fence_value)
+        };
+
+        if handle.is_null() {
+            None
+        } else {
+            Some(handle)
+        }
+    }
+
     pub fn query_memory_info(&self) -> Option<pipe_memory_info> {
         let mut info = pipe_memory_info::default();
         unsafe {
@@ -563,6 +717,16 @@ impl PipeScreen {
 
     pub fn has_semaphore_create(&self) -> bool {
         self.screen().semaphore_create.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn has_create_fence_win32(&self) -> bool {
+        self.screen().create_fence_win32.is_some()
+    }
+
+    #[cfg(windows)]
+    pub fn has_fence_get_win32_handle(&self) -> bool {
+        self.screen().fence_get_win32_handle.is_some()
     }
 
     pub fn has_resource_from_user(&self) -> bool {

@@ -101,11 +101,14 @@ pub fn cl_entrypoint(attr: TokenStream, item: TokenStream) -> TokenStream {
         args.push(',');
     }
 
+    // 入口按 extern "system" 生成：32 位 Windows 上 OpenCL 的 CL_API_CALL 是 __stdcall，其它目标是 C
+    // 的调用约定。bindgen 生成的函数指针类型同样是 extern "system"（rusticl 的 meson.build），
+    // 分派表直接按类型填入，签名由编译器核对（见 api/icd.rs 的 cl_dispatch!）。
     // depending on the return type we have to generate a different match case
     let mut res: TokenStream = if ret_type == "()" {
         // trivial case: return the `Err(err)` as is
         format!(
-            "pub unsafe extern \"C\" fn {attr}(
+            "pub unsafe extern \"system\" fn {attr}(
                 {args}
             ) -> cl_int {{
                 match {name}({arg_names_str}) {{
@@ -119,7 +122,7 @@ pub fn cl_entrypoint(attr: TokenStream, item: TokenStream) -> TokenStream {
         // which return an object do have the `errcode_ret: *mut cl_int` argument last, so we can
         // just make use of this here.
         format!(
-            "pub unsafe extern \"C\" fn {attr}(
+            "pub unsafe extern \"system\" fn {attr}(
                 {args}
                 errcode_ret: *mut cl_int,
             ) -> {ret_type} {{
@@ -193,7 +196,7 @@ pub fn cl_info_entrypoint(attr: TokenStream, item: TokenStream) -> TokenStream {
     };
 
     let mut res: TokenStream = format!(
-        "pub unsafe extern \"C\" fn {attr}(
+        "pub unsafe extern \"system\" fn {attr}(
             input: {name},
             {args}
             param_name: {arg},

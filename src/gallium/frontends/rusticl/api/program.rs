@@ -384,6 +384,12 @@ fn compile_program(
                 return Err(CL_INVALID_OPERATION);
             }
 
+            // CL_INVALID_CONTEXT if the context associated with program and programs in
+            // input_headers are not the same.
+            if header.context != program.context {
+                return Err(CL_INVALID_CONTEXT);
+            }
+
             headers.push(HeaderProgram {
                 // SAFETY: The OpenCL spec requires that there be a
                 // one-to-one correspondence between input_headers and
@@ -448,6 +454,15 @@ pub fn link_program(
         return Err(CL_INVALID_DEVICE);
     }
 
+    // CL_INVALID_CONTEXT if the context associated with programs in input_programs is not the same
+    // as context.
+    if input_programs
+        .iter()
+        .any(|program| program.context != context)
+    {
+        return Err(CL_INVALID_CONTEXT);
+    }
+
     // CL_INVALID_OPERATION if the compilation or build of a program executable for any of the
     // devices listed in device_list by a previous call to clCompileProgram or clBuildProgram for
     // program has not completed.
@@ -456,6 +471,26 @@ pub fn link_program(
         .any(|program| !program.all_devices_succeeded(&devices))
     {
         return Err(CL_INVALID_OPERATION);
+    }
+
+    // CL_INVALID_OPERATION if the rules for devices containing compiled binaries
+    // or libraries as described in input_programs argument above are not followed.
+    // For each device, either ALL or NONE of the input programs must contain a
+    // compiled binary or library. Mixed cases are invalid.
+    for device in &devices {
+        let mut has_binary = input_programs.iter().map(|program| {
+            matches!(
+                program.bin_type(device),
+                CL_PROGRAM_BINARY_TYPE_COMPILED_OBJECT | CL_PROGRAM_BINARY_TYPE_LIBRARY
+            )
+        });
+        let all_equal = match has_binary.next() {
+            Some(maybe_binary) => has_binary.all(|v| maybe_binary == v),
+            None => true,
+        };
+        if !all_equal {
+            return Err(CL_INVALID_OPERATION);
+        }
     }
 
     let (res, code) = Program::link(

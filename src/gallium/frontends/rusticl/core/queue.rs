@@ -443,6 +443,13 @@ impl Queue {
                             }
 
                             if last_err < 0 {
+                                // 依赖失败时本事件的 work 不执行；设了收尾工作的事件改为执行
+                                // 它（见 Event::set_fallback），并立即冲刷，让它排进的 GPU 信号
+                                // 交给 GPU
+                                if e.0.call_fallback(&mut ctx) {
+                                    let _ = ctx.flush();
+                                }
+
                                 // If a dependency failed, fail this event as well.
                                 e.set_user_status(last_err);
                                 continue;
@@ -503,6 +510,20 @@ impl Queue {
             e.set_time(EventTimes::Queued, self.device.screen().get_timestamp());
         }
         self.state.lock().unwrap().pending.push(e);
+    }
+
+    /// 已经提交到本队列的最后一个事件：排着还没提交的取最后一个，都提交完了取上一次冲刷的
+    /// 最后一个。没有时返回 None。
+    ///
+    /// 拷贝式对象的 release 用它给读回那条内部命令定依赖：读回只依赖此前提交的工作，不依赖
+    /// 本次调用自己的等待表（见 api/memory.rs 的 release 与 rusticl_d3d_wait.h）。
+    pub fn last_event(&self) -> Option<Arc<Event>> {
+        let state = self.state.lock().unwrap();
+        state
+            .pending
+            .last()
+            .cloned()
+            .or_else(|| state.last.upgrade())
     }
 
     pub fn flush(&self, wait: bool) -> CLResult<()> {

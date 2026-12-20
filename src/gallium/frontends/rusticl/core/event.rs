@@ -42,6 +42,8 @@ struct EventMutState {
     status: cl_int,
     cbs: [Vec<EventCB>; 3],
     work: Option<EventSig>,
+    /// 依赖失败、本事件的 work 不执行时改为执行的收尾工作，见 Event::set_fallback
+    fallback: Option<EventSig>,
     time_queued: cl_ulong,
     time_submit: cl_ulong,
     time_start: cl_ulong,
@@ -221,9 +223,48 @@ impl Event {
         lock.status
     }
 
+    /// 设一份收尾工作：依赖失败时队列不执行本事件的 work，改为执行这一份（见
+    /// call_fallback）。用于失败时也必须交出的 GPU 信号：D3D11 的释放在应用线程上已让
+    /// D3D11 一侧等共享栅栏的某个点，CL 一侧不推到这一点，D3D11 一侧的后续命令就永远不执行
+    pub fn set_fallback(&self, fallback: EventSig) {
+        self.state().fallback = Some(fallback);
+    }
+
+    /// 依赖失败时由队列工作线程调用：设了收尾工作时丢掉 work、执行收尾工作；没设时什么都
+    /// 不做。事件状态仍由调用方
+    /// 置为失败。返回 true 表示执行了收尾工作，调用方要冲刷管线上下文，让它排进的命令交给
+    /// GPU
+    pub fn call_fallback(&self, ctx: &mut QueueContextWithState) -> bool {
+        // 没有收尾工作的普通事件什么都不动，work 照旧留到事件销毁时释放
+        let fallback = {
+            let mut lock = self.state();
+            let Some(fallback) = lock.fallback.take() else {
+                return false;
+            };
+            lock.work = None;
+            fallback
+        };
+
+        if let Err(err) = fallback(&self.context, ctx) {
+            // 只写第一次、之后计数：键是命令类型与原因，不含事件地址
+            crate::core::memory::ext_mem_reject(
+                &format!("event of command type 0x{:x}", self.cmd_type),
+                "fallback work error",
+                err as i64,
+                "fallback work after a failed dependency returned an error",
+            );
+        }
+        true
+    }
+
     // We always assume that work here simply submits stuff to the hardware even if it's just doing
     // sw emulation or nothing at all.
     // If anything requets waiting, we will update the status through fencing later.
+    //
+    // work 执行期间不持状态锁：work 可能长时间阻塞队列工作线程（例如 CPU 等 D3D11 的栅栏到点），
+    // 持锁时应用线程上的 clGetEventInfo、clSetEventCallback、等待列表含本事件时的 clFlush 都会
+    // 卡在这把锁上，应用就调不到 clSetUserEventStatus 去放行 work 所等的东西。放锁期间状态保持
+    // CL_QUEUED，此间注册的回调排进 cbs，由下面的 set_status 统一取出执行
     pub fn call(&self, ctx: &mut QueueContextWithState) -> cl_int {
         let mut lock = self.state();
         let mut status = lock.status;
@@ -233,9 +274,12 @@ impl Event {
                 // We already have the lock so can't call set_time on the event
                 lock.time_submit = ctx.dev.screen().get_timestamp();
             }
+            let work = lock.work.take();
+            drop(lock);
+
             let mut query_start = None;
             let mut query_end = None;
-            status = lock.work.take().map_or(
+            status = work.map_or(
                 // if there is no work
                 CL_SUBMITTED as cl_int,
                 |w| {
@@ -257,9 +301,24 @@ impl Event {
                 },
             );
 
-            if profiling_enabled {
-                lock.time_start = query_start.unwrap().read_blocked();
-                lock.time_end = query_end.unwrap().read_blocked();
+            // 读时间戳查询会等 GPU，放在取锁之前
+            let times = profiling_enabled.then(|| {
+                (
+                    query_start.unwrap().read_blocked(),
+                    query_end.unwrap().read_blocked(),
+                )
+            });
+
+            let mut lock = self.state();
+            if let Some((start, end)) = times {
+                lock.time_start = start;
+                lock.time_end = end;
+            }
+
+            // 放锁期间只有本线程改得了本事件的状态，这里仍按先到为准：状态已被改过（错误或
+            // 完成）就保留原值、不再覆盖，也不再触发回调（改状态的一方已触发过）
+            if lock.status != CL_QUEUED as cl_int {
+                return lock.status;
             }
             self.set_status(lock, status);
         }

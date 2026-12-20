@@ -5,6 +5,7 @@ use crate::api::icd::*;
 use crate::api::types::*;
 use crate::api::util::*;
 use crate::core::context::*;
+use crate::core::d3d_share::D3DShare;
 use crate::core::device::*;
 use crate::core::format::*;
 use crate::core::gl::*;
@@ -21,7 +22,7 @@ use mesa_rust::pipe::screen::ResourceType;
 use mesa_rust::pipe::transfer::*;
 use mesa_rust_gen::*;
 use mesa_rust_util::conversion::*;
-use mesa_rust_util::properties::Properties;
+use mesa_rust_util::properties::{MultiValProperties, Properties};
 use mesa_rust_util::ptr::AllocSize;
 use mesa_rust_util::ptr::TrackedPointers;
 use rusticl_opencl_gen::*;
@@ -41,6 +42,7 @@ use std::os::raw::c_void;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::MutexGuard;
 
 struct Mapping<T> {
@@ -219,7 +221,17 @@ impl ResourceAllocation {
     fn get_res_for_access(&self, ctx: &QueueContext, rw: RWFlags) -> CLResult<&PipeResourceOwned> {
         let dev = ctx.dev;
         let dev_entity = ResourceValidityEntity::Device(dev);
-        let to_res = self.res.get(dev).ok_or(CL_OUT_OF_HOST_MEMORY)?;
+        let Some(to_res) = self.res.get(dev) else {
+            // 只有外部内存按部分设备导入时才会缺某台设备的资源（ext_mem_import_handles）
+            ext_mem_reject(
+                "memory object",
+                "device of the command queue",
+                dev as *const Device as usize as i64,
+                "the memory object has no storage on this device, it was imported with a \
+                 CL_MEM_DEVICE_HANDLE_LIST_KHR that leaves this device out",
+            );
+            return Err(CL_OUT_OF_HOST_MEMORY);
+        };
 
         // in most cases we can skip most of the work below.
         if self.can_skip_migration() {
@@ -628,10 +640,20 @@ pub struct MemBase {
     pub mem_type: cl_mem_object_type,
     pub flags: cl_mem_flags,
     pub size: usize,
-    pub props: Properties<cl_mem_properties>,
+    // CL_MEM_DEVICE_HANDLE_LIST_KHR 与句柄类型键都是多值键，所以用带多值键读法的属性
+    // 表，与信号量的 CL_SEMAPHORE_* 一样
+    pub props: MultiValProperties<cl_mem_properties>,
     pub cbs: Mutex<Vec<MemCB>>,
     pub gl_obj: Option<GLObject>,
     alloc: Allocation,
+    // 外部内存：这份对象是不是按外部句柄导入来的
+    imported: bool,
+    // 外部内存与 D3D 互操作：这份对象现在是不是已由 CL 持有（acquire 之后、release 之前）。
+    // acquire 与 release 在事件线程里改它，其它命令读它。读写集中在 core/d3d_share.rs
+    pub(crate) acquired: AtomicBool,
+    // D3D 互操作：建这份对象用的资源与子资源号或平面号，按 API 分派。None 表示对象不是按
+    // D3D 的共享资源建的
+    pub(crate) d3d: Option<D3DShare>,
 }
 
 pub struct Buffer {
@@ -675,6 +697,7 @@ pub trait CLImageDescInfo {
     fn bx(&self) -> CLResult<pipe_box>;
     fn row_pitch(&self) -> CLResult<u32>;
     fn slice_pitch(&self) -> usize;
+    fn set_packed_pitches(&mut self, elem_size: usize);
     fn width(&self) -> CLResult<u32>;
     fn height(&self) -> CLResult<u32>;
     fn size(&self) -> CLVec<usize>;
@@ -754,6 +777,22 @@ impl CLImageDescInfo for cl_image_desc {
         self.image_slice_pitch
     }
 
+    // 按紧排布局填行距与层距：行距 = 宽 × 像素字节，层距 = 行距 × 高（一维数组为行距）。
+    // 这两个值描述主机一侧的布局：clEnqueueMapImage 返回给应用的行距、映射用的影子缓冲
+    // 的大小、clGetImageInfo 的 CL_IMAGE_ROW_PITCH 都取它，与不带 host_ptr 的普通图像
+    // 由 validate_image_desc 补出的值相同。资源在设备上的行距另由 texture_map 返回的
+    // 传输对象给出，拷贝时两边各用各的。不经 validate_image_desc 的建图像入口（D3D11
+    // 共享纹理、GL 共享）要调它，否则行距为 0，映射的影子缓冲长度为 0、逐行拷贝全写到
+    // 同一处
+    fn set_packed_pitches(&mut self, elem_size: usize) {
+        self.image_row_pitch = self.image_width * elem_size;
+        self.image_slice_pitch = if self.image_type == CL_MEM_OBJECT_IMAGE1D_ARRAY {
+            self.image_row_pitch
+        } else {
+            self.image_row_pitch * cmp::max(1, self.image_height)
+        };
+    }
+
     fn width(&self) -> CLResult<u32> {
         self.image_width.try_into_with_err(CL_OUT_OF_HOST_MEMORY)
     }
@@ -777,7 +816,10 @@ fn sw_copy(
 ) {
     let pixel_size = pixel_size as usize;
     for z in 0..region[2] {
-        if src_row_pitch == dst_row_pitch && region[1] * pixel_size == src_row_pitch {
+        // 整片一次拷贝只在每行的拷贝长度正好等于行距、行间没有空隙时成立，所以比的是
+        // 区域的宽（region[0]）。比高（region[1]）会在"高 × 像素字节 = 行距"而宽更窄时
+        // 误走这条路：连续拷 宽 × 高 × 像素字节，只得到前几整行，其余行没拷
+        if src_row_pitch == dst_row_pitch && region[0] * pixel_size == src_row_pitch {
             unsafe {
                 ptr::copy(
                     src.byte_add(
@@ -809,18 +851,254 @@ fn sw_copy(
     }
 }
 
+// ---- 外部内存（Windows）----------------------------------------------------
+//
+// clCreateBufferWithProperties / clCreateImageWithProperties 带句柄类型键时，值是 D3D11
+// 一侧的 NT 句柄，指向一份共享分配。属性表与 cl_khr_external_semaphore 同形：
+//   <句柄类型> = <句柄>                          键是 cl_ext.h 的 0x2061
+//   CL_MEM_DEVICE_HANDLE_LIST_KHR = <设备> … 0    设备列表，可以不带
+// 导入规则：
+//   - 句柄类型、标志、大小与图像形状由 rusticl_ext_mem_win32.h 的纯函数判，用例在
+//     rusticl_ext_mem_win32_test.c（主机单测，不建屏）；
+//   - 设备列里不能有上下文以外的设备，同一设备不能出现两次；
+//   - 设备列可以只列上下文的一部分设备：只在列出的设备上导入、建资源，没列出的设备
+//     上对象没有存储，acquire 与 release 拒绝那台设备上的队列，别的命令在那台设备上
+//     取资源时失败并写原因；不带设备列时用于上下文的每台设备；
+//   - 每个设备再按句柄走屏的 resource_from_handle（WINSYS_HANDLE_TYPE_WIN32_HANDLE），
+//     由 gallium 打开分配并核对格式、行距与大小。
+// 拒绝时写对象、字段、取值与原因；同一个原因只写第一次，之后每 1000 次补一行计数。
+// 没有导入路径的平台上是空的：调用方不用按平台分叉
+#[cfg(windows)]
+pub(crate) fn ext_mem_reject(object: &str, field: &str, value: i64, reason: &str) {
+    use std::collections::hash_map::Entry as HashEntry;
+    use std::sync::OnceLock;
+
+    static COUNTS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    let mut counts = COUNTS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap();
+    let count = match counts.entry(format!("{object}: {field}: {reason}")) {
+        HashEntry::Occupied(entry) => {
+            let count = entry.into_mut();
+            *count += 1;
+            *count
+        }
+        HashEntry::Vacant(entry) => {
+            entry.insert(1);
+            1
+        }
+    };
+    let print = count == 1 || count % 1000 == 0;
+    drop(counts);
+
+    if print {
+        eprintln!("rusticl: {object}: {field} = {value} rejected: {reason} (count {count})");
+    }
+}
+
+// 不只 Windows：其它平台没有外部句柄导入，写原因的函数留空
+#[cfg(not(windows))]
+pub(crate) fn ext_mem_reject(_object: &str, _field: &str, _value: i64, _reason: &str) {}
+
+// 纯函数回的码换成原因文字。文字用英文，经 ssh 传回的中文会变成乱码
+#[cfg(windows)]
+pub(crate) fn ext_mem_status_name(status: u32) -> &'static str {
+    use std::ffi::CStr;
+
+    unsafe {
+        let name = rusticl_ext_mem_win32_status_name(status);
+        if name.is_null() {
+            return "unknown";
+        }
+        CStr::from_ptr(name).to_str().unwrap_or("unknown")
+    }
+}
+
+// 纯函数判定的结果换成错误码：拒绝时先写一行原因，再回调用方给的码
+#[cfg(windows)]
+fn ext_mem_check(
+    object: &str,
+    field: &str,
+    value: i64,
+    status: u32,
+    err: cl_int,
+) -> CLResult<()> {
+    if status == RUSTICL_EXT_MEM_WIN32_OK {
+        return Ok(());
+    }
+
+    ext_mem_reject(object, field, value, ext_mem_status_name(status));
+    Err(err)
+}
+
+// 解析属性表里的外部句柄。返回 None 表示表里没有句柄类型键，对象不是导入来的；Some 是要
+// 导入的每台设备对应的句柄与句柄种类：设备列里的那些，不带设备列时是上下文的每台设备。
+// 句柄种类按用的是哪一个句柄类型键定：CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR 是 NT
+// 句柄（WINSYS_HANDLE_TYPE_WIN32_HANDLE），..._KMT_KHR 是 32 位全局共享句柄
+// （WINSYS_HANDLE_TYPE_SHARED，D3D10 与 D3D9 互操作按它导入自己取的共享句柄）。公开的
+// clCreate*WithProperties 入口在 api/memory.rs 的判定里拒收 KMT，这一种只由 D3D10 的
+// clCreateFromD3D10* 与 D3D9 的 clCreateFromDX9MediaSurfaceKHR 入口构造
+#[cfg(windows)]
+fn ext_mem_import_handles(
+    context: &Context,
+    props: &MultiValProperties<cl_mem_properties>,
+) -> CLResult<Option<(HashMap<&'static Device, u64>, u32)>> {
+    let object = "clCreateBufferWithProperties/clCreateImageWithProperties";
+    let dev_list = props.get(CL_MEM_DEVICE_HANDLE_LIST_KHR.into());
+
+    let (vals, handle_type) = match props.get(CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR.into()) {
+        Some(vals) => (vals, WINSYS_HANDLE_TYPE_WIN32_HANDLE),
+        None => match props.get(CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR.into()) {
+            Some(vals) => (vals, WINSYS_HANDLE_TYPE_SHARED),
+            // 有设备列表却没有句柄类型键：导入做不成
+            None => {
+                if dev_list.is_some() {
+                    ext_mem_reject(
+                        object,
+                        "CL_MEM_DEVICE_HANDLE_LIST_KHR",
+                        dev_list.map_or(0, |vals| vals.len() as i64),
+                        "device list is given without a handle type property",
+                    );
+                    return Err(CL_INVALID_VALUE);
+                }
+                return Ok(None);
+            }
+        },
+    };
+
+    // 一次只收一个句柄：多设备上下文里同一个句柄用于每台设备
+    let [handle] = vals else {
+        ext_mem_reject(
+            object,
+            "handle count",
+            vals.len() as i64,
+            "more than one handle is given for the device list",
+        );
+        return Err(CL_INVALID_VALUE);
+    };
+    let handle = *handle;
+
+    let status = unsafe { rusticl_ext_mem_win32_check_handle(handle) };
+    if status != RUSTICL_EXT_MEM_WIN32_OK {
+        ext_mem_reject(object, "handle", handle as i64, ext_mem_status_name(status));
+        return Err(CL_INVALID_VALUE);
+    }
+
+    let mut devs: Vec<&'static Device> = Vec::new();
+    for &raw in dev_list.unwrap_or(&[]) {
+        let Some(dev) = Device::ref_from_raw(raw as _)
+            .ok()
+            .and_then(|dev| dev.to_static())
+        else {
+            ext_mem_reject(
+                object,
+                "CL_MEM_DEVICE_HANDLE_LIST_KHR device",
+                raw as i64,
+                "device is not a valid device",
+            );
+            return Err(CL_INVALID_DEVICE);
+        };
+
+        // 列表里的设备必须在上下文里，也不能重复
+        if !context.devs.contains(&dev) || devs.contains(&dev) {
+            ext_mem_reject(
+                object,
+                "CL_MEM_DEVICE_HANDLE_LIST_KHR device",
+                raw as i64,
+                "device is not one of the devices in the context, or is listed more than once",
+            );
+            return Err(CL_INVALID_DEVICE);
+        }
+
+        // 屏不提供 resource_from_handle 的设备导不进来
+        if !dev.screen().supports_external_memory_import() {
+            ext_mem_reject(
+                object,
+                "CL_MEM_DEVICE_HANDLE_LIST_KHR device",
+                raw as i64,
+                "device cannot import an external memory handle",
+            );
+            return Err(CL_INVALID_DEVICE);
+        }
+
+        devs.push(dev);
+    }
+
+    // 不带设备列表时句柄用于上下文里的每台设备，与 cl_khr_external_semaphore 一致
+    if devs.is_empty() {
+        devs = context.devs.clone();
+    }
+
+    Ok(Some((
+        devs.into_iter().map(|dev| (dev, handle)).collect(),
+        handle_type,
+    )))
+}
+
 impl MemBase {
+    // 外部内存：这份对象是不是按外部句柄导入来的。acquire 与 release 只对这类对象有效
+    pub fn is_imported(&self) -> bool {
+        self.imported
+    }
+
+    // 外部内存：这份对象在 dev 上有没有存储。按外部句柄导入的对象只在导入时设备列里的
+    // 设备上有资源（不带设备列时是上下文的每台设备）；不是导入来的对象一律算有
+    pub fn has_storage_on(&self, dev: &Device) -> bool {
+        !self.imported || self.alloc.get_res_of_dev(dev).is_some()
+    }
+
     pub fn new_buffer(
         context: Arc<Context>,
         flags: cl_mem_flags,
         size: usize,
+        host_ptr: *mut c_void,
+        props: MultiValProperties<cl_mem_properties>,
+    ) -> CLResult<Arc<Buffer>> {
+        Self::new_buffer_d3d(context, flags, size, host_ptr, props, None)
+    }
+
+    // cl_khr_d3d11_sharing：按 D3D11 的缓冲建的对象带资源与拷贝状态（d3d），其它入口经
+    // new_buffer 给 None
+    pub fn new_buffer_d3d(
+        context: Arc<Context>,
+        flags: cl_mem_flags,
+        size: usize,
         mut host_ptr: *mut c_void,
-        props: Properties<cl_mem_properties>,
+        props: MultiValProperties<cl_mem_properties>,
+        d3d: Option<D3DShare>,
     ) -> CLResult<Arc<Buffer>> {
         let bda = props
-            .get(&CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into())
+            .get(CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT.into())
+            .and_then(|vals| vals.first())
             .copied()
             == Some(CL_TRUE.into());
+
+        // 外部内存：属性表带句柄类型键时按句柄导入，不再建分配
+        #[cfg(windows)]
+        let imported = match ext_mem_import_handles(&context, &props)? {
+            Some((handles, handle_type)) => {
+                // 标志与大小先按纯函数判：外部分配不归本进程，主机指针三位要拒
+                ext_mem_check(
+                    "clCreateBufferWithProperties",
+                    "flags",
+                    flags as i64,
+                    unsafe { rusticl_ext_mem_win32_check_mem_flags(flags as u64) },
+                    CL_INVALID_VALUE,
+                )?;
+                ext_mem_check(
+                    "clCreateBufferWithProperties",
+                    "size",
+                    size as i64,
+                    unsafe { rusticl_ext_mem_win32_check_buffer_size(size as u64) },
+                    CL_INVALID_BUFFER_SIZE,
+                )?;
+                Some((handles, handle_type))
+            }
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let imported: Option<(HashMap<&'static Device, u64>, u32)> = None;
 
         // if it's a SVM host ptr, we just use the already allocated resource if it exists, because
         // this is actually mandated by the spec. The size requirement will be checked inside the
@@ -842,6 +1120,16 @@ impl MemBase {
             let offset = unsafe { host_ptr.byte_offset_from(svm_ptr) } as usize;
             Allocation::new_svm(Arc::clone(svm_alloc), offset)
         } else {
+            #[cfg(windows)]
+            let imported_res = match imported.as_ref() {
+                Some((handles, handle_type)) => {
+                    Some(context.import_buffer(size, handles, *handle_type)?)
+                }
+                None => None,
+            };
+            #[cfg(not(windows))]
+            let imported_res: Option<HashMap<&'static Device, PipeResourceOwned>> = None;
+
             let res_type = if bit_check(flags, CL_MEM_ALLOC_HOST_PTR) {
                 ResourceType::Staging
             } else if bit_check(flags, CL_MEM_IMMUTABLE_EXT) {
@@ -850,13 +1138,17 @@ impl MemBase {
                 ResourceType::Normal
             };
 
-            let buffer = context.create_buffer(
-                size,
-                host_ptr,
-                bit_check(flags, CL_MEM_COPY_HOST_PTR),
-                bda,
-                res_type,
-            )?;
+            // 导入的资源已经在了，只有普通对象才建分配
+            let buffer = match imported_res {
+                Some(res) => res,
+                None => context.create_buffer(
+                    size,
+                    host_ptr,
+                    bit_check(flags, CL_MEM_COPY_HOST_PTR),
+                    bda,
+                    res_type,
+                )?,
+            };
 
             // We can only keep the host_ptr when `CL_MEM_USE_HOST_PTR` is set.
             if !bit_check(flags, CL_MEM_USE_HOST_PTR) {
@@ -871,6 +1163,8 @@ impl MemBase {
                 .devs
                 .iter()
                 .filter(|dev| dev.bda_supported())
+                // 外部内存按部分设备导入时，没列出的设备上没有资源，也就没有地址
+                .filter(|dev| imported.is_none() || alloc.get_res_of_dev(dev).is_some())
                 .map(|&dev| {
                     // If the buffer is backed by an SVM allocation, we need to use its address.
                     let address = if let Some((address, _)) = svm {
@@ -900,6 +1194,9 @@ impl MemBase {
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
                 alloc: alloc,
+                imported: imported.is_some(),
+                acquired: AtomicBool::new(false),
+                d3d: d3d,
             },
             address: addresses,
             maps: Mutex::new(TrackedPointers::new()),
@@ -933,10 +1230,14 @@ impl MemBase {
                 mem_type: CL_MEM_OBJECT_BUFFER,
                 flags: flags,
                 size: size,
-                props: Properties::default(),
+                props: MultiValProperties::default(),
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
                 alloc: Allocation::new_sub(Mem::Buffer(parent), offset),
+                // 子缓冲按父对象分配，自己不导入外部句柄
+                imported: false,
+                acquired: AtomicBool::new(false),
+                d3d: None,
             },
             address: address,
             maps: Mutex::new(TrackedPointers::new()),
@@ -951,7 +1252,18 @@ impl MemBase {
         mut image_desc: cl_image_desc,
         image_elem_size: u8,
         mut host_ptr: *mut c_void,
-        props: Properties<cl_mem_properties>,
+        props: MultiValProperties<cl_mem_properties>,
+        // cl_khr_d3d11_sharing：按 D3D11 的共享纹理建时带资源、子资源号与查询要返回的值，
+        // 其它入口给 None
+        d3d: Option<D3DShare>,
+        // 外部内存判行距用的应用原值 <行距, 层距>：clCreateImageWithProperties 的入口在
+        // host_ptr 为空时会把这两个值按宽高补齐，补过的值再判会把"应用传 0"误判成"应用
+        // 带了行距"，开发板实测的 extmem 就是这样被拒的。其它入口的 desc 没补过，
+        // 传 desc 里的值
+        ext_app_pitch: (usize, usize),
+        // 导入时交给 gallium 的平面号：D3D9 的 NV12 分两次导入（0 亮度、1 色度），
+        // 其它入口给 0
+        import_plane: u32,
     ) -> CLResult<Arc<Image>> {
         // we have to sanitize the image_desc a little for internal use
         let api_image_desc = image_desc;
@@ -967,6 +1279,56 @@ impl MemBase {
             image_desc.image_array_size = 1;
         }
 
+        // 外部内存：属性表带句柄类型键时按句柄导入成线性二维纹理，不再建纹理
+        #[cfg(windows)]
+        let imported = match ext_mem_import_handles(&context, &props)? {
+            Some((handles, handle_type)) => {
+                ext_mem_check(
+                    "clCreateImageWithProperties",
+                    "flags",
+                    flags as i64,
+                    unsafe { rusticl_ext_mem_win32_check_mem_flags(flags as u64) },
+                    CL_INVALID_VALUE,
+                )?;
+                // 形状：只收二维、单 array、无多重采样、不带行距与层距的图像。行距与层
+                // 距判的是应用给的原值，不是补齐后的值
+                ext_mem_check(
+                    "clCreateImageWithProperties",
+                    "image_desc",
+                    api_image_desc.image_type as i64,
+                    unsafe {
+                        rusticl_ext_mem_win32_check_image(
+                            api_image_desc.image_type as u64,
+                            api_image_desc.image_width as u64,
+                            api_image_desc.image_height as u64,
+                            api_image_desc.image_depth as u64,
+                            api_image_desc.image_array_size as u64,
+                            api_image_desc.num_samples as u64,
+                            ext_app_pitch.0 as u64,
+                            ext_app_pitch.1 as u64,
+                        )
+                    },
+                    CL_INVALID_IMAGE_DESCRIPTOR,
+                )?;
+
+                // 建侧只为单 mip 的纹理建共享分配，行距只有一层的
+                if api_image_desc.num_mip_levels > 1 {
+                    ext_mem_reject(
+                        "clCreateImageWithProperties",
+                        "image_desc num_mip_levels",
+                        api_image_desc.num_mip_levels as i64,
+                        "image has more than one mip level",
+                    );
+                    return Err(CL_INVALID_IMAGE_DESCRIPTOR);
+                }
+
+                Some((handles, handle_type))
+            }
+            None => None,
+        };
+        #[cfg(not(windows))]
+        let imported: Option<(HashMap<&'static Device, u64>, u32)> = None;
+
         let res_type = if bit_check(flags, CL_MEM_ALLOC_HOST_PTR) {
             ResourceType::Staging
         } else if bit_check(flags, CL_MEM_IMMUTABLE_EXT) {
@@ -978,25 +1340,46 @@ impl MemBase {
         let alloc = if let Some(parent) = parent {
             Allocation::new_sub(parent, 0)
         } else {
-            let mut texture = context.create_texture(
-                &image_desc,
-                image_format,
-                host_ptr,
-                bit_check(flags, CL_MEM_COPY_HOST_PTR),
-                res_type,
-            );
+            #[cfg(windows)]
+            let imported_res = match imported.as_ref() {
+                Some((handles, handle_type)) => Some(context.import_texture(
+                    &image_desc,
+                    image_format,
+                    handles,
+                    *handle_type,
+                    import_plane,
+                )?),
+                None => None,
+            };
+            #[cfg(not(windows))]
+            let imported_res: Option<HashMap<&'static Device, PipeResourceOwned>> = None;
 
-            // if we error allocating a Staging resource, just try with normal as
-            // `CL_MEM_ALLOC_HOST_PTR` is just a performance hint.
-            if res_type == ResourceType::Staging && texture.is_err() {
-                texture = context.create_texture(
+            // 导入的资源已经在了，只有普通对象才建纹理
+            let texture = if let Some(res) = imported_res {
+                Ok(res)
+            } else {
+                let texture = context.create_texture(
                     &image_desc,
                     image_format,
                     host_ptr,
                     bit_check(flags, CL_MEM_COPY_HOST_PTR),
-                    ResourceType::Normal,
-                )
-            }
+                    res_type,
+                );
+
+                // if we error allocating a Staging resource, just try with normal as
+                // `CL_MEM_ALLOC_HOST_PTR` is just a performance hint.
+                if res_type == ResourceType::Staging && texture.is_err() {
+                    context.create_texture(
+                        &image_desc,
+                        image_format,
+                        host_ptr,
+                        bit_check(flags, CL_MEM_COPY_HOST_PTR),
+                        ResourceType::Normal,
+                    )
+                } else {
+                    texture
+                }
+            };
 
             // We can only keep the host_ptr when `CL_MEM_USE_HOST_PTR` is set.
             if !bit_check(flags, CL_MEM_USE_HOST_PTR) {
@@ -1007,6 +1390,14 @@ impl MemBase {
         };
 
         let pipe_format = image_format.to_pipe_format().unwrap();
+        // 按 D3D 共享资源建的对象，属性表是 clCreateFrom* 自己拼的（句柄
+        // 类型键与入口返回前就关掉的 NT 句柄），只用于上面的导入。应用没有给过属性表，
+        // CL_MEM_PROPERTIES 与其它不带属性表的入口一样回空（param_value_size_ret 为 0）
+        let props = if d3d.is_some() {
+            MultiValProperties::default()
+        } else {
+            props
+        };
         Ok(Arc::new(Image {
             base: Self {
                 base: CLObjectBase::new(RusticlTypes::Image),
@@ -1018,6 +1409,9 @@ impl MemBase {
                 gl_obj: None,
                 cbs: Mutex::new(Vec::new()),
                 alloc: alloc,
+                imported: imported.is_some(),
+                acquired: AtomicBool::new(false),
+                d3d: d3d,
             },
             image_format: *image_format,
             pipe_format: pipe_format,
@@ -1050,8 +1444,14 @@ impl MemBase {
         flags: cl_mem_flags,
         gl_export_manager: GLExportManager,
     ) -> CLResult<cl_mem> {
+        // close_win32_handle 只在 Windows 上改这个结构，别处不需要 mut。
+        #[cfg(windows)]
+        let mut gl_export_manager = gl_export_manager;
+        #[cfg(not(windows))]
+        let gl_export_manager = gl_export_manager;
         let export_in = gl_export_manager.export_in;
-        let export_out = &gl_export_manager.export_out;
+        let internal_format = gl_export_manager.export_out.internal_format;
+        let modifier = gl_export_manager.export_out.modifier;
 
         let mem_type = mem_type_from_gl(export_in.target)?;
         let gl_mem_props = gl_export_manager.get_gl_mem_props()?;
@@ -1064,8 +1464,7 @@ impl MemBase {
                 RusticlTypes::Buffer,
             )
         } else {
-            let image_format =
-                format_from_gl(export_out.internal_format).ok_or(CL_OUT_OF_HOST_MEMORY)?;
+            let image_format = format_from_gl(internal_format).ok_or(CL_OUT_OF_HOST_MEMORY)?;
             (
                 image_format,
                 image_format.to_pipe_format().unwrap(),
@@ -1073,14 +1472,27 @@ impl MemBase {
             )
         };
 
+        // Windows 的 mesa_glinterop_export_out 没有 dmabuf_fd，只有 win32_handle：导出
+        // 交出的是 NT 句柄副本，导入之后由 OpenCL 一侧关掉（成功时在下面关，失败时由
+        // GLExportManager 的 Drop 关）。Linux 仍走 dmabuf fd。
+        #[cfg(windows)]
+        let import_handle = gl_export_manager.export_out.win32_handle as usize as u64;
+        #[cfg(not(windows))]
+        let import_handle = gl_export_manager.export_out.dmabuf_fd as u64;
+
         let imported_gl_tex = context.import_gl_buffer(
-            export_out.dmabuf_fd as u32,
-            export_out.modifier,
+            import_handle,
+            modifier,
             mem_type,
             export_in.target,
             image_format,
             gl_mem_props.clone(),
         )?;
+
+        // 导入成功之后关掉导出的 NT 句柄副本：gallium panfrost 已经在导入时按它打开
+        // 了分配，BO 自己持有打开的引用，不接管这个句柄。
+        #[cfg(windows)]
+        gl_export_manager.close_win32_handle();
 
         // Cube maps faces are not linear in memory, so copy all contents
         // of desired face into a 2D image and copy it back after gl release.
@@ -1108,19 +1520,30 @@ impl MemBase {
             assert_eq!(gl_mem_props.offset, 0);
         }
 
+        // Windows：偏移已经在 resource_from_handle 里按 winsys_handle.offset 落进布局
+        // （缓冲的起点），这里不再加一次；Linux 的 dmabuf 导入从 0 开始，偏移在这里加。
+        #[cfg(windows)]
+        let alloc = Allocation::new(texture, 0, ptr::null_mut());
+        #[cfg(not(windows))]
+        let alloc = Allocation::new(texture, gl_mem_props.offset as usize, ptr::null_mut());
+
         let base = Self {
             base: CLObjectBase::new(rusticl_type),
             context: context,
             mem_type: mem_type,
             flags: flags,
             size: gl_mem_props.size(),
-            props: Properties::default(),
+            props: MultiValProperties::default(),
             gl_obj: Some(GLObject {
                 props: export_in,
                 shadow_map: shadow_map,
             }),
             cbs: Mutex::new(Vec::new()),
-            alloc: Allocation::new(texture, gl_mem_props.offset as usize, ptr::null_mut()),
+            alloc: alloc,
+            // GL 共享的对象不按外部句柄导入
+            imported: false,
+            acquired: AtomicBool::new(false),
+            d3d: None,
         };
 
         Ok(if rusticl_type == RusticlTypes::Buffer {
@@ -1131,22 +1554,24 @@ impl MemBase {
             })
             .into_cl()
         } else {
+            // 描述不经 validate_image_desc，行距与层距在这里按紧排布局补上，映射才有长度
+            let mut image_desc = cl_image_desc {
+                image_type: mem_type,
+                image_width: gl_mem_props.width as usize,
+                image_height: gl_mem_props.height as usize,
+                image_depth: gl_mem_props.depth as usize,
+                image_array_size: gl_mem_props.array_size as usize,
+                num_mip_levels: 0,
+                num_samples: 0,
+                ..Default::default()
+            };
+            image_desc.set_packed_pitches(gl_mem_props.pixel_size.into());
+
             Arc::new(Image {
                 base: base,
                 image_format: image_format,
                 pipe_format: pipe_format,
-                image_desc: cl_image_desc {
-                    image_type: mem_type,
-                    image_width: gl_mem_props.width as usize,
-                    image_height: gl_mem_props.height as usize,
-                    image_depth: gl_mem_props.depth as usize,
-                    image_array_size: gl_mem_props.array_size as usize,
-                    image_row_pitch: 0,
-                    image_slice_pitch: 0,
-                    num_mip_levels: 0,
-                    num_samples: 0,
-                    ..Default::default()
-                },
+                image_desc: image_desc,
                 image_elem_size: gl_mem_props.pixel_size,
                 maps: Mutex::new(TrackedPointers::new()),
             })
@@ -1688,7 +2113,7 @@ impl Image {
 
         // the result is linear without any gaps because it's a plain buffer.
         let dst_pitch = [bpp, bpp * region[0], bpp * region[0] * region[1]];
-        let mut dst_origin: CLVec<usize> = [dst_offset, 0, 0].into();
+        let dst_origin: CLVec<usize> = [dst_offset, 0, 0].into();
 
         // if the parent object of this image is a buffer, we can simply do a rect copy between
         // buffers here while taking the bpp into account.
@@ -1697,7 +2122,6 @@ impl Image {
 
             region[0] *= bpp;
             src_origin[0] *= bpp;
-            dst_origin[0] *= bpp;
 
             return buffer.copy_rect(
                 dst,
@@ -1731,7 +2155,8 @@ impl Image {
         )?;
 
         let src_pitch = [1, tx_src.row_pitch() as usize, tx_src.slice_pitch()];
-        let (offset, size) = CLVec::calc_offset_size(dst_origin, region, dst_pitch);
+        let offset = dst_offset;
+        let size = CLVec::calc_size(region, dst_pitch);
         let tx_dst = dst.tx(ctx, offset, size, RWFlags::WR)?;
 
         // Those pitch values cannot have 0 value in its coordinates
@@ -2180,9 +2605,10 @@ impl Image {
 
         // Some drivers won't do it themselves.
         if self.image_format.image_channel_order == CL_INTENSITY {
-            template.set_swizzle_g(pipe_swizzle::PIPE_SWIZZLE_X);
-            template.set_swizzle_b(pipe_swizzle::PIPE_SWIZZLE_X);
-            template.set_swizzle_a(pipe_swizzle::PIPE_SWIZZLE_X);
+            // pipe_swizzle 的常量在 MSVC 上是 i32、Linux 上是 u32，set_swizzle_* 收 u32。
+            template.set_swizzle_g(pipe_swizzle::PIPE_SWIZZLE_X as u32);
+            template.set_swizzle_b(pipe_swizzle::PIPE_SWIZZLE_X as u32);
+            template.set_swizzle_a(pipe_swizzle::PIPE_SWIZZLE_X as u32);
         }
 
         PipeSamplerView::new(ctx, res, &template).ok_or(CL_OUT_OF_HOST_MEMORY)
@@ -2249,7 +2675,9 @@ impl Sampler {
         filter_mode: u32,
         normalized_coords: u32,
     ) -> (cl_addressing_mode, cl_filter_mode, bool) {
-        let addr_mode = match addressing_mode {
+        // 入参是 u32，而枚举常量的底层类型随目标变（MSVC: i32，Itanium: u32），
+        // 所以按常量自己的 Type 落一次型再匹配，两边都能编。
+        let addr_mode = match addressing_mode as cl_sampler_addressing_mode::Type {
             cl_sampler_addressing_mode::SAMPLER_ADDRESSING_MODE_NONE => CL_ADDRESS_NONE,
             cl_sampler_addressing_mode::SAMPLER_ADDRESSING_MODE_CLAMP_TO_EDGE => {
                 CL_ADDRESS_CLAMP_TO_EDGE
@@ -2262,7 +2690,7 @@ impl Sampler {
             _ => panic!("unknown addressing_mode"),
         };
 
-        let filter = match filter_mode {
+        let filter = match filter_mode as cl_sampler_filter_mode::Type {
             cl_sampler_filter_mode::SAMPLER_FILTER_MODE_NEAREST => CL_FILTER_NEAREST,
             cl_sampler_filter_mode::SAMPLER_FILTER_MODE_LINEAR => CL_FILTER_LINEAR,
             _ => panic!("unknown filter_mode"),
@@ -2295,12 +2723,14 @@ impl Sampler {
             _ => panic!("unknown filter_mode"),
         };
 
-        res.set_min_img_filter(img_filter);
-        res.set_mag_img_filter(img_filter);
+        // pipe_tex_wrap / pipe_tex_filter 的常量在 MSVC 上是 i32、Linux 上是 u32，
+        // set_* 收的都是 u32，这里按 u32 落型。
+        res.set_min_img_filter(img_filter as u32);
+        res.set_mag_img_filter(img_filter as u32);
         res.set_unnormalized_coords((!normalized_coords).into());
-        res.set_wrap_r(wrap);
-        res.set_wrap_s(wrap);
-        res.set_wrap_t(wrap);
+        res.set_wrap_r(wrap as u32);
+        res.set_wrap_s(wrap as u32);
+        res.set_wrap_t(wrap as u32);
 
         res
     }

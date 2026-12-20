@@ -4,18 +4,55 @@
 #![allow(non_upper_case_globals)]
 
 use crate::api::event::create_and_queue;
+#[cfg(windows)]
+use crate::api::event::create_and_queue_with_fallback;
 use crate::api::icd::*;
 use crate::api::types::*;
 use crate::api::util::*;
 use crate::core::context::Context;
+#[cfg(windows)]
+use crate::core::d3d10;
+#[cfg(windows)]
+use crate::core::d3d11;
+#[cfg(windows)]
+use crate::core::d3d_share::{self, D3DShare};
+#[cfg(windows)]
+use crate::core::dx9;
 use crate::core::device::*;
 use crate::core::event::EventSig;
+#[cfg(windows)]
+use crate::core::event::Event;
 use crate::core::format::*;
 use crate::core::gl::*;
 use crate::core::memory::*;
 use crate::core::queue::*;
 
 use mesa_rust_gen::pipe_fd_type;
+// 外部内存导入的判定：句柄类型、对象个数与对象表、acquire 与 release 收哪些对象与哪个队列
+// 四个纯函数，拒绝码是它们回的；acquire 与 release 的错误码按拒绝码换
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_ext_mem_win32_acquire_error;
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_ext_mem_win32_check_handle_type;
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_ext_mem_win32_check_object_list;
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_ext_mem_win32_check_object;
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_ext_mem_win32_check_queue_device;
+#[cfg(windows)]
+use mesa_rust_gen::RUSTICL_EXT_MEM_WIN32_OK;
+// acquire 与 release 在应用线程上等什么：纯判定在 rusticl_d3d_wait.h（三种 D3D 互操作共用一份，
+// 主机单测 rusticl_d3d11_test.c、rusticl_d3d10_test.c 与 rusticl_dx9_test.c 覆盖）
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_d3d_entry_wait;
+#[cfg(windows)]
+use mesa_rust_gen::rusticl_d3d_wait_list_skip_reason;
+// 与 rusticl_d3d_wait.h 的 RUSTICL_D3D_ENTRY_WAIT_PRIOR_WORK 相同（那个头里的常量不经
+// bindgen 发出，两边各自写一份，主机单测对照这两个数）
+#[cfg(windows)]
+const ENTRY_WAIT_PRIOR_WORK: u32 = 1;
+use mesa_rust_util::properties::MultiValProperties;
 use mesa_rust_util::properties::Properties;
 use mesa_rust_util::ptr::*;
 use mesa_rust_util::static_assert;
@@ -25,6 +62,7 @@ use rusticl_proc_macros::cl_info_entrypoint;
 
 use std::cmp;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::os::raw::c_void;
 use std::ptr;
@@ -303,6 +341,64 @@ unsafe impl CLInfo<cl_mem_info> for cl_mem {
                 v.write_iter::<cl_mem_device_address_ext>(addresses)
             }
             CL_MEM_FLAGS => v.write::<cl_mem_flags>(mem.flags),
+            // cl_khr_d3d10_sharing：回建这个对象用的 ID3D10Resource。对象不是由
+            // clCreateFromD3D10* 建的时候返回 CL_INVALID_D3D10_RESOURCE_KHR；扩展不报时这一项
+            // 不是支持的查询项，返回 CL_INVALID_VALUE
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_MEM_D3D10_RESOURCE_KHR => {
+                let resource = d3d10_info_object(
+                    "clGetMemObjectInfo",
+                    "CL_MEM_D3D10_RESOURCE_KHR",
+                    mem,
+                    mem.d3d10_resource(),
+                )?;
+                v.write::<*mut c_void>(resource)
+            }
+            // cl_khr_d3d11_sharing：回建这个对象用的 ID3D11Resource。对象不是由
+            // clCreateFromD3D11* 建的时候返回 CL_INVALID_D3D11_RESOURCE_KHR；扩展不报时这一项
+            // 不是支持的查询项，返回 CL_INVALID_VALUE
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_MEM_D3D11_RESOURCE_KHR => {
+                let resource = d3d11_info_object(
+                    "clGetMemObjectInfo",
+                    "CL_MEM_D3D11_RESOURCE_KHR",
+                    mem,
+                    mem.d3d11_resource(),
+                )?;
+                v.write::<*mut c_void>(resource)
+            }
+            // cl_khr_dx9_media_sharing：回建这个对象时的媒体适配器类型与表面信息原样。
+            // 对象不是由 clCreateFromDX9MediaSurfaceKHR 建的、扩展不报时，两项都按
+            // CL_INVALID_DX9_MEDIA_SURFACE_KHR 或 CL_INVALID_VALUE 拒绝
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_MEM_DX9_MEDIA_ADAPTER_TYPE_KHR => {
+                let adapter_type = d3d9_info_object(
+                    "clGetMemObjectInfo",
+                    "CL_MEM_DX9_MEDIA_ADAPTER_TYPE_KHR",
+                    mem,
+                    mem.d3d9_adapter_type(),
+                )?;
+                v.write::<cl_dx9_media_adapter_type_khr>(adapter_type)
+            }
+            #[cfg(windows)]
+            CL_MEM_DX9_MEDIA_SURFACE_INFO_KHR => {
+                let surface_info = d3d9_info_object(
+                    "clGetMemObjectInfo",
+                    "CL_MEM_DX9_MEDIA_SURFACE_INFO_KHR",
+                    mem,
+                    mem.d3d9_surface_info(),
+                )?;
+                // cl_dx9_surface_info_khr 是两个指针字段（resource、shared_handle）的结构。
+                // CLInfoValue 给结构按两个 usize 写出参：布局与大小相同，param_value_size
+                // 按 16 字节判，应用拿到的就是建对象时交入的值
+                v.write::<[usize; 2]>([
+                    surface_info.resource as usize,
+                    surface_info.shared_handle as usize,
+                ])
+            }
             // TODO debugging feature
             CL_MEM_MAP_COUNT => v.write::<cl_uint>(0),
             CL_MEM_HOST_PTR => v.write::<*mut c_void>(mem.host_ptr()),
@@ -311,7 +407,7 @@ unsafe impl CLInfo<cl_mem_info> for cl_mem {
             } else {
                 0
             }),
-            CL_MEM_PROPERTIES => v.write::<&Properties<cl_mem_properties>>(&mem.props),
+            CL_MEM_PROPERTIES => v.write::<&MultiValProperties<cl_mem_properties>>(&mem.props),
             CL_MEM_REFERENCE_COUNT => v.write::<cl_uint>(if mem.is_buffer() {
                 Buffer::refcnt(*self)?
             } else {
@@ -325,6 +421,30 @@ unsafe impl CLInfo<cl_mem_info> for cl_mem {
             _ => Err(CL_INVALID_VALUE),
         }
     }
+}
+
+// 读 cl_mem_properties。CL_MEM_DEVICE_HANDLE_LIST_KHR 的值是列表（以
+// CL_MEM_DEVICE_HANDLE_LIST_END_KHR 结尾），所以按多值键读，与
+// clCreateSemaphoreWithPropertiesKHR 的 CL_SEMAPHORE_DEVICE_HANDLE_LIST_KHR 一样。
+fn parse_mem_properties(
+    properties: *const cl_mem_properties,
+) -> CLResult<MultiValProperties<cl_mem_properties>> {
+    let mut multi_val_keys: Vec<cl_mem_properties> = Vec::new();
+
+    // 只有 Windows 上有外部内存的导入，设备列表才是列表值
+    #[cfg(windows)]
+    multi_val_keys.push(CL_MEM_DEVICE_HANDLE_LIST_KHR.into());
+
+    // CL_INVALID_PROPERTY [...] if the same property name is specified more than once.
+    unsafe { MultiValProperties::new(properties, &multi_val_keys) }.ok_or(CL_INVALID_PROPERTY)
+}
+
+// 属性表里带句柄类型键就说明这次是导入：对象的内容来自外部，不再建分配
+#[cfg(windows)]
+fn imports_external_handle(props: &MultiValProperties<cl_mem_properties>) -> bool {
+    props
+        .get(CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR.into())
+        .is_some()
 }
 
 #[cl_entrypoint(clCreateBufferWithProperties)]
@@ -366,13 +486,13 @@ fn create_buffer_with_properties(
     }
 
     // CL_INVALID_PROPERTY [...] if the same property name is specified more than once.
-    let props = unsafe { Properties::new(properties) }.ok_or(CL_INVALID_PROPERTY)?;
+    let props = parse_mem_properties(properties)?;
 
     // CL_INVALID_PROPERTY if a property name in properties is not a supported property name, if
     // the value specified for a supported property name is not valid, or if the same property name
     // is specified more than once.
-    for (&key, _) in props.iter() {
-        match key as u32 {
+    for (key, vals) in props.iter() {
+        match u32::try_from(key).or(Err(CL_INVALID_PROPERTY))? {
             CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT => {
                 // CL_INVALID_OPERATION If properties includes CL_MEM_DEVICE_PRIVATE_ADDRESS_EXT and
                 // there are no devices in the context that support the cl_ext_buffer_device_address
@@ -381,8 +501,62 @@ fn create_buffer_with_properties(
                     return Err(CL_INVALID_OPERATION);
                 }
             }
+            // 设备列表：设备必须有效、在上下文里、不重复，由导入的判定核
+            #[cfg(windows)]
+            CL_MEM_DEVICE_HANDLE_LIST_KHR => {
+                if vals.is_empty() {
+                    ext_mem_reject(
+                        "clCreateBufferWithProperties",
+                        "CL_MEM_DEVICE_HANDLE_LIST_KHR",
+                        0,
+                        "device list is empty",
+                    );
+                    return Err(CL_INVALID_DEVICE);
+                }
+            }
+            // 句柄类型做键：值是一个 NT 句柄
+            #[cfg(windows)]
+            CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR => {
+                if vals.len() != 1 {
+                    ext_mem_reject(
+                        "clCreateBufferWithProperties",
+                        "handle count",
+                        vals.len() as i64,
+                        "the handle type property takes exactly one handle",
+                    );
+                    return Err(CL_INVALID_VALUE);
+                }
+            }
+            // 其它外部内存句柄类型：旧式全局句柄 0x2062、按名字打开 0x2069、fd 0x2060 与
+            // dma-buf 0x2067 都不做导入。判定核只收 NT 句柄，这里把它的原因写出去再回错
+            #[cfg(windows)]
+            CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_NAME_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR => {
+                let status = unsafe { rusticl_ext_mem_win32_check_handle_type(key) };
+                ext_mem_reject(
+                    "clCreateBufferWithProperties",
+                    "handle type",
+                    key as i64,
+                    ext_mem_status_name(status),
+                );
+                return Err(CL_INVALID_PROPERTY);
+            }
             _ => return Err(CL_INVALID_PROPERTY),
         }
+    }
+
+    // 导入的对象不接主机指针：外部分配的行由应用从外部句柄已经定好了
+    #[cfg(windows)]
+    if !host_ptr.is_null() && imports_external_handle(&props) {
+        ext_mem_reject(
+            "clCreateBufferWithProperties",
+            "host_ptr",
+            host_ptr as i64,
+            "host pointer is given for an imported allocation",
+        );
+        return Err(CL_INVALID_VALUE);
     }
 
     Ok(MemBase::new_buffer(c, flags, size, host_ptr, props)?.into_cl())
@@ -444,10 +618,19 @@ fn create_sub_buffer(
         _ => return Err(CL_INVALID_VALUE),
     };
 
-    Ok(MemBase::new_sub_buffer(b, flags, offset, size).into_cl())
+    // CL_MISALIGNED_SUB_BUFFER_OFFSET if there are no devices in context associated with buffer for
+    // which offset is aligned to CL_DEVICE_MEM_BASE_ADDR_ALIGN.
+    let is_aligned_for_any_dev = b
+        .context
+        .devs
+        .iter()
+        .any(|&dev| offset % dev.mem_base_addr_align_bytes() == 0);
 
-    // TODO
-    // CL_MISALIGNED_SUB_BUFFER_OFFSET if there are no devices in context associated with buffer for which the origin field of the cl_buffer_region structure passed in buffer_create_info is aligned to the CL_DEVICE_MEM_BASE_ADDR_ALIGN value.
+    if !is_aligned_for_any_dev {
+        return Err(CL_MISALIGNED_SUB_BUFFER_OFFSET);
+    }
+
+    Ok(MemBase::new_sub_buffer(b, flags, offset, size).into_cl())
 }
 
 #[cl_entrypoint(clSetMemObjectDestructorCallback)]
@@ -833,12 +1016,52 @@ unsafe impl CLInfo<cl_image_info> for cl_mem {
             CL_IMAGE_NUM_MIP_LEVELS => v.write::<cl_uint>(mem.image_desc.num_mip_levels),
             CL_IMAGE_NUM_SAMPLES => v.write::<cl_uint>(mem.image_desc.num_samples),
             CL_IMAGE_ROW_PITCH => v.write::<usize>(mem.image_desc.image_row_pitch),
-            CL_IMAGE_SLICE_PITCH => v.write::<usize>(if mem.image_desc.dims() == 1 {
-                0
-            } else {
-                mem.image_desc.image_slice_pitch
+            CL_IMAGE_SLICE_PITCH => v.write::<usize>(match mem.image_desc.image_type {
+                // For a 1D image, 1D image buffer and 2D image object return 0.
+                CL_MEM_OBJECT_IMAGE1D | CL_MEM_OBJECT_IMAGE1D_BUFFER | CL_MEM_OBJECT_IMAGE2D => 0,
+                _ => mem.image_desc.image_slice_pitch,
             }),
             CL_IMAGE_WIDTH => v.write::<usize>(mem.image_desc.image_width),
+            // cl_khr_d3d10_sharing：回建这个对象时给的子资源号。对象不是由
+            // clCreateFromD3D10Texture2DKHR/3DKHR 建的、扩展不报时，与 CL_MEM_D3D10_RESOURCE_KHR
+            // 同一规则
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_IMAGE_D3D10_SUBRESOURCE_KHR => {
+                let subresource = d3d10_info_object(
+                    "clGetImageInfo",
+                    "CL_IMAGE_D3D10_SUBRESOURCE_KHR",
+                    mem,
+                    mem.d3d10_subresource(),
+                )?;
+                v.write::<cl_uint>(subresource)
+            }
+            // cl_khr_d3d11_sharing：回建这个对象时给的子资源号。对象不是由
+            // clCreateFromD3D11Texture2DKHR/3DKHR 建的、扩展不报时，与 CL_MEM_D3D11_RESOURCE_KHR
+            // 同一规则
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_IMAGE_D3D11_SUBRESOURCE_KHR => {
+                let subresource = d3d11_info_object(
+                    "clGetImageInfo",
+                    "CL_IMAGE_D3D11_SUBRESOURCE_KHR",
+                    mem,
+                    mem.d3d11_subresource(),
+                )?;
+                v.write::<cl_uint>(subresource)
+            }
+            // cl_khr_dx9_media_sharing：回建这个对象时给的平面号
+            // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+            #[cfg(windows)]
+            CL_IMAGE_DX9_MEDIA_PLANE_KHR => {
+                let plane = d3d9_info_object(
+                    "clGetImageInfo",
+                    "CL_IMAGE_DX9_MEDIA_PLANE_KHR",
+                    mem,
+                    mem.d3d9_plane(),
+                )?;
+                v.write::<cl_uint>(plane)
+            }
             _ => Err(CL_INVALID_VALUE),
         }
     }
@@ -861,6 +1084,12 @@ fn create_image_with_properties(
         .iter()
         .find(|d| d.caps.has_images)
         .ok_or(CL_INVALID_OPERATION)?;
+
+    // 外部内存判行距用的应用原值：validate_image_desc 在 host_ptr 为空时会把行距与层距
+    // 按宽高补齐，补过的值再判会把"应用传 0"误判成"应用带了行距"，所以在这里先取出
+    let ext_app_pitch = unsafe { image_desc.as_ref() }
+        .map(|d| (d.image_row_pitch, d.image_slice_pitch))
+        .unwrap_or((0, 0));
 
     let (format, elem_size) = validate_image_format(image_format)?;
     let (desc, parent) =
@@ -896,17 +1125,85 @@ fn create_image_with_properties(
         .ok_or(CL_IMAGE_FORMAT_NOT_SUPPORTED)?;
 
     // CL_INVALID_PROPERTY [...] if the same property name is specified more than once.
-    let props = unsafe { Properties::new(properties) }.ok_or(CL_INVALID_PROPERTY)?;
+    let props = parse_mem_properties(properties)?;
 
     // CL_INVALID_PROPERTY if a property name in properties is not a supported property name, if
     // the value specified for a supported property name is not valid, or if the same property name
     // is specified more than once.
-    if !props.is_empty() {
-        // we don't support any properties
-        return Err(CL_INVALID_PROPERTY);
+    for (key, vals) in props.iter() {
+        match u32::try_from(key).or(Err(CL_INVALID_PROPERTY))? {
+            // 设备列表：设备由导入的判定核，这里只要求不是空的
+            #[cfg(windows)]
+            CL_MEM_DEVICE_HANDLE_LIST_KHR => {
+                if vals.is_empty() {
+                    ext_mem_reject(
+                        "clCreateImageWithProperties",
+                        "CL_MEM_DEVICE_HANDLE_LIST_KHR",
+                        0,
+                        "device list is empty",
+                    );
+                    return Err(CL_INVALID_DEVICE);
+                }
+            }
+            // 句柄类型做键：值是一个 NT 句柄
+            #[cfg(windows)]
+            CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR => {
+                if vals.len() != 1 {
+                    ext_mem_reject(
+                        "clCreateImageWithProperties",
+                        "handle count",
+                        vals.len() as i64,
+                        "the handle type property takes exactly one handle",
+                    );
+                    return Err(CL_INVALID_VALUE);
+                }
+            }
+            // 其它外部内存句柄类型：同样不做导入，原因由判定核给
+            #[cfg(windows)]
+            CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_NAME_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_FD_KHR
+            | CL_EXTERNAL_MEMORY_HANDLE_DMA_BUF_KHR => {
+                let status = unsafe { rusticl_ext_mem_win32_check_handle_type(key) };
+                ext_mem_reject(
+                    "clCreateImageWithProperties",
+                    "handle type",
+                    key as i64,
+                    ext_mem_status_name(status),
+                );
+                return Err(CL_INVALID_PROPERTY);
+            }
+            // we don't support any other properties
+            _ => return Err(CL_INVALID_PROPERTY),
+        }
     }
 
-    Ok(MemBase::new_image(c, parent, flags, format, desc, elem_size, host_ptr, props)?.into_cl())
+    // 导入的对象不接主机指针：纹理的布局由外部句柄那一侧定
+    #[cfg(windows)]
+    if !host_ptr.is_null() && imports_external_handle(&props) {
+        ext_mem_reject(
+            "clCreateImageWithProperties",
+            "host_ptr",
+            host_ptr as i64,
+            "host pointer is given for an imported allocation",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    Ok(MemBase::new_image(
+        c,
+        parent,
+        flags,
+        format,
+        desc,
+        elem_size,
+        host_ptr,
+        props,
+        None,
+        ext_app_pitch,
+        0,
+    )?
+    .into_cl())
 }
 
 #[cl_entrypoint(clCreateImage)]
@@ -971,6 +1268,2281 @@ fn create_image_3d(
     };
 
     create_image(context, flags, image_format, &image_desc, host_ptr)
+}
+
+// ---- cl_khr_d3d11_sharing：由 D3D11 的资源建内存对象 -------------------------
+//
+// 三个入口只在 Windows 上、扩展报出时（RUSTICL_FEATURES=d3d11=0 关）经
+// clGetExtensionFunctionAddress 给出（见 api/icd.rs）。规范要求收任意不带共享标志的缓冲、
+// 二维纹理（任意 mip 与 array 子资源）与三维纹理（任意 mip），只许拒绝 IMMUTABLE、带多重采样的
+// 二维纹理、表外格式或设备不支持的 CL 格式、重复建对象与设备不对
+// [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]。
+// 按资源选路（rusticl_d3d11.h 的"资源走哪条路"一节）：
+//   - 零拷贝：带 NT 共享标志的单子资源二维纹理，取 NT 共享句柄后走外部内存的导入路径，与
+//     clCreateImageWithProperties 带 CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR 相同（原有做法）。
+//   - GPU 影子（缺省，RUSTICL_D3D11_GPU_SHADOW=0 时关）：零拷贝打不开的二维纹理建一张 NT 共享的单子
+//     资源影子纹理，按同一条导入路径导入；无法创建或导入失败时退到 CPU 暂存。
+//   - CPU 暂存：缓冲、三维纹理，以及关掉 GPU 影子或影子无法创建/导入失败的二维纹理。CL 对象是普通的缓冲或图像。
+// 拷贝在 acquire 与 release 里做，见下一节。
+
+// 三个建对象入口的 flags 检查：与导入的外部内存同一套规则（不收主机指针类标志、读写权限
+// 至多一个）。不通过时写一行原因，取值为 flags 的原值
+#[cfg(windows)]
+fn d3d11_validate_flags(object: &str, flags: cl_mem_flags) -> CLResult<()> {
+    validate_mem_flags_create(flags, MemFlagValidationType::Imported).inspect_err(|_| {
+        ext_mem_reject(
+            object,
+            "flags",
+            flags as i64,
+            "flags are not valid for a memory object created from a D3D11 resource",
+        )
+    })
+}
+
+// CL_MEM_D3D11_RESOURCE_KHR 与 CL_IMAGE_D3D11_SUBRESOURCE_KHR 两项查询共用：扩展不报时这两项
+// 不是支持的查询项，返回 CL_INVALID_VALUE；对象不是由 clCreateFromD3D11* 建的，回
+// CL_INVALID_D3D11_RESOURCE_KHR。两种拒绝都写对象、查询项与原因
+#[cfg(windows)]
+fn d3d11_info_object<T>(
+    object: &str,
+    param: &str,
+    mem: &MemBase,
+    value: Option<T>,
+) -> CLResult<T> {
+    if !crate::core::platform::Platform::features().d3d11 {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "cl_khr_d3d11_sharing is not enabled (RUSTICL_FEATURES=d3d11=0 turns it off)",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    value.ok_or_else(|| {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "memory object was not created from a D3D11 resource",
+        );
+        CL_INVALID_D3D11_RESOURCE_KHR
+    })
+}
+
+// 三个建对象入口共用：上下文没带 D3D11 设备时，资源不可能来自"建上下文用的那台 D3D11
+// 设备"，按 CL_INVALID_D3D11_RESOURCE_KHR 拒绝并写原因
+#[cfg(windows)]
+fn d3d11_context_device(object: &str, c: &Context) -> CLResult<()> {
+    if c.d3d11_device.is_some() {
+        return Ok(());
+    }
+
+    ext_mem_reject(
+        object,
+        "CL_CONTEXT_D3D11_DEVICE_KHR",
+        0,
+        "the context was not created with a D3D11 device, so the resource is not from its D3D11 device",
+    );
+    Err(CL_INVALID_D3D11_RESOURCE_KHR)
+}
+
+// 设备要支持这个 OpenCL 图像格式（按图像类型）。new_image 里 to_pipe_format 返回 None 会直接
+// 中止，所以先在设备报的格式表里筛一遍。不支持时与表外格式同一错误码
+// CL_INVALID_IMAGE_FORMAT_DESCRIPTOR
+// [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+#[cfg(windows)]
+fn d3d11_check_image_format(
+    object: &str,
+    c: &Context,
+    flags: cl_mem_flags,
+    format: &cl_image_format,
+    image_type: cl_mem_object_type,
+) -> CLResult<u8> {
+    let filtered_flags = filter_image_access_flags(flags);
+    let supported = c
+        .devs
+        .iter()
+        .filter_map(|d| d.formats.get(format))
+        .filter_map(|f| f.get(&image_type))
+        .any(|f| *f & filtered_flags == filtered_flags);
+    if !supported {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_order as i64,
+            "no device in the context supports the OpenCL image format of this DXGI format",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    }
+
+    format.pixel_size().ok_or_else(|| {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_data_type as i64,
+            "OpenCL image format has no pixel size",
+        );
+        CL_INVALID_IMAGE_FORMAT_DESCRIPTOR
+    })
+}
+
+// 零拷贝与 GPU 影子共用：NT 句柄按外部内存的属性表交给导入路径，建线性二维图像。宽高取自
+// 子资源。资源在设备上的行距与大小由 gallium 打开分配时从建侧的私有数据取，映射与读写时经
+// texture_map 的传输对象生效。desc 里的行距与层距是主机一侧的紧排布局（映射返回给应用的行距、
+// 影子缓冲的大小），不经 validate_image_desc，所以在这里补上
+#[cfg(windows)]
+fn d3d11_import_image(
+    c: Arc<Context>,
+    flags: cl_mem_flags,
+    format: &cl_image_format,
+    geom: &d3d11::SubresourceGeom,
+    elem_size: u8,
+    handle: &d3d11::SharedHandle,
+    d3d_mem: D3DShare,
+) -> CLResult<Arc<Image>> {
+    let mut raw_props: [cl_mem_properties; 3] = [
+        CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KHR as cl_mem_properties,
+        handle.get() as cl_mem_properties,
+        0,
+    ];
+    let props = parse_mem_properties(raw_props.as_mut_ptr())?;
+
+    let mut image_desc = cl_image_desc {
+        image_type: CL_MEM_OBJECT_IMAGE2D,
+        image_width: geom.width as usize,
+        image_height: geom.height as usize,
+        ..Default::default()
+    };
+    image_desc.set_packed_pitches(elem_size.into());
+    // 外部内存的形状判定要的是"应用给的行距与层距"：这条入口的应用不给，按 0 判
+    let ext_app_pitch = (0, 0);
+
+    MemBase::new_image(
+        c,
+        None,
+        flags,
+        format,
+        image_desc,
+        elem_size,
+        ptr::null_mut(),
+        props,
+        Some(d3d_mem),
+        ext_app_pitch,
+        0,
+    )
+}
+
+// CPU 暂存：普通的 rusticl 缓冲或图像（二维或三维，子资源的宽高深），挂上 STAGING 一侧
+#[cfg(windows)]
+fn d3d11_cpu_object(
+    object: &str,
+    c: Arc<Context>,
+    flags: cl_mem_flags,
+    resource: *mut c_void,
+    subresource: cl_uint,
+    info: &d3d11::ResourceInfo,
+    geom: &d3d11::SubresourceGeom,
+    image: Option<(cl_image_format, u8)>,
+    mut d3d_mem: D3DShare,
+) -> CLResult<cl_mem> {
+    let Some(device) = c.d3d11_device.as_ref() else {
+        return Err(CL_INVALID_D3D11_RESOURCE_KHR);
+    };
+    let pixel = image.map_or(1, |(_, elem_size)| elem_size as usize);
+    let shadow = d3d11::Shadow::cpu(
+        object,
+        device,
+        resource,
+        subresource,
+        info,
+        geom,
+        pixel,
+        flags,
+    )?;
+    d3d_mem.set_d3d11_shadow(Arc::new(shadow));
+
+    match image {
+        None => Ok(MemBase::new_buffer_d3d(
+            c,
+            flags,
+            geom.width as usize,
+            ptr::null_mut(),
+            MultiValProperties::default(),
+            Some(d3d_mem),
+        )?
+        .into_cl()),
+        Some((format, elem_size)) => {
+            let three_d = info.dimension == d3d11::DIMENSION_TEXTURE3D;
+            let mut image_desc = cl_image_desc {
+                image_type: if three_d {
+                    CL_MEM_OBJECT_IMAGE3D
+                } else {
+                    CL_MEM_OBJECT_IMAGE2D
+                },
+                image_width: geom.width as usize,
+                image_height: geom.height as usize,
+                image_depth: if three_d { geom.depth as usize } else { 0 },
+                ..Default::default()
+            };
+            image_desc.set_packed_pitches(elem_size.into());
+            Ok(MemBase::new_image(
+                c,
+                None,
+                flags,
+                &format,
+                image_desc,
+                elem_size,
+                ptr::null_mut(),
+                MultiValProperties::default(),
+                Some(d3d_mem),
+                (0, 0),
+                0,
+            )?
+            .into_cl())
+        }
+    }
+}
+
+// 同一张资源的同一个子资源已建过对象时返回 CL_INVALID_D3D11_RESOURCE_KHR，不限于本上下文
+// [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]；
+// CTS 的 d3d11 用例在同一上下文里对同一子资源建第二次，期望的也是这个码
+// [参考: OpenCL-CTS 的 d3d11/misc.cpp]。
+// 登记放在取共享句柄、建影子与暂存之前，第二次建不再另建一份；之后哪一步失败，登记与资源
+// 引用随 D3DShare 一起去掉
+#[cfg(windows)]
+fn d3d11_register(object: &str, resource: *mut c_void, subresource: cl_uint) -> CLResult<D3DShare> {
+    D3DShare::from_d3d11(resource as usize, subresource).ok_or_else(|| {
+        let reason = "an OpenCL memory object was already created from this subresource";
+        ext_mem_reject(object, "d3d11_resource", resource as i64, reason);
+        ext_mem_reject(object, "subresource", subresource as i64, reason);
+        CL_INVALID_D3D11_RESOURCE_KHR
+    })
+}
+
+// 三个建对象入口共用。entry 是 d3d11::ENTRY_*；缓冲的子资源号恒为 0
+#[cfg(windows)]
+fn create_from_d3d11(
+    object: &'static str,
+    context: cl_context,
+    mut flags: cl_mem_flags,
+    resource: *mut c_void,
+    subresource: cl_uint,
+    entry: u32,
+) -> CLResult<cl_mem> {
+    d3d11::feature_gate(object)?;
+    let c = Context::arc_from_raw(context)?;
+    let is_image = entry != d3d11::ENTRY_BUFFER;
+
+    // 上下文要按 CL_CONTEXT_D3D11_DEVICE_KHR 建。规范把"上下文不是按建资源的那台 D3D11
+    // 设备建的"归到 CL_INVALID_D3D11_RESOURCE_KHR，CL_INVALID_CONTEXT 只用于上下文本身无效
+    // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]；
+    // 没带 D3D11 设备的上下文同属这一条。放在资源检查之前，这样同一张已导入的资源不会先被
+    // 资源检查或共享句柄那几步碰到
+    d3d11_context_device(object, &c)?;
+
+    // CL_INVALID_OPERATION if there are no devices in context that support images
+    if is_image && c.devs.iter().all(|d| !d.caps.has_images) {
+        ext_mem_reject(
+            object,
+            "devices",
+            0,
+            "no device in the context supports images (caps.has_images)",
+        );
+        return Err(CL_INVALID_OPERATION);
+    }
+
+    // 资源描述：维度、用法、MiscFlags、DXGI 格式与形状。空指针与非 D3D11 资源在这一步拒绝
+    let info = d3d11::resource_desc(object, resource)?;
+
+    // 维度要与入口相符。维度先判，下面的子资源上限按这种资源算
+    d3d11::check_dimension(object, entry, info.dimension)?;
+    // 子资源号不是有效下标时返回 CL_INVALID_VALUE。缓冲没有子资源号
+    if is_image {
+        d3d11::check_subresource(object, subresource, &info)?;
+    }
+    // 资源要由上下文的 D3D11 设备建。上面已判过上下文带设备
+    if let Some(device) = &c.d3d11_device {
+        d3d11::check_resource_device(object, resource, device)?;
+    }
+    // 规范只拒 IMMUTABLE 与多重采样；共享标志、mip 与 array 层数不判
+    d3d11::check_usage(object, info.usage)?;
+    d3d11::check_samples(object, info.sample_count)?;
+
+    // 格式按对照表换，表外的拒绝。日志写 DXGI_FORMAT 的数值
+    let format = if is_image {
+        Some(d3d11::cl_format(object, info.dxgi_format)?)
+    } else {
+        None
+    };
+
+    // CL_INVALID_VALUE if values specified in flags are not valid。0 与读写同义
+    if flags == 0 {
+        flags = CL_MEM_READ_WRITE.into();
+    }
+    // 不收带主机指针的三个标志：存储由资源或本实现建，不归应用
+    d3d11_validate_flags(object, flags)?;
+
+    let image_type = if entry == d3d11::ENTRY_TEXTURE3D {
+        CL_MEM_OBJECT_IMAGE3D
+    } else {
+        CL_MEM_OBJECT_IMAGE2D
+    };
+    let image = match &format {
+        Some(format) => Some((
+            *format,
+            d3d11_check_image_format(object, &c, flags, format, image_type)?,
+        )),
+        None => None,
+    };
+
+    let sub = if is_image { subresource } else { 0 };
+    let geom = d3d11::decode_subresource(object, &info, sub)?;
+    let d3d_mem = d3d11_register(object, resource, sub)?;
+    let (route, why) = d3d11::route(&info);
+
+    match route {
+        d3d11::Route::ZeroCopy => {
+            let (format, elem_size) = image.ok_or(CL_INVALID_D3D11_RESOURCE_KHR)?;
+            // 取共享句柄。失败时日志里带 HRESULT
+            let handle = d3d11::shared_handle(object, resource)?;
+            let mem = d3d11_import_image(c, flags, &format, &geom, elem_size, &handle, d3d_mem)?;
+            d3d11::log_route(object, route, why);
+            Ok(mem.into_cl())
+        }
+        d3d11::Route::GpuShadow => {
+            let (format, elem_size) = image.ok_or(CL_INVALID_D3D11_RESOURCE_KHR)?;
+            let device = c
+                .d3d11_device
+                .as_ref()
+                .ok_or(CL_INVALID_D3D11_RESOURCE_KHR)?;
+            // 影子无法创建（运行时拒了格式，例如 D3D11.1 扩展共享表里没有的 RG 双通道格式）或
+            // 导入失败时退到 CPU 暂存：慢，但结果对
+            let fallback = match d3d11::Shadow::gpu(
+                device,
+                resource,
+                subresource,
+                &info,
+                &geom,
+                elem_size as usize,
+                flags,
+            ) {
+                Ok((shadow, handle)) => {
+                    let mut d3d_mem = d3d_mem;
+                    d3d_mem.set_d3d11_shadow(Arc::new(shadow));
+                    match d3d11_import_image(c.clone(), flags, &format, &geom, elem_size, &handle, d3d_mem) {
+                        Ok(mem) => {
+                            d3d11::log_route(object, route, why);
+                            return Ok(mem.into_cl());
+                        }
+                        // 导入失败时 d3d_mem 已随失败的对象放掉，登记也去掉了，退回时重登记
+                        Err(err) => format!(
+                            "falling back from the gpu shadow: CL import of the shadow texture failed with {err}, DXGI format {}",
+                            info.dxgi_format
+                        ),
+                    }
+                }
+                Err((reason, hresult)) => {
+                    drop(d3d_mem);
+                    format!(
+                        "falling back from the gpu shadow: {reason} (hresult=0x{hresult:08x}), DXGI format {}",
+                        info.dxgi_format
+                    )
+                }
+            };
+            let d3d_mem = d3d11_register(object, resource, sub)?;
+            let mem = d3d11_cpu_object(
+                object, c, flags, resource, sub, &info, &geom, image, d3d_mem,
+            )?;
+            d3d11::log_route(object, d3d11::Route::CpuStaging, &fallback);
+            Ok(mem)
+        }
+        d3d11::Route::CpuStaging => {
+            let mem = d3d11_cpu_object(
+                object, c, flags, resource, sub, &info, &geom, image, d3d_mem,
+            )?;
+            d3d11::log_route(object, route, why);
+            Ok(mem)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D11Texture2DKHR)]
+fn create_from_d3d11_texture_2d(
+    context: cl_context,
+    flags: cl_mem_flags,
+    resource: *mut ID3D11Texture2D,
+    subresource: cl_uint,
+) -> CLResult<cl_mem> {
+    // 入口的参数类型照 cl_d3d11.h 写，分派表按它核对签名；判定函数都按 COM 对象指针收
+    create_from_d3d11(
+        "clCreateFromD3D11Texture2DKHR",
+        context,
+        flags,
+        resource.cast::<c_void>(),
+        subresource,
+        d3d11::ENTRY_TEXTURE2D,
+    )
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D11BufferKHR)]
+fn create_from_d3d11_buffer(
+    context: cl_context,
+    flags: cl_mem_flags,
+    resource: *mut ID3D11Buffer,
+) -> CLResult<cl_mem> {
+    create_from_d3d11(
+        "clCreateFromD3D11BufferKHR",
+        context,
+        flags,
+        resource.cast::<c_void>(),
+        0,
+        d3d11::ENTRY_BUFFER,
+    )
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D11Texture3DKHR)]
+fn create_from_d3d11_texture_3d(
+    context: cl_context,
+    flags: cl_mem_flags,
+    resource: *mut ID3D11Texture3D,
+    subresource: cl_uint,
+) -> CLResult<cl_mem> {
+    create_from_d3d11(
+        "clCreateFromD3D11Texture3DKHR",
+        context,
+        flags,
+        resource.cast::<c_void>(),
+        subresource,
+        d3d11::ENTRY_TEXTURE3D,
+    )
+}
+
+// ---- cl_khr_d3d11_sharing：acquire 与 release -------------------------------------
+//
+// 两个入口的要求相同：个数与对象表一致、对象有效、上下文按 D3D11 设备建、同上下文、按 D3D11
+// 的共享纹理建的对象，且记账对得上（重复 acquire 与未 acquire 就 release 在 cl_d3d11.h 里各有
+// 一个专用错误码）。0 个对象且对象表为空时不做任何事、回成功
+// [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]。
+// 同步按上下文选定的那条路做，见 core/d3d11.rs 的 SyncPath。
+
+// D3D11 与外部内存两组 acquire、release 共用：个数与对象表要一致（rusticl_ext_mem_win32.h 的
+// rusticl_ext_mem_win32_check_object_list），不一致返回 CL_INVALID_VALUE；表里的对象都要有效，
+// 否则返回 CL_INVALID_MEM_OBJECT。0 个且表为空时回空表，由调用方只排一条空命令
+#[cfg(windows)]
+fn interop_object_vec(
+    object: &str,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+) -> CLResult<Vec<Mem>> {
+    // SAFETY: 纯函数，只看一个整数与一个布尔
+    let status = unsafe {
+        rusticl_ext_mem_win32_check_object_list(num_objects.into(), mem_objects.is_null().into())
+    };
+    if status != RUSTICL_EXT_MEM_WIN32_OK {
+        ext_mem_reject(
+            object,
+            "num_objects",
+            num_objects as i64,
+            ext_mem_status_name(status),
+        );
+        // SAFETY: 纯函数，只看一个整数
+        return Err(unsafe { rusticl_ext_mem_win32_acquire_error(status) });
+    }
+
+    match MemBase::arcs_from_arr(mem_objects, num_objects) {
+        Ok(objs) => Ok(objs),
+        Err(err) => {
+            ext_mem_reject(
+                object,
+                "mem_objects",
+                mem_objects as usize as i64,
+                "the memory object array holds a value which is not a memory object",
+            );
+            Err(err)
+        }
+    }
+}
+
+// 上下文、同一上下文与记账：两个入口共用
+#[cfg(windows)]
+fn check_d3d11_objects(
+    q: &Arc<Queue>,
+    object: &str,
+    objs: &[Mem],
+    acquire: bool,
+) -> CLResult<()> {
+    // 队列的上下文不是按 D3D11 设备建的：CL_INVALID_CONTEXT
+    // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]。
+    // 先于对象检查：这样的上下文里没有 D3D11 对象，再判对象只会得到不指向原因的
+    // CL_INVALID_MEM_OBJECT
+    if q.context.d3d11_device.is_none() {
+        ext_mem_reject(
+            object,
+            "CL_CONTEXT_D3D11_DEVICE_KHR",
+            0,
+            "the context of the command queue was not created with a D3D11 device",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    // 对象与队列不在同一个上下文：规范的错误表没有这一条，照 OpenCL 对象与队列上下文不符时
+    // 的通常做法返回 CL_INVALID_CONTEXT
+    if let Some(obj) = objs
+        .iter()
+        .find(|obj| !Arc::ptr_eq(&obj.context, &q.context))
+    {
+        ext_mem_reject(
+            object,
+            "memory object",
+            &**obj as *const MemBase as usize as i64,
+            "memory object is not from the context of the command queue",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    // 记账：同一个对象不能在表里出现两次，acquire 与 release 要轮着来
+    let mut seen = HashSet::new();
+    for obj in objs {
+        let duplicate = !seen.insert(&**obj as *const MemBase as usize);
+        d3d11::check_state(object, obj, duplicate, acquire)?;
+    }
+
+    Ok(())
+}
+
+// acquire 与 release 成功入队后的一行：首个对象、对象数、同步路径与结果。上板按这一行
+// 判读取得与释放；拒绝不写成功行，原因另有拒绝日志。对象一栏与拒绝行同一取法
+#[cfg(windows)]
+fn log_interop_result(object: &str, objs: &[Mem], path: d3d11::SyncPath) {
+    eprintln!(
+        "rusticl: cl_khr_d3d11_sharing: {}: memory object = {} count = {} sync path = {} result = CL_SUCCESS",
+        object,
+        &*objs[0] as *const MemBase as usize,
+        objs.len(),
+        path.name(),
+    );
+}
+
+// GL 的 acquire 与 release 成功入队后的一行：扩展名换成 cl_khr_gl_sharing，同步路径是
+// `gl sync`（导出得到 GLsync 并在应用线程上等完）或 `none`（没有当前上下文，或 release）。
+#[cfg(windows)]
+fn log_interop_result_gl(object: &str, first: Option<usize>, count: usize, waited_gl_sync: bool) {
+    let Some(first) = first else {
+        return;
+    };
+    eprintln!(
+        "rusticl: cl_khr_gl_sharing: {}: memory object = {} count = {} sync path = {} result = CL_SUCCESS",
+        object,
+        first,
+        count,
+        if waited_gl_sync { "gl sync" } else { "none" },
+    );
+}
+
+// 拷贝式对象（GPU 影子与 CPU 暂存）：对象表里挂着拷贝状态的那些，连同 CL 一侧的对象。零拷贝
+// 的对象不在里面
+#[cfg(windows)]
+fn d3d11_shadows(objs: &[Mem]) -> Vec<(d3d11::ClObject, Arc<d3d11::Shadow>)> {
+    objs.iter()
+        .filter_map(|obj| {
+            obj.d3d11_shadow()
+                .map(|shadow| (d3d11::ClObject::of(obj), shadow.clone()))
+        })
+        .collect()
+}
+
+// 只留 CPU 暂存的那些：它们的 CL 一侧读写排在 acquire 或 release 这条命令里
+#[cfg(windows)]
+fn d3d11_cpu_shadows(
+    shadows: &[(d3d11::ClObject, Arc<d3d11::Shadow>)],
+) -> Vec<(d3d11::ClObject, Arc<d3d11::Shadow>)> {
+    shadows
+        .iter()
+        .filter(|(_, shadow)| shadow.route() == d3d11::Route::CpuStaging)
+        .cloned()
+        .collect()
+}
+
+// 在一把 InteropLock 里把表里的对象依次拷入（acquire）
+#[cfg(windows)]
+fn d3d11_copy_in_all(
+    lock: &d3d11::InteropLock,
+    object: &str,
+    shadows: &[(d3d11::ClObject, Arc<d3d11::Shadow>)],
+) -> CLResult<()> {
+    for (_, shadow) in shadows {
+        lock.copy_in(object, shadow)?;
+    }
+    Ok(())
+}
+
+// 在一把 InteropLock 里把表里的对象依次拷回（release）。prior_work_done 是入口这次等本队列
+// 此前提交的工作等到没有、成功没有：GPU 影子没有主机读回，它的拷回就靠这一条（判据见
+// rusticl_d3d11.h 的 rusticl_d3d11_cl_content_ready）
+#[cfg(windows)]
+fn d3d11_copy_out_all(
+    lock: &d3d11::InteropLock,
+    object: &str,
+    shadows: &[(d3d11::ClObject, Arc<d3d11::Shadow>)],
+    prior_work_done: bool,
+) -> CLResult<()> {
+    for (_, shadow) in shadows {
+        lock.copy_out(object, shadow, prior_work_done)?;
+    }
+    Ok(())
+}
+
+// ---- 三种 D3D 互操作的 acquire 与 release 共用：读回与入口等待 --------------------
+//
+// 拷入、拷回要用应用的 D3D 设备，只能在应用调用 acquire 或 release 的线程上、入口返回之前
+// 做；入口在那条线程上只能等"本队列此前提交的工作"，等待表由队列消化（等它等于自己等自己，
+// 见 rusticl_d3d_wait.h 的文件头）。三个 API 的做法一样，只有命令类型与对象种类不同。
+
+/// 读回那条内部命令：拷贝式对象的 CL 内容读进主机缓冲。排在本命令之前，只依赖本队列此前
+/// 提交的工作（deps 取那一项），不依赖本次调用的等待表；入口等的是它
+#[cfg(windows)]
+fn d3d_read_back(q: &Arc<Queue>, cmd_type: cl_command_type, work: EventSig) -> Arc<Event> {
+    let read_back = Event::new(q, cmd_type, q.last_event().into_iter().collect(), work);
+    q.queue(Arc::clone(&read_back));
+    read_back
+}
+
+/// 入口这一次在应用线程上等什么：纯判定在 rusticl_d3d_wait.h（三种 D3D 互操作共用一份）
+#[cfg(windows)]
+fn d3d_entry_wait(
+    path: u32,
+    copy_back: bool,
+    d3d_side_ordered: bool,
+    wait_list_user_events: u32,
+) -> u32 {
+    // SAFETY: C 侧只看三个布尔与两个整数，返回一个编号
+    unsafe { rusticl_d3d_entry_wait(path, copy_back, d3d_side_ordered, wait_list_user_events) }
+}
+
+/// 入口不等等待表时写一行原因：同一原因只写第一次、之后计数
+#[cfg(windows)]
+fn d3d_log_wait_list_skip(object: &str, wait_list_user_events: u32) {
+    ext_mem_reject(
+        object,
+        "event wait list",
+        wait_list_user_events as i64,
+        // SAFETY: C 侧回的是静态的英文串，以 0 结尾
+        unsafe { d3d_share::reason_text(rusticl_d3d_wait_list_skip_reason()) }
+            .unwrap_or("the entry does not wait for the wait list"),
+    );
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueAcquireD3D11ObjectsKHR)]
+fn enqueue_acquire_d3d11_objects(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueAcquireD3D11ObjectsKHR";
+    d3d11::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    // 0 个对象且对象表为空：不同步、不改状态，回成功。应用要了事件时照样给一个：排一条空
+    // 命令，等列表里的事件做完后完成
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_ACQUIRE_D3D11_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d11_objects(&q, object, &objs, true)?;
+
+    // 同步状态：第一次 acquire 时选路并建一次，之后复用
+    let interop = q.context.d3d11_interop()?;
+
+    // 拷贝式对象：D3D11 一侧的拷入在本线程上持锁排进立即上下文，排在下面的 Signal 或事件
+    // 查询之前，CL 一侧等到的点覆盖拷贝；CPU 暂存的对象在这条命令执行时把主机缓冲写进 CL
+    // 对象，按队列顺序排在此后的内核之前
+    let shadows = d3d11_shadows(&objs);
+    let cpu = d3d11_cpu_shadows(&shadows);
+    let write_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.write_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    let work: EventSig = match interop.path() {
+        // 应用自己同步它自己的 D3D11 工作；实现插入的拷入仍要等它做完（GPU 影子排了拷贝就用
+        // 事件查询等；CPU 暂存的下载在 Map 里已等完）
+        d3d11::SyncPath::UserSync => {
+            if !shadows.is_empty() {
+                let lock = interop.lock();
+                d3d11_copy_in_all(&lock, object, &shadows)?;
+                if shadows
+                    .iter()
+                    .any(|(_, shadow)| shadow.route() == d3d11::Route::GpuShadow)
+                {
+                    lock.drain(object)?;
+                }
+            }
+            Box::new(move |_, ctx| write_cpu(&**ctx))
+        }
+        // 共享栅栏：D3D11 一侧先把 acquire 栅栏推到这一点（该点排在此前提交的 D3D11 命令
+        // 之后，含此前 release 排进的 Wait），CL 的提交在 GPU 侧等它。两步都不阻塞 CPU。
+        // D3D11 一侧在本线程（应用调用 acquire 的线程）上做，不放进队列工作线程，理由见
+        // release。
+        //
+        // 取点与 Signal 持锁做完：别的线程同时 acquire 时点不重复，各点按大小排进同一个立即
+        // 上下文；Signal 失败时点退回。Signal 成功后点已由 D3D11 发出，下面入队失败也不用退。
+        //
+        // CL 一侧等的是本队列的设备导入的那份 acquire 栅栏（这台设备第一次 acquire 时在这里
+        // 导入）。导入失败（原因已写）时照样取点、Signal，改由队列工作线程在 CPU 上等 D3D11
+        // 的 acquire 栅栏到这一点。有实现插入的 GPU 拷贝（GPU 影子）时同样在 CPU 上等：拷贝点
+        // 先于内核这一条于是不靠 CL 设备等导入的栅栏，见 rusticl_d3d11.h 的
+        // rusticl_d3d11_acquire_wait。不能在本线程上持锁等 D3D11 做完：D3D11 可能排着某个队列
+        // release 点的 Wait，那一点又等着应用随后才置位的用户事件，本线程永远等不到，别的
+        // 线程也卡在锁上
+        //
+        // 拷贝式对象的拷入在取点之前排：拷入失败时不用退点，Signal 排在拷入之后
+        d3d11::SyncPath::SharedFence => {
+            let lock = interop.lock();
+            let copies_on_gpu = shadows
+                .iter()
+                .any(|(_, shadow)| shadow.route() == d3d11::Route::GpuShadow);
+            let wait = lock.acquire_wait(object, q.device, copies_on_gpu)?;
+            d3d11_copy_in_all(&lock, object, &shadows)?;
+            let point = lock.acquire_point(object)?;
+            if let Err(err) = lock.d3d11_signal(object, point) {
+                lock.return_acquire_point(object, point);
+                return Err(err);
+            }
+            drop(lock);
+            Box::new(move |_, ctx| {
+                wait.wait(ctx, object, point)?;
+                write_cpu(&**ctx)
+            })
+        }
+        // 事件查询：下面在入队之前先让 D3D11 上的工作做完
+        d3d11::SyncPath::EventQuery => Box::new(move |_, ctx| write_cpu(&**ctx)),
+    };
+
+    // 事件查询这条路的代价：CPU 等到 D3D11 的命令做完。拷入排在事件查询之前
+    if interop.path() == d3d11::SyncPath::EventQuery {
+        let lock = interop.lock();
+        d3d11_copy_in_all(&lock, object, &shadows)?;
+        lock.drain(object)?;
+    }
+
+    // 状态在入队时改：后面的 release 与内核都按队列顺序看到新状态
+    for obj in &objs {
+        obj.set_acquired(true);
+    }
+
+    let res = create_and_queue(
+        q,
+        CL_COMMAND_ACQUIRE_D3D11_OBJECTS_KHR,
+        evs,
+        event,
+        false,
+        work,
+    );
+
+    // 入队失败时把状态退回去，避免对象一直记着"由 CL 持有"
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(false);
+        }
+        return res;
+    }
+
+    log_interop_result(object, &objs, interop.path());
+    res
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueReleaseD3D11ObjectsKHR)]
+fn enqueue_release_d3d11_objects(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueReleaseD3D11ObjectsKHR";
+    d3d11::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    // 0 个对象且对象表为空：同 acquire，只排一条空命令
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_RELEASE_D3D11_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d11_objects(&q, object, &objs, false)?;
+
+    let interop = q.context.d3d11_interop()?;
+    // 入队之后还要冲刷或等这个队列，先留一份
+    let queue = q.clone();
+
+    // 拷贝式对象里要拷回的（CL_MEM_READ_ONLY 的不拷回）。CPU 暂存的对象在下面那条读回命令
+    // 执行时先把 CL 对象读进主机缓冲，读回命令排在本命令之前；两种拷贝式对象都由本线程在入口
+    // 返回之前交给 D3D11（CPU 暂存经 STAGING，GPU 影子排 CopySubresourceRegion）
+    let copies: Vec<(d3d11::ClObject, Arc<d3d11::Shadow>)> = d3d11_shadows(&objs)
+        .into_iter()
+        .filter(|(_, shadow)| shadow.copies_back())
+        .collect();
+    let cpu = d3d11_cpu_shadows(&copies);
+    let read_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.read_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    // 共享栅栏这条路的点在入队时就定下：CL 一侧在队列工作线程上把本队列的 release 栅栏推到
+    // 这一点，D3D11 一侧在本线程上等它（见下面入队之后的一段）。release 栅栏每个队列一个，
+    // 本队列第一次 release 时在这里建（core/d3d11.rs 的 InteropLock::release_fence）。
+    //
+    // 从取点到 D3D11 的 Wait 排好持锁：别的线程同时向同一队列 release 时，点的大小与入队顺序
+    // 一致，队列工作线程按这个顺序发信号，栅栏单调增加；入队失败时点退回，栅栏上不留没有
+    // 信号方的点；Wait 排在此后任何 acquire 的 Signal 之前。取不到 release 栅栏（到了上限、
+    // 建或导入失败，原因已写）时这次 release 退回在 CPU 上等 CL 做完，与 D3D11 不收 Wait 时
+    // 相同
+    let lock = match interop.path() {
+        d3d11::SyncPath::SharedFence => Some(interop.lock()),
+        _ => None,
+    };
+    let release = match &lock {
+        Some(lock) => match lock.release_fence(object, &q) {
+            Some(fence) => {
+                let point = lock.release_point(object, &fence)?;
+                Some((fence, point))
+            }
+            None => None,
+        },
+        None => None,
+    };
+    // 退回 CPU 等待时 D3D11 一侧不排 Wait，不必再持锁
+    let lock = if release.is_some() { lock } else { None };
+
+    // 读回单独一条内部命令，排在本命令之前：应用线程等的是它，不是本命令——本命令要等本次
+    // 调用的等待表，而等待表里可能有应用在入口返回之后才置位的用户事件
+    let read_back = d3d_read_back(
+        &q,
+        CL_COMMAND_BARRIER,
+        Box::new(move |_, ctx| read_cpu(&**ctx)),
+    );
+
+    let (work, fallback): (EventSig, Option<EventSig>) = match &release {
+        // 共享栅栏：CL 的提交末尾把本队列的 release 栅栏推到这一点。依赖失败、本事件的 work
+        // 不执行时也照样推（收尾工作）：D3D11 一侧已经在等这一点，不推它，D3D11 的后续命令
+        // 永远不执行
+        //
+        // 读回在本命令之前（上面那条内部命令），推点排在读回之后：D3D11 一侧等到这一点时读回
+        // 已经做完
+        Some((fence, point)) => {
+            let point = *point;
+            let signal = fence.clone();
+            let fallback = fence.clone();
+            (
+                // 推点带一行诊断（时刻与完成值，见 ReleaseFence::gpu_signal_traced），信号本身不变
+                Box::new(move |_, ctx| {
+                    signal.gpu_signal_traced(ctx, point);
+                    Ok(())
+                }),
+                Some(Box::new(move |_, ctx| {
+                    fallback.gpu_signal_traced(ctx, point);
+                    Ok(())
+                })),
+            )
+        }
+        // 用户同步、事件查询与退回 CPU 等待：这条命令自己没有工作，读回在上面那条内部命令里
+        None => (Box::new(|_, _| Ok(())), None),
+    };
+
+    // 状态在入队时改，理由同 acquire
+    for obj in &objs {
+        obj.set_acquired(false);
+    }
+
+    // 本次调用的等待表里有几项是用户事件：只用来写一行说明（入口不等等待表，见下面）
+    let wait_list_user_events = evs.iter().filter(|ev| ev.is_user()).count() as u32;
+
+    let res = create_and_queue_with_fallback(
+        q,
+        CL_COMMAND_RELEASE_D3D11_OBJECTS_KHR,
+        evs,
+        event,
+        false,
+        work,
+        fallback,
+    );
+
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(true);
+        }
+        if let (Some(lock), Some((fence, point))) = (&lock, &release) {
+            lock.return_release_point(object, fence, *point);
+        }
+        return res;
+    }
+
+    // 提交：读回那条内部命令与本命令都交给队列工作线程，入口不等
+    queue.flush(false)?;
+
+    // 共享栅栏这条路：D3D11 一侧在应用此后的命令之前等本队列的这一点，入口返回之前排进 D3D11。
+    // 此时 CL 一侧的信号可能还没提交：监视栅栏允许 GPU 等一个尚未信号的点，Wait 只把等待排进
+    // D3D11 的队列；上面那次冲刷已经把信号送进队列，不依赖应用再调 clFlush 或 clFinish。
+    // D3D11 的立即上下文同一时刻只许一个线程调用，所以 Wait 在本线程（应用调用 release 的
+    // 线程）上排，不放进队列工作线程
+    let mut d3d_side_ordered = false;
+    if let (Some(lock), Some((fence, point))) = (&lock, &release) {
+        let waited = lock.d3d11_wait(object, fence, *point);
+        if waited.is_ok() {
+            d3d_side_ordered = true;
+            // 诊断行：Wait 排好时的时刻与栅栏完成值（只读，见 d3d11::log_release_wait）
+            d3d11::log_release_wait(fence, *point);
+        } else {
+            // D3D11 没收下等待：退回等 CL 做完，本线程返回时 D3D11 一侧照样可以安全地用这些对象。
+            // HRESULT 已由 d3d11_wait 写出；这一行写退回的做法，同样只写第一次、之后计数，点号
+            // 只作取值，不进计数的键
+            ext_mem_reject(
+                object,
+                "fence point",
+                *point as i64,
+                "D3D11 did not take the wait, waiting on the CPU for the CL queue instead",
+            );
+        }
+    }
+    // 放锁：下面等 CL 与拷回都不持锁（拷回自己再取一把）
+    drop(lock);
+
+    // 入口在应用线程上等什么：有要拷回的对象、或这条同步路没有 GPU 保序时，等本队列此前提交的
+    // 工作（读回那条内部命令跑完，主机缓冲里才是 CL 写的内容）；否则直接返回。等待表不参与判定
+    let entry_wait = d3d_entry_wait(
+        interop.path().wait_path(),
+        !copies.is_empty(),
+        d3d_side_ordered,
+        wait_list_user_events,
+    );
+    // 本队列此前提交的工作等到没有：CPU 暂存靠它判读回跑过没有，GPU 影子没有主机读回，拷回就
+    // 直接靠这一条（判据见 rusticl_d3d11.h 的 rusticl_d3d11_cl_content_ready）。没等时不算做完
+    let mut prior_work_done = false;
+    if entry_wait == ENTRY_WAIT_PRIOR_WORK {
+        // 等的是内部命令，不是本命令：本命令要等等待表。GPU 影子的拷回同样等在这里，不只靠
+        // 排在前面的 Wait：开发板上影子路线 release 之后 D3D11 读回的不是 CL 写的内容，CPU 等完
+        // 再拷回，拷回就不依赖 D3D11 一侧的 GPU 等待是否生效
+        prior_work_done = read_back.wait() == CL_SUCCESS as cl_int;
+    } else if wait_list_user_events != 0 {
+        d3d_log_wait_list_skip(object, wait_list_user_events);
+    }
+
+    // 拷回：两种拷贝式对象都在入口返回之前排进 D3D11，release 事件在拷回之后才完成，应用等这个
+    // 事件就等于等拷回做完。CL 的内容没就绪时不拷回，D3D11 的资源保持 acquire 之前的内容，
+    // 理由与日志见 InteropLock::copy_out
+    if !copies.is_empty() {
+        d3d11_copy_out_all(&interop.lock(), object, &copies, prior_work_done)?;
+    }
+
+    // 事件查询这条路的代价：排空 D3D11 此前提交的命令，此后应用发出的 D3D11 命令才不会读到旧内容
+    if interop.path() == d3d11::SyncPath::EventQuery {
+        interop.lock().drain(object)?;
+    }
+
+    log_interop_result(object, &objs, interop.path());
+    Ok(())
+}
+
+// ---- cl_khr_d3d10_sharing：由 D3D10 的资源建内存对象 -------------------------
+//
+// 与上面 D3D11 那一节同一套做法，差别只有句柄：D3D10 的资源经 IDXGIResource::GetSharedHandle
+// 交出的是 32 位的全局共享句柄（不是 NT 句柄），导入时按 WINSYS_HANDLE_TYPE_SHARED 交给
+// gallium。三个入口只在 Windows 上、开了 RUSTICL_FEATURES=d3d10 时经
+// clGetExtensionFunctionAddress 给出（见 api/icd.rs）。二维纹理那条是真实现，建对象走外部内存
+// 的导入路径；缓冲与三维纹理那条：建侧只为单 mip、单 array、无多重采样的二维纹理建共享分配，
+// 缓冲与三维纹理取不到共享句柄，所以入口照样保留（扩展报出时入口必须在），做完规范的参数检查
+// 之后返回 CL_INVALID_D3D10_RESOURCE_KHR，日志写资源维度、MiscFlags 与原因。
+
+// 三个建对象入口的 flags 检查：与导入的外部内存同一套规则（不收主机指针类标志、读写权限
+// 至多一个）。不通过时写一行原因，取值为 flags 的原值
+#[cfg(windows)]
+fn d3d10_validate_flags(object: &str, flags: cl_mem_flags) -> CLResult<()> {
+    validate_mem_flags_create(flags, MemFlagValidationType::Imported).inspect_err(|_| {
+        ext_mem_reject(
+            object,
+            "flags",
+            flags as i64,
+            "flags are not valid for a memory object created from a D3D10 resource",
+        )
+    })
+}
+
+// CL_MEM_D3D10_RESOURCE_KHR 与 CL_IMAGE_D3D10_SUBRESOURCE_KHR 两项查询共用：扩展不报时这两项
+// 不是支持的查询项，返回 CL_INVALID_VALUE；对象不是由 clCreateFromD3D10* 建的，回
+// CL_INVALID_D3D10_RESOURCE_KHR。两种拒绝都写对象、查询项与原因
+#[cfg(windows)]
+fn d3d10_info_object<T>(
+    object: &str,
+    param: &str,
+    mem: &MemBase,
+    value: Option<T>,
+) -> CLResult<T> {
+    if !crate::core::platform::Platform::features().d3d10 {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "cl_khr_d3d10_sharing is not enabled (RUSTICL_FEATURES does not contain d3d10)",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    value.ok_or_else(|| {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "memory object was not created from a D3D10 resource",
+        );
+        CL_INVALID_D3D10_RESOURCE_KHR
+    })
+}
+
+// 三个建对象入口共用：上下文没带 D3D10 设备时，资源不可能来自"建上下文用的那台 D3D10
+// 设备"，按 CL_INVALID_D3D10_RESOURCE_KHR 拒绝并写原因。规范的错误表把"上下文不是按建资源
+// 的那台设备建的"归到这个码
+#[cfg(windows)]
+fn d3d10_context_device(object: &str, c: &Context) -> CLResult<()> {
+    if c.d3d10_device.is_some() {
+        return Ok(());
+    }
+
+    ext_mem_reject(
+        object,
+        "CL_CONTEXT_D3D10_DEVICE_KHR",
+        0,
+        "the context was not created with a D3D10 device, so the resource is not from its D3D10 device",
+    );
+    Err(CL_INVALID_D3D10_RESOURCE_KHR)
+}
+
+// CPU 暂存：普通的 rusticl 缓冲或图像（二维或三维，子资源的宽高深），挂上 STAGING 一侧。
+// 缓冲与三维纹理都只有这一条路（D3D10 的驱动只为单 mip、单层的二维纹理建共享分配）
+#[cfg(windows)]
+fn d3d10_cpu_object(
+    object: &str,
+    c: Arc<Context>,
+    flags: cl_mem_flags,
+    resource: *mut c_void,
+    subresource: cl_uint,
+    info: &d3d10::ResourceInfo,
+    geom: &d3d10::SubresourceGeom,
+    image: Option<(cl_image_format, u8)>,
+    mut d3d_mem: D3DShare,
+) -> CLResult<cl_mem> {
+    let Some(device) = c.d3d10_device.as_ref() else {
+        ext_mem_reject(
+            object,
+            "CL_CONTEXT_D3D10_DEVICE_KHR",
+            0,
+            "the context has no D3D10 device to build the STAGING copy on",
+        );
+        return Err(CL_INVALID_D3D10_RESOURCE_KHR);
+    };
+    let pixel = image.map_or(1, |(_, elem_size)| elem_size as usize);
+    let shadow = d3d10::Shadow::cpu(
+        object, device, resource, subresource, info, geom, pixel, flags,
+    )?;
+    d3d_mem.set_d3d10_shadow(Arc::new(shadow));
+
+    match image {
+        None => Ok(MemBase::new_buffer_d3d(
+            c,
+            flags,
+            geom.width as usize,
+            ptr::null_mut(),
+            MultiValProperties::default(),
+            Some(d3d_mem),
+        )?
+        .into_cl()),
+        Some((format, elem_size)) => {
+            let three_d = info.dimension == d3d10::DIMENSION_TEXTURE3D;
+            let mut image_desc = cl_image_desc {
+                image_type: if three_d {
+                    CL_MEM_OBJECT_IMAGE3D
+                } else {
+                    CL_MEM_OBJECT_IMAGE2D
+                },
+                image_width: geom.width as usize,
+                image_height: geom.height as usize,
+                image_depth: if three_d { geom.depth as usize } else { 0 },
+                ..Default::default()
+            };
+            image_desc.set_packed_pitches(elem_size.into());
+            Ok(MemBase::new_image(
+                c,
+                None,
+                flags,
+                &format,
+                image_desc,
+                elem_size,
+                ptr::null_mut(),
+                MultiValProperties::default(),
+                Some(d3d_mem),
+                (0, 0),
+                0,
+            )?
+            .into_cl())
+        }
+    }
+}
+
+// 同一张资源的同一个子资源已建过对象时返回 CL_INVALID_D3D10_RESOURCE_KHR，不限于本上下文。
+// 登记放在取共享句柄与建暂存之前，第二次建不再另建一份
+#[cfg(windows)]
+fn d3d10_register(object: &str, resource: *mut c_void, subresource: cl_uint) -> CLResult<D3DShare> {
+    D3DShare::from_d3d10(resource as usize, subresource).ok_or_else(|| {
+        let reason = "an OpenCL memory object was already created from this subresource";
+        ext_mem_reject(object, "d3d10_resource", resource as i64, reason);
+        ext_mem_reject(object, "subresource", subresource as i64, reason);
+        CL_INVALID_D3D10_RESOURCE_KHR
+    })
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D10Texture2DKHR)]
+fn create_from_d3d10_texture_2d(
+    context: cl_context,
+    mut flags: cl_mem_flags,
+    resource: *mut ID3D10Texture2D,
+    subresource: cl_uint,
+) -> CLResult<cl_mem> {
+    let object = "clCreateFromD3D10Texture2DKHR";
+    // 入口的参数类型照 cl_d3d10.h 写，分派表按它核对签名；判定函数都按 COM 对象指针收
+    let resource = resource.cast::<c_void>();
+    d3d10::feature_gate(object)?;
+    let c = Context::arc_from_raw(context)?;
+
+    // 上下文要按 CL_CONTEXT_D3D10_DEVICE_KHR 建。放在资源检查之前，这样同一张已导入的资源
+    // 不会先被资源检查或共享句柄那几步碰到
+    d3d10_context_device(object, &c)?;
+
+    // CL_INVALID_OPERATION if there are no devices in context that support images
+    if c.devs.iter().all(|d| !d.caps.has_images) {
+        ext_mem_reject(
+            object,
+            "devices",
+            0,
+            "no device in the context supports images (caps.has_images)",
+        );
+        return Err(CL_INVALID_OPERATION);
+    }
+
+    // 资源描述：维度、MiscFlags、用途、DXGI 格式与形状。空指针与非 D3D10 资源在这一步拒绝
+    let mut info = d3d10::resource_desc(object, resource)?;
+    // MipLevels 为 0（取完整链）时解成实际层数：子资源号的上限按解出来的层数算
+    d3d10::resolve_mips(object, &mut info)?;
+
+    // 二维纹理这条入口只收二维纹理。维度先判，下面的子资源上限按二维纹理算
+    d3d10::check_dimension(object, info.dimension)?;
+    d3d10::check_dimension_entry(object, d3d10::ENTRY_TEXTURE2D, info.dimension)?;
+    // 子资源号不是这张纹理的有效下标时返回 CL_INVALID_VALUE；先于形状检查，多 mip、多层的
+    // 纹理给出界的号时回的也是这个码
+    d3d10::check_subresource(object, subresource, &info)?;
+    // 立方体纹理仍不收：它是 6 层的二维数组，规范把它与二维纹理分开
+    d3d10::check_misc_flags(object, info.misc_flags)?;
+    // 带 D3D10_USAGE_IMMUTABLE 的纹理不收：内容只读，release 时写不回（规范的二维纹理与
+    // 三维纹理两张错误表各有一条）
+    d3d10::check_usage(object, &info)?;
+    // 资源要由上下文的 D3D10 设备建。上面已判过上下文带设备
+    if let Some(device) = &c.d3d10_device {
+        d3d10::check_resource_device(object, resource, device)?;
+    }
+    // 多重采样不收；多 mip、多层都收（子资源号选中其中一层，走拷贝式路径）
+    d3d10::check_texture(object, &info)?;
+    // 格式按与 D3D11 共用的对照表换，表外的拒绝。日志写 DXGI_FORMAT 的数值
+    let format = d3d10::cl_format(object, info.dxgi_format)?;
+
+    // CL_INVALID_VALUE if values specified in flags are not valid
+    if flags == 0 {
+        flags = CL_MEM_READ_WRITE.into();
+    }
+    // 导入的对象不归本进程：带主机指针的三个标志都不收
+    d3d10_validate_flags(object, flags)?;
+
+    // 设备要支持这个 OpenCL 图像格式。new_image 里 to_pipe_format 返回 None 会直接中止，
+    // 所以先在设备报的格式表里筛一遍。不支持时与表外格式同一错误码
+    // CL_INVALID_IMAGE_FORMAT_DESCRIPTOR
+    // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+    let filtered_flags = filter_image_access_flags(flags);
+    let supported = c
+        .devs
+        .iter()
+        .filter_map(|d| d.formats.get(&format))
+        .filter_map(|f| f.get(&CL_MEM_OBJECT_IMAGE2D))
+        .any(|f| *f & filtered_flags == filtered_flags);
+    if !supported {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_order as i64,
+            "no device in the context supports the OpenCL image format of this DXGI format",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    }
+
+    let Some(elem_size) = format.pixel_size() else {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_data_type as i64,
+            "OpenCL image format has no pixel size",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    };
+
+    // 同一张资源的同一个子资源已建过对象时返回 CL_INVALID_D3D10_RESOURCE_KHR，不限于本上下文。
+    // 登记放在取共享句柄之前，第二次建不再另取句柄、另导入一份；之后哪一步失败，登记与
+    // 资源引用随 d3d_mem 一起去掉
+    let Some(mut d3d_mem) = D3DShare::from_d3d10(resource as usize, subresource) else {
+        let reason = "an OpenCL memory object was already created from this subresource";
+        ext_mem_reject(object, "d3d10_resource", resource as i64, reason);
+        ext_mem_reject(object, "subresource", subresource as i64, reason);
+        return Err(CL_INVALID_D3D10_RESOURCE_KHR);
+    };
+
+    // 选路：共享标志在、单 mip、单层的二维纹理走零拷贝，其余走 CPU 暂存（见
+    // rusticl_d3d10.h 的"资源走哪条路"一节）。同一条路、同一个理由只写第一次与每 1000 次
+    let (route, route_reason) = d3d10::route(&info);
+    d3d10::log_route(object, route, route_reason);
+
+    // 图像的大小取这个子资源（mip 层）的宽高
+    let geom = d3d10::decode_subresource(object, &info, subresource)?;
+
+    let props = match route {
+        // 零拷贝：取全局共享句柄。资源不是按共享标志建的时候这一步失败，日志里带 HRESULT；
+        // 高 32 位不为 0 的值同按资源不可共享拒绝。D3D10 的句柄是全局共享句柄，所以用 KMT
+        // 那个键：core/memory.rs 按键选 WINSYS_HANDLE_TYPE_SHARED
+        d3d10::Route::ZeroCopy => {
+            let handle = d3d10::shared_handle(object, resource)?;
+            let mut raw_props: [cl_mem_properties; 3] = [
+                CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR as cl_mem_properties,
+                handle.get() as cl_mem_properties,
+                0,
+            ];
+            parse_mem_properties(raw_props.as_mut_ptr())?
+        }
+        // 拷贝式：不导入，本进程自己建一份图像，acquire 与 release 时经 STAGING 拷
+        d3d10::Route::CpuStaging => parse_mem_properties(ptr::null())?,
+    };
+
+    // 宽高取自资源描述。资源在设备上的行距与大小由 gallium 打开分配时从建侧的私有数据
+    // 取，映射与读写时经 texture_map 的传输对象生效。desc 里的行距与层距是主机一侧的
+    // 紧排布局（映射返回给应用的行距、影子缓冲的大小），不经 validate_image_desc，所以
+    // 在这里补上
+    let mut image_desc = cl_image_desc {
+        image_type: CL_MEM_OBJECT_IMAGE2D,
+        image_width: geom.width as usize,
+        image_height: geom.height as usize,
+        ..Default::default()
+    };
+    image_desc.set_packed_pitches(elem_size.into());
+    // 外部内存的形状判定要的是"应用给的行距与层距"：这条入口的应用不给，按 0 判
+    let ext_app_pitch = (0, 0);
+
+    // 拷贝式的对象挂上 D3D10 一侧的 STAGING 资源。建在上下文那台设备上，随内存对象销毁；
+    // 这里只建资源，不拷贝
+    if route == d3d10::Route::CpuStaging {
+        let Some(device) = &c.d3d10_device else {
+            ext_mem_reject(
+                object,
+                "CL_CONTEXT_D3D10_DEVICE_KHR",
+                0,
+                "the context has no D3D10 device to build the STAGING copy on",
+            );
+            return Err(CL_INVALID_D3D10_RESOURCE_KHR);
+        };
+        let shadow = d3d10::Shadow::cpu(
+            object,
+            device,
+            resource,
+            subresource,
+            &info,
+            &geom,
+            elem_size as usize,
+            flags,
+        )?;
+        d3d_mem.set_d3d10_shadow(Arc::new(shadow));
+    }
+
+    let mem = MemBase::new_image(
+        c,
+        None,
+        flags,
+        &format,
+        image_desc,
+        elem_size,
+        ptr::null_mut(),
+        props,
+        Some(d3d_mem),
+        ext_app_pitch,
+        0,
+    )?;
+
+    Ok(mem.into_cl())
+}
+
+// 缓冲：拷贝式路径（建侧不共享缓冲），参数检查照规范做完再建对象。
+// D3D10_USAGE_IMMUTABLE 的缓冲另有一句原因（见 rusticl_d3d10_check_usage）
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D10BufferKHR)]
+fn create_from_d3d10_buffer(
+    context: cl_context,
+    mut flags: cl_mem_flags,
+    resource: *mut ID3D10Buffer,
+) -> CLResult<cl_mem> {
+    let object = "clCreateFromD3D10BufferKHR";
+    // 入口的参数类型照 cl_d3d10.h 写，分派表按它核对签名；判定函数都按 COM 对象指针收
+    let resource = resource.cast::<c_void>();
+    d3d10::feature_gate(object)?;
+    let c = Context::arc_from_raw(context)?;
+
+    // 与二维纹理同一条件：上下文要按 CL_CONTEXT_D3D10_DEVICE_KHR 建，没带设备先在这里拒绝
+    d3d10_context_device(object, &c)?;
+
+    // CL_INVALID_VALUE if values specified in flags are not valid
+    d3d10_validate_flags(object, flags)?;
+
+    let info = d3d10::resource_desc(object, resource)?;
+    // 缓冲入口只收缓冲
+    d3d10::check_dimension(object, info.dimension)?;
+    d3d10::check_dimension_entry(object, d3d10::ENTRY_BUFFER, info.dimension)?;
+    // 规范把带 D3D10_USAGE_IMMUTABLE 的缓冲单列一条：内容只读，写不回，不收
+    d3d10::check_usage(object, &info)?;
+    // 资源要由上下文的 D3D10 设备建：acquire 与 release 的同步排在上下文那台设备上
+    if let Some(device) = &c.d3d10_device {
+        d3d10::check_resource_device(object, resource, device)?;
+    }
+
+    // 缓冲一律走 CPU 暂存：D3D10 的驱动只为二维纹理建共享分配
+    let (route, route_reason) = d3d10::route(&info);
+    d3d10::log_route(object, route, route_reason);
+    let geom = d3d10::decode_subresource(object, &info, 0)?;
+    let d3d_mem = d3d10_register(object, resource, 0)?;
+
+    // CL_INVALID_VALUE if values specified in flags are not valid：0 按 CL_MEM_READ_WRITE
+    if flags == 0 {
+        flags = CL_MEM_READ_WRITE.into();
+    }
+    d3d10_validate_flags(object, flags)?;
+
+    d3d10_cpu_object(object, c, flags, resource, 0, &info, &geom, None, d3d_mem)
+}
+
+// 三维纹理：同上，建侧也不共享
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromD3D10Texture3DKHR)]
+fn create_from_d3d10_texture_3d(
+    context: cl_context,
+    mut flags: cl_mem_flags,
+    resource: *mut ID3D10Texture3D,
+    subresource: cl_uint,
+) -> CLResult<cl_mem> {
+    let object = "clCreateFromD3D10Texture3DKHR";
+    // 入口的参数类型照 cl_d3d10.h 写，分派表按它核对签名；判定函数都按 COM 对象指针收
+    let resource = resource.cast::<c_void>();
+    d3d10::feature_gate(object)?;
+    let c = Context::arc_from_raw(context)?;
+
+    // 与二维纹理同一条件：上下文要按 CL_CONTEXT_D3D10_DEVICE_KHR 建，没带设备先在这里拒绝
+    d3d10_context_device(object, &c)?;
+
+    // CL_INVALID_VALUE if values specified in flags are not valid
+    d3d10_validate_flags(object, flags)?;
+
+    let mut info = d3d10::resource_desc(object, resource)?;
+    // MipLevels 为 0 时解成完整链的层数
+    d3d10::resolve_mips(object, &mut info)?;
+    // 三维纹理这条入口只收三维纹理
+    d3d10::check_dimension(object, info.dimension)?;
+    d3d10::check_dimension_entry(object, d3d10::ENTRY_TEXTURE3D, info.dimension)?;
+    // 子资源号不是有效下标时返回 CL_INVALID_VALUE，与二维纹理同一判法：三维纹理的子资源是
+    // mip 层，resource_desc 对它填 array_size = 1
+    d3d10::check_subresource(object, subresource, &info)?;
+    // 带 D3D10_USAGE_IMMUTABLE 的纹理不收：内容只读，release 时写不回
+    d3d10::check_usage(object, &info)?;
+    // 资源要由上下文的 D3D10 设备建：acquire 与 release 的同步排在上下文那台设备上
+    if let Some(device) = &c.d3d10_device {
+        d3d10::check_resource_device(object, resource, device)?;
+    }
+
+    // 三维纹理一律走 CPU 暂存：建侧只为单 mip、单层的二维纹理建共享分配
+    let (route, route_reason) = d3d10::route(&info);
+    d3d10::log_route(object, route, route_reason);
+    let geom = d3d10::decode_subresource(object, &info, subresource)?;
+
+    // 格式按与 D3D11 共用的对照表换，表外的拒绝
+    let format = d3d10::cl_format(object, info.dxgi_format)?;
+    // CL_INVALID_VALUE if values specified in flags are not valid：0 按 CL_MEM_READ_WRITE
+    if flags == 0 {
+        flags = CL_MEM_READ_WRITE.into();
+    }
+    d3d10_validate_flags(object, flags)?;
+
+    // 设备要支持这个 OpenCL 图像格式
+    let filtered_flags = filter_image_access_flags(flags);
+    let supported = c
+        .devs
+        .iter()
+        .filter_map(|d| d.formats.get(&format))
+        .filter_map(|f| f.get(&CL_MEM_OBJECT_IMAGE3D))
+        .any(|f| *f & filtered_flags == filtered_flags);
+    if !supported {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_order as i64,
+            "no device in the context supports the OpenCL image format of this DXGI format for 3D images",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    }
+
+    let Some(elem_size) = format.pixel_size() else {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_data_type as i64,
+            "OpenCL image format has no pixel size",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    };
+
+    let d3d_mem = d3d10_register(object, resource, subresource)?;
+    d3d10_cpu_object(
+        object,
+        c,
+        flags,
+        resource,
+        subresource,
+        &info,
+        &geom,
+        Some((format, elem_size)),
+        d3d_mem,
+    )
+}
+
+// ---- cl_khr_d3d10_sharing：acquire 与 release -------------------------------------
+//
+// 要求与 D3D11 的两个入口相同：个数与对象表一致、对象有效、上下文按 D3D10 设备建、同上下文、
+// 按 D3D10 的共享纹理建的对象，且记账对得上（重复 acquire 与未 acquire 就 release 在
+// cl_d3d10.h 里各有一个专用错误码）。0 个对象且对象表为空时不做任何事、回成功。同步按上下文
+// 选定的那条路做，见 core/d3d10.rs 的 SyncPath。
+
+// 上下文、同一上下文与记账：两个入口共用
+#[cfg(windows)]
+fn check_d3d10_objects(
+    q: &Arc<Queue>,
+    object: &str,
+    objs: &[Mem],
+    acquire: bool,
+) -> CLResult<()> {
+    // 队列的上下文不是按 D3D10 设备建的：CL_INVALID_CONTEXT
+    // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]。
+    // 先于对象检查：这样的上下文里没有 D3D10 对象，再判对象只会得到不指向原因的
+    // CL_INVALID_MEM_OBJECT
+    if q.context.d3d10_device.is_none() {
+        ext_mem_reject(
+            object,
+            "CL_CONTEXT_D3D10_DEVICE_KHR",
+            0,
+            "the context of the command queue was not created with a D3D10 device",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    // 对象与队列不在同一个上下文：规范的错误表没有这一条，照 OpenCL 对象与队列上下文不符时
+    // 的通常做法返回 CL_INVALID_CONTEXT
+    if let Some(obj) = objs
+        .iter()
+        .find(|obj| !Arc::ptr_eq(&obj.context, &q.context))
+    {
+        ext_mem_reject(
+            object,
+            "memory object",
+            &**obj as *const MemBase as usize as i64,
+            "memory object is not from the context of the command queue",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    // 记账：同一个对象不能在表里出现两次，acquire 与 release 要轮着来
+    let mut seen = HashSet::new();
+    for obj in objs {
+        let duplicate = !seen.insert(&**obj as *const MemBase as usize);
+        d3d10::check_state(object, obj, duplicate, acquire)?;
+    }
+
+    Ok(())
+}
+
+// acquire 与 release 成功入队后的一行：首个对象、对象数、同步路径与结果。上板按这一行
+// 判读取得与释放；拒绝不写成功行，原因另有拒绝日志。对象一栏与拒绝行同一取法
+#[cfg(windows)]
+fn log_interop_result_d3d10(object: &str, objs: &[Mem], path: d3d10::SyncPath) {
+    eprintln!(
+        "rusticl: cl_khr_d3d10_sharing: {}: memory object = {} count = {} sync path = {} result = CL_SUCCESS",
+        object,
+        &*objs[0] as *const MemBase as usize,
+        objs.len(),
+        path.name(),
+    );
+}
+
+// 拷贝式对象（CPU 暂存）：对象表里挂着 D3D10 拷贝状态的那些，连同 CL 一侧的对象。零拷贝
+// 的对象不在里面
+#[cfg(windows)]
+fn d3d10_shadows(objs: &[Mem]) -> Vec<(d3d10::ClObject, Arc<d3d10::Shadow>)> {
+    objs.iter()
+        .filter_map(|obj| {
+            obj.d3d10_shadow()
+                .map(|shadow| (d3d10::ClObject::of(obj), shadow.clone()))
+        })
+        .collect()
+}
+
+// 在一把 InteropLock 里把表里的对象依次拷入（acquire）或拷回（release）
+#[cfg(windows)]
+fn d3d10_copy_all(
+    lock: &d3d10::InteropLock,
+    object: &str,
+    shadows: &[(d3d10::ClObject, Arc<d3d10::Shadow>)],
+    acquire: bool,
+) -> CLResult<()> {
+    for (_, shadow) in shadows {
+        if acquire {
+            lock.copy_in(object, shadow)?;
+        } else {
+            lock.copy_out(object, shadow)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueAcquireD3D10ObjectsKHR)]
+fn enqueue_acquire_d3d10_objects(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueAcquireD3D10ObjectsKHR";
+    d3d10::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    // 0 个对象且对象表为空：不同步、不改状态，回成功。应用要了事件时照样给一个：排一条空
+    // 命令，等列表里的事件做完后完成
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_ACQUIRE_D3D10_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d10_objects(&q, object, &objs, true)?;
+
+    // 同步状态：第一次 acquire 时选路并建一次，之后复用
+    let interop = q.context.d3d10_interop()?;
+
+    // 拷贝式对象：D3D10 一侧的拷入在本线程上持锁做完（下载在 Map 里等 D3D10 做完这次拷贝），
+    // CL 一侧的写入在这条命令执行时按队列顺序排在此后的内核之前
+    let shadows = d3d10_shadows(&objs);
+    if !shadows.is_empty() {
+        let lock = interop.lock();
+        d3d10_copy_all(&lock, object, &shadows, true)?;
+    }
+
+    // 事件查询这条路的代价：CPU 等到 D3D10 的命令做完。D3D10 一侧的调用在本线程（应用调用
+    // acquire 的线程）上做：设备同一时刻只许一个线程调用，放进队列工作线程会与应用互相等
+    if interop.path() == d3d10::SyncPath::EventQuery {
+        interop.lock().drain(object)?;
+    }
+
+    let cpu = shadows.clone();
+    let write_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.write_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    // 状态在入队时改：后面的 release 与内核都按队列顺序看到新状态
+    for obj in &objs {
+        obj.set_acquired(true);
+    }
+
+    let res = create_and_queue(
+        q,
+        CL_COMMAND_ACQUIRE_D3D10_OBJECTS_KHR,
+        evs,
+        event,
+        false,
+        Box::new(move |_, ctx| write_cpu(&**ctx)),
+    );
+
+    // 入队失败时把状态退回去，避免对象一直记着"由 CL 持有"
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(false);
+        }
+        return res;
+    }
+
+    log_interop_result_d3d10(object, &objs, interop.path());
+    res
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueReleaseD3D10ObjectsKHR)]
+fn enqueue_release_d3d10_objects(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueReleaseD3D10ObjectsKHR";
+    d3d10::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    // 0 个对象且对象表为空：同 acquire，只排一条空命令
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_RELEASE_D3D10_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d10_objects(&q, object, &objs, false)?;
+
+    let interop = q.context.d3d10_interop()?;
+    // 入队之后还要等这个队列，先留一份
+    let queue = q.clone();
+
+    // 要拷回的拷贝式对象（CL_MEM_READ_ONLY 的不拷回）。CPU 暂存的读回在这条命令执行时
+    // 由队列工作线程做，本线程等它做完再把主机缓冲交给 D3D10
+    let copies: Vec<(d3d10::ClObject, Arc<d3d10::Shadow>)> = d3d10_shadows(&objs)
+        .into_iter()
+        .filter(|(_, shadow)| shadow.copies_back())
+        .collect();
+    let cpu = copies.clone();
+    let read_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.read_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    // 读回单独一条内部命令，排在本命令之前：应用线程等的是它，不是本命令——本命令要等本次
+    // 调用的等待表，而等待表里可能有应用在入口返回之后才置位的用户事件
+    let read_back = d3d_read_back(
+        &q,
+        CL_COMMAND_BARRIER,
+        Box::new(move |_, ctx| read_cpu(&**ctx)),
+    );
+
+    // 本次调用的等待表里有几项是用户事件：只用来写一行说明（入口不等等待表）
+    let wait_list_user_events = evs.iter().filter(|ev| ev.is_user()).count() as u32;
+
+    // 状态在入队时改，理由同 acquire
+    for obj in &objs {
+        obj.set_acquired(false);
+    }
+
+    let res = create_and_queue(
+        q,
+        CL_COMMAND_RELEASE_D3D10_OBJECTS_KHR,
+        evs,
+        event,
+        false,
+        Box::new(|_, _| Ok(())),
+    );
+
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(true);
+        }
+        return res;
+    }
+
+    // 提交：读回那条内部命令与本命令都交给队列工作线程，入口不等
+    queue.flush(false)?;
+
+    // 入口在应用线程上等什么：D3D10 没有栅栏，事件查询这条路与本路有要拷回的对象时都等本队列
+    // 此前提交的工作；此后应用发出的 D3D10 命令不会读到旧内容，也不必在 D3D10 的设备上再排空
+    let entry_wait = d3d_entry_wait(
+        interop.path().wait_path(),
+        !copies.is_empty(),
+        false,
+        wait_list_user_events,
+    );
+    if entry_wait == ENTRY_WAIT_PRIOR_WORK {
+        let _ = read_back.wait();
+    } else if wait_list_user_events != 0 {
+        d3d_log_wait_list_skip(object, wait_list_user_events);
+    }
+
+    // 拷回：在入口返回之前排进 D3D10，release 事件在拷回之后才完成。读回没跑（此前的工作失败）
+    // 时不拷回，D3D10 的资源保持 acquire 之前的内容，理由与日志见 InteropLock::copy_out
+    if !copies.is_empty() {
+        let lock = interop.lock();
+        d3d10_copy_all(&lock, object, &copies, false)?;
+    }
+
+    log_interop_result_d3d10(object, &objs, interop.path());
+    Ok(())
+}
+
+// ---- cl_khr_dx9_media_sharing：由 D3D9 的媒体表面建内存对象 --------------------
+//
+// 与上面 D3D10 那一节同一套做法，差别是句柄与平面：D3D9Ex 的 pSharedHandle 交出的是
+// 32 位的全局共享句柄（不是 NT 句柄），导入时按 WINSYS_HANDLE_TYPE_SHARED 交给 gallium；
+// NV12 的表面按平面分两次导入，平面 0 是亮度、平面 1 是色度。建对象走外部内存的导入路径，
+// 参数判定在 rusticl_dx9.h 与 core/dx9.rs。
+
+// 三个建对象入口共用的 flags 检查：只收 CL_MEM_READ_ONLY、CL_MEM_WRITE_ONLY、
+// CL_MEM_READ_WRITE 三种之一，0 按 CL_MEM_READ_WRITE
+#[cfg(windows)]
+fn d3d9_validate_flags(object: &str, flags: cl_mem_flags) -> CLResult<()> {
+    let read_write = cl_bitfield::from(CL_MEM_READ_ONLY | CL_MEM_WRITE_ONLY | CL_MEM_READ_WRITE);
+
+    if flags & !read_write != 0 || (flags & read_write).count_ones() > 1 {
+        ext_mem_reject(
+            object,
+            "flags",
+            flags as i64,
+            "flags are not valid for a memory object created from a D3D9 media surface (only CL_MEM_READ_ONLY, CL_MEM_WRITE_ONLY and CL_MEM_READ_WRITE are accepted)",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    Ok(())
+}
+
+// 三项 D3D9 查询共用：扩展不报时不是支持的查询项，返回 CL_INVALID_VALUE；对象不是由
+// clCreateFromDX9MediaSurfaceKHR 建的，返回 CL_INVALID_DX9_MEDIA_SURFACE_KHR
+#[cfg(windows)]
+fn d3d9_info_object<T>(
+    object: &str,
+    param: &str,
+    mem: &MemBase,
+    value: Option<T>,
+) -> CLResult<T> {
+    if !crate::core::platform::Platform::features().d3d9 {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "cl_khr_dx9_media_sharing is not enabled (RUSTICL_FEATURES does not contain dx9)",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    value.ok_or_else(|| {
+        ext_mem_reject(
+            object,
+            param,
+            mem as *const MemBase as usize as i64,
+            "memory object was not created from a D3D9 media surface",
+        );
+        CL_INVALID_DX9_MEDIA_SURFACE_KHR
+    })
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clCreateFromDX9MediaSurfaceKHR)]
+fn create_from_dx9_media_surface(
+    context: cl_context,
+    mut flags: cl_mem_flags,
+    adapter_type: cl_dx9_media_adapter_type_khr,
+    surface_info: *mut c_void,
+    plane: cl_uint,
+) -> CLResult<cl_mem> {
+    let object = "clCreateFromDX9MediaSurfaceKHR";
+    dx9::feature_gate(object)?;
+    let c = Context::arc_from_raw(context)?;
+
+    // 上下文要按 D3D9 的适配器建，adapter_type 要与它一致且不是 DXVA。规范把这两种都归
+    // CL_INVALID_OPERATION（"no devices in context that support adapter_type"）
+    dx9::check_surface_adapter(object, adapter_type, &c)?;
+
+    // _surface_info 与它里面的 resource 都不能为空，规范把两者归 CL_INVALID_VALUE
+    if surface_info.is_null() {
+        ext_mem_reject(object, "surface_info", 0, "surface_info is NULL");
+        return Err(CL_INVALID_VALUE);
+    }
+
+    // SAFETY: 调用方保证 surface_info 指向一个 cl_dx9_surface_info_khr
+    let info = unsafe { *surface_info.cast::<cl_dx9_surface_info_khr>() };
+    let surface = info.resource.cast::<c_void>();
+    if surface.is_null() {
+        ext_mem_reject(
+            object,
+            "surface_info->resource",
+            0,
+            "surface_info->resource is NULL",
+        );
+        return Err(CL_INVALID_VALUE);
+    }
+
+    // CL_INVALID_OPERATION if there are no devices in context that support images
+    if c.devs.iter().all(|d| !d.caps.has_images) {
+        ext_mem_reject(
+            object,
+            "devices",
+            0,
+            "no device in the context supports images (caps.has_images)",
+        );
+        return Err(CL_INVALID_OPERATION);
+    }
+
+    // 表面描述：格式、池、宽高与多重采样类型。空指针只在这里前判过，GetDesc 失败时拒绝
+    let desc = dx9::surface_desc(object, surface)?;
+
+    // 表面要由上下文那台 D3D9 设备建。上面已判过上下文带适配器
+    if let Some(adapter) = &c.d3d9_adapter {
+        dx9::check_surface_device(object, surface, adapter)?;
+    }
+
+    // 池：D3DPOOL_DEFAULT 与 D3DPOOL_SYSTEMMEM 两种都收，其余拒绝
+    dx9::check_surface_pool(object, &desc)?;
+    // 格式按三张表的交集换，表外的拒绝并写原因
+    dx9::check_format(object, desc.format)?;
+    // 平面号：NV12 取 0、1，其余格式取 0
+    dx9::check_plane(object, desc.format, plane)?;
+    // 共享句柄：0 表示没有（走拷贝式路径），非 0 时要是 32 位的全局共享句柄
+    let handle = info.shared_handle as usize as u64;
+    dx9::check_surface_handle(object, handle)?;
+
+    // 同一表面的同一平面已建过对象时返回 CL_INVALID_DX9_MEDIA_SURFACE_KHR，不限于本上下文。
+    // 登记放在导入之前，第二次建不再另取句柄、另导入一份；之后哪一步失败，登记与表面的
+    // 引用随 d3d_mem 一起去掉。两个平面各自导入一次：底层同一块 BO 由 gallium 按句柄去重，
+    // 第二次打开在 kmod 的句柄表命中后立刻关掉，只多一次打开的开销
+    let Some(mut d3d_mem) = D3DShare::from_d3d9(adapter_type, info, plane) else {
+        let reason = "an OpenCL memory object was already created from this surface plane";
+        ext_mem_reject(object, "surface", info.resource as i64, reason);
+        ext_mem_reject(object, "plane", plane as i64, reason);
+        return Err(CL_INVALID_DX9_MEDIA_SURFACE_KHR);
+    };
+
+    // 平面换成 OpenCL 的图像格式。表外与被拒的平面已在上面拒绝，这里只写映射
+    let format = dx9::cl_format(object, desc.format, plane)?;
+
+    // CL_INVALID_VALUE if values specified in flags are not valid：0 按 CL_MEM_READ_WRITE
+    if flags == 0 {
+        flags = CL_MEM_READ_WRITE.into();
+    }
+    d3d9_validate_flags(object, flags)?;
+
+    // 设备要支持这个 OpenCL 图像格式与用法
+    let filtered_flags = filter_image_access_flags(flags);
+    let supported = c
+        .devs
+        .iter()
+        .filter_map(|d| d.formats.get(&format))
+        .filter_map(|f| f.get(&CL_MEM_OBJECT_IMAGE2D))
+        .any(|f| *f & filtered_flags == filtered_flags);
+    if !supported {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_order as i64,
+            "no device in the context supports the OpenCL image format of this D3D9 format",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    }
+
+    let Some(elem_size) = format.pixel_size() else {
+        ext_mem_reject(
+            object,
+            "OpenCL image format",
+            format.image_channel_data_type as i64,
+            "OpenCL image format has no pixel size",
+        );
+        return Err(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR);
+    };
+
+    // NV12 的色度平面是半宽半高，其余平面是表面的宽高
+    let (width, height) = dx9::plane_extent(desc.format, plane, &desc);
+
+    // 选路：带共享句柄的 DEFAULT 池表面走零拷贝，其余可读回的表面走 CPU 暂存（见
+    // rusticl_dx9.h 的"资源走哪条路"一节）。三种都不收时 route 已经按原因拒绝
+    let (route, route_reason) = dx9::route(object, &desc, handle)?;
+    dx9::log_route(object, route, route_reason);
+
+    // 句柄按外部内存的属性表交给导入路径。D3D9 的句柄是全局共享句柄，用 KMT 那个键：
+    // core/memory.rs 按键选 WINSYS_HANDLE_TYPE_SHARED。拷贝式的不导入，属性表为空
+    let props = match route {
+        dx9::Route::ZeroCopy => {
+            let mut raw_props: [cl_mem_properties; 3] = [
+                CL_EXTERNAL_MEMORY_HANDLE_OPAQUE_WIN32_KMT_KHR as cl_mem_properties,
+                handle as cl_mem_properties,
+                0,
+            ];
+            parse_mem_properties(raw_props.as_mut_ptr())?
+        }
+        dx9::Route::CpuStaging => parse_mem_properties(ptr::null())?,
+    };
+
+    // 宽高按平面取。资源在设备上的行距、色度平面偏移与大小由 gallium 从建侧的私有数据取，
+    // 映射与读写时经 texture_map 的传输对象生效。desc 里的行距与层距是主机一侧的紧排布局，
+    // 不经 validate_image_desc，所以在这里补上
+    let mut image_desc = cl_image_desc {
+        image_type: CL_MEM_OBJECT_IMAGE2D,
+        image_width: width as usize,
+        image_height: height as usize,
+        ..Default::default()
+    };
+    image_desc.set_packed_pitches(elem_size.into());
+    // 外部内存的形状判定要的是"应用给的行距与层距"：这条入口的应用不给，按 0 判
+    let ext_app_pitch = (0, 0);
+
+    // 拷贝式的对象挂上 D3D9 一侧的暂存表面。只建表面，不拷贝
+    if route == dx9::Route::CpuStaging {
+        let Some(adapter) = &c.d3d9_adapter else {
+            ext_mem_reject(
+                object,
+                "CL_CONTEXT_ADAPTER_D3D9_KHR",
+                0,
+                "the context has no D3D9 media adapter to build the staging surface on",
+            );
+            return Err(CL_INVALID_DX9_MEDIA_SURFACE_KHR);
+        };
+        let shadow = dx9::Shadow::cpu(
+            object, adapter, surface, &desc, plane, width, height, flags,
+        )?;
+        d3d_mem.set_d3d9_shadow(Arc::new(shadow));
+    }
+
+    let mem = MemBase::new_image(
+        c,
+        None,
+        flags,
+        &format,
+        image_desc,
+        elem_size,
+        ptr::null_mut(),
+        props,
+        Some(d3d_mem),
+        ext_app_pitch,
+        plane,
+    )?;
+
+    Ok(mem.into_cl())
+}
+
+// ---- cl_khr_dx9_media_sharing：acquire 与 release ------------------------------
+
+// 上下文、同一上下文与记账：两个入口共用。队列的上下文没带 D3D9 适配器时按
+// CL_INVALID_CONTEXT 拒绝（规范：context associated with command_queue was not created from
+// a device that can share the media surface）
+#[cfg(windows)]
+fn check_d3d9_objects(
+    q: &Arc<Queue>,
+    object: &str,
+    objs: &[Mem],
+    acquire: bool,
+) -> CLResult<()> {
+    if q.context.d3d9_adapter.is_none() {
+        ext_mem_reject(
+            object,
+            "CL_CONTEXT_ADAPTER_D3D9_KHR",
+            0,
+            "the context of the command queue was not created with a D3D9 media adapter",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    if let Some(obj) = objs
+        .iter()
+        .find(|obj| !Arc::ptr_eq(&obj.context, &q.context))
+    {
+        ext_mem_reject(
+            object,
+            "memory object",
+            &**obj as *const MemBase as usize as i64,
+            "memory object is not from the context of the command queue",
+        );
+        return Err(CL_INVALID_CONTEXT);
+    }
+
+    let mut seen = HashSet::new();
+    for obj in objs {
+        let duplicate = !seen.insert(&**obj as *const MemBase as usize);
+        dx9::check_state(object, obj, duplicate, acquire)?;
+    }
+
+    Ok(())
+}
+
+// acquire 与 release 成功入队后的一行：首个对象、对象数、同步路径与结果
+#[cfg(windows)]
+fn log_interop_result_d3d9(object: &str, objs: &[Mem], path: dx9::SyncPath) {
+    eprintln!(
+        "rusticl: cl_khr_dx9_media_sharing: {}: memory object = {} count = {} sync path = {} result = CL_SUCCESS",
+        object,
+        &*objs[0] as *const MemBase as usize,
+        objs.len(),
+        path.name(),
+    );
+}
+
+// 拷贝式对象（CPU 暂存）：对象表里挂着 D3D9 拷贝状态的那些，连同 CL 一侧的对象
+#[cfg(windows)]
+fn d3d9_shadows(objs: &[Mem]) -> Vec<(dx9::ClObject, Arc<dx9::Shadow>)> {
+    objs.iter()
+        .filter_map(|obj| {
+            obj.d3d9_shadow()
+                .map(|shadow| (dx9::ClObject::of(obj), shadow.clone()))
+        })
+        .collect()
+}
+
+// 在一把 InteropLock 里把表里的对象依次拷入（acquire）或拷回（release）
+#[cfg(windows)]
+fn d3d9_copy_all(
+    lock: &dx9::InteropLock,
+    object: &str,
+    shadows: &[(dx9::ClObject, Arc<dx9::Shadow>)],
+    acquire: bool,
+) -> CLResult<()> {
+    for (_, shadow) in shadows {
+        if acquire {
+            lock.copy_in(object, shadow)?;
+        } else {
+            lock.copy_out(object, shadow)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueAcquireDX9MediaSurfacesKHR)]
+fn enqueue_acquire_dx9_media_surfaces(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueAcquireDX9MediaSurfacesKHR";
+    dx9::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    // 0 个对象且对象表为空：不同步、不改状态，回成功。应用要了事件时照样排一条空命令
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_ACQUIRE_DX9_MEDIA_SURFACES_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d9_objects(&q, object, &objs, true)?;
+
+    let interop = q.context.d3d9_interop()?;
+
+    // 拷贝式对象：D3D9 一侧的读回在本线程上持锁做完（GetRenderTargetData 加 LockRect），
+    // CL 一侧的写入在这条命令执行时按队列顺序排在此后的内核之前
+    let shadows = d3d9_shadows(&objs);
+    if !shadows.is_empty() {
+        let lock = interop.lock();
+        d3d9_copy_all(&lock, object, &shadows, true)?;
+    }
+
+    // 事件查询这条路的代价：CPU 等到 D3D9 的命令做完。D3D9 一侧的调用在本线程（应用调用
+    // acquire 的线程）上做：设备同一时刻只许一个线程调用
+    if interop.path() == dx9::SyncPath::EventQuery {
+        interop.lock().drain(object)?;
+    }
+
+    let cpu = shadows.clone();
+    let write_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.write_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    for obj in &objs {
+        obj.set_acquired(true);
+    }
+
+    let res = create_and_queue(
+        q,
+        CL_COMMAND_ACQUIRE_DX9_MEDIA_SURFACES_KHR,
+        evs,
+        event,
+        false,
+        Box::new(move |_, ctx| write_cpu(&**ctx)),
+    );
+
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(false);
+        }
+        return res;
+    }
+
+    log_interop_result_d3d9(object, &objs, interop.path());
+    res
+}
+
+#[cfg(windows)]
+#[cl_entrypoint(clEnqueueReleaseDX9MediaSurfacesKHR)]
+fn enqueue_release_dx9_media_surfaces(
+    command_queue: cl_command_queue,
+    num_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
+) -> CLResult<()> {
+    let object = "clEnqueueReleaseDX9MediaSurfacesKHR";
+    dx9::feature_gate(object)?;
+    let q = Queue::arc_from_raw(command_queue)?;
+    let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+    let objs = interop_object_vec(object, num_objects, mem_objects)?;
+
+    if objs.is_empty() {
+        return create_and_queue(
+            q,
+            CL_COMMAND_RELEASE_DX9_MEDIA_SURFACES_KHR,
+            evs,
+            event,
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+    }
+
+    check_d3d9_objects(&q, object, &objs, false)?;
+
+    let interop = q.context.d3d9_interop()?;
+    let queue = q.clone();
+
+    // 要拷回的拷贝式对象（CL_MEM_READ_ONLY 的不拷回）。CL 一侧的读回在这条命令执行时由
+    // 队列工作线程做，本线程等它做完再把主机缓冲交给 D3D9
+    let copies: Vec<(dx9::ClObject, Arc<dx9::Shadow>)> = d3d9_shadows(&objs)
+        .into_iter()
+        .filter(|(_, shadow)| shadow.copies_back())
+        .collect();
+    let cpu = copies.clone();
+    let read_cpu = move |ctx: &QueueContext| -> CLResult<()> {
+        for (cl, shadow) in &cpu {
+            shadow.read_cl(cl, ctx)?;
+        }
+        Ok(())
+    };
+
+    // 读回单独一条内部命令，排在本命令之前：应用线程等的是它，不是本命令——本命令要等本次
+    // 调用的等待表，而等待表里可能有应用在入口返回之后才置位的用户事件
+    let read_back = d3d_read_back(
+        &q,
+        CL_COMMAND_BARRIER,
+        Box::new(move |_, ctx| read_cpu(&**ctx)),
+    );
+
+    // 本次调用的等待表里有几项是用户事件：只用来写一行说明（入口不等等待表）
+    let wait_list_user_events = evs.iter().filter(|ev| ev.is_user()).count() as u32;
+
+    for obj in &objs {
+        obj.set_acquired(false);
+    }
+
+    let res = create_and_queue(
+        q,
+        CL_COMMAND_RELEASE_DX9_MEDIA_SURFACES_KHR,
+        evs,
+        event,
+        false,
+        Box::new(|_, _| Ok(())),
+    );
+
+    if res.is_err() {
+        for obj in &objs {
+            obj.set_acquired(true);
+        }
+        return res;
+    }
+
+    // 提交：读回那条内部命令与本命令都交给队列工作线程，入口不等
+    queue.flush(false)?;
+
+    // 入口在应用线程上等什么：D3D9 没有栅栏，事件查询这条路与有要拷回的对象时都等本队列此前
+    // 提交的工作；此后应用发出的 D3D9 命令不会读到旧内容，也不必在 D3D9 的设备上再排空
+    let entry_wait = d3d_entry_wait(
+        interop.path().wait_path(),
+        !copies.is_empty(),
+        false,
+        wait_list_user_events,
+    );
+    if entry_wait == ENTRY_WAIT_PRIOR_WORK {
+        let _ = read_back.wait();
+    } else if wait_list_user_events != 0 {
+        d3d_log_wait_list_skip(object, wait_list_user_events);
+    }
+
+    // 拷回：在入口返回之前排进 D3D9，release 事件在拷回之后才完成。读回没跑（此前的工作失败）
+    // 时不拷回，D3D9 一侧的资源保持 acquire 之前的内容，理由与日志见 InteropLock::copy_out
+    if !copies.is_empty() {
+        let lock = interop.lock();
+        d3d9_copy_all(&lock, object, &copies, false)?;
+    }
+
+    log_interop_result_d3d9(object, &objs, interop.path());
+    Ok(())
 }
 
 #[cl_entrypoint(clGetSupportedImageFormats)]
@@ -3321,7 +5893,15 @@ fn enqueue_acquire_gl_objects(
     // will complete before execution of any OpenCL commands following the clEnqueueAcquireGLObjects
     // which affect or access any of those memory objects. If a non-NULL event object is returned,
     // it will report completion only after completion of such OpenGL commands.
-    let fence_fd = q.context.flush_gl_mem_objects(&objs)?;
+    // Windows 上 flush 在应用线程上等 GLsync 做完，返回的 waited_gl_sync 进日志；Linux
+    // 上返回 fd，由下面导入成栅栏。
+    let flush = q.context.flush_gl_mem_objects(&objs)?;
+    let fence_fd = flush.fence_fd;
+    // 日志用的首个对象与个数在 objs 移进工作函数之前取好
+    #[cfg(windows)]
+    let log_first = objs.first().map(|o| &**o as *const MemBase as usize);
+    #[cfg(windows)]
+    let log_count = objs.len();
     create_and_queue(
         q,
         CL_COMMAND_ACQUIRE_GL_OBJECTS,
@@ -3337,6 +5917,16 @@ fn enqueue_acquire_gl_objects(
             copy_cube_to_slice(ctx, &objs)
         }),
     )
+    .map(|res| {
+        #[cfg(windows)]
+        log_interop_result_gl(
+            "clEnqueueAcquireGLObjects",
+            log_first,
+            log_count,
+            flush.waited_gl_sync,
+        );
+        res
+    })
 }
 
 #[cl_entrypoint(clEnqueueReleaseGLObjects)]
@@ -3363,6 +5953,11 @@ fn enqueue_release_gl_objects(
         return Err(CL_INVALID_GL_OBJECT);
     }
 
+    // 日志用的首个对象与个数在 objs 移进工作函数之前取好
+    #[cfg(windows)]
+    let log_first = objs.first().map(|o| &**o as *const MemBase as usize);
+    #[cfg(windows)]
+    let log_count = objs.len();
     create_and_queue(
         q,
         CL_COMMAND_RELEASE_GL_OBJECTS,
@@ -3371,28 +5966,234 @@ fn enqueue_release_gl_objects(
         false,
         Box::new(move |_, ctx| copy_slice_to_cube(ctx, &objs)),
     )
+    .map(|res| {
+        #[cfg(windows)]
+        log_interop_result_gl("clEnqueueReleaseGLObjects", log_first, log_count, false);
+        res
+    })
+}
+
+// 外部内存 acquire 与 release 共用的对象检查，错误码取自两个入口的错误表
+// [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+#[cfg(windows)]
+fn check_ext_mem_objects(q: &Arc<Queue>, object: &str, objs: &[Mem], acquire: bool) -> CLResult<()> {
+    for obj in objs {
+        let addr = &**obj as *const MemBase as usize as i64;
+
+        // 对象所属的上下文不含队列的设备：CL_INVALID_COMMAND_QUEUE（规范原文）。属于另一个
+        // 含这台设备的上下文：规范没有这一条，照对象与队列上下文不符时的通常做法回
+        // CL_INVALID_CONTEXT
+        if !Arc::ptr_eq(&obj.context, &q.context) {
+            if !obj.context.devs.iter().any(|&d| ptr::eq(d, q.device)) {
+                ext_mem_reject(
+                    object,
+                    "memory object",
+                    addr,
+                    "memory object belongs to a context that does not contain the device of the command queue",
+                );
+                return Err(CL_INVALID_COMMAND_QUEUE);
+            }
+            ext_mem_reject(
+                object,
+                "memory object",
+                addr,
+                "memory object is not from the context of the command queue",
+            );
+            return Err(CL_INVALID_CONTEXT);
+        }
+
+        // 只收按外部句柄导入的对象，由 D3D11 资源建的对象也拒（rusticl_ext_mem_win32_check_object）；
+        // 队列所在设备要在对象导入时的设备表里，设备表只列一部分设备时，对象在没列出的设备上
+        // 没有存储（rusticl_ext_mem_win32_check_queue_device）。错误码按原因换
+        // SAFETY: 两个纯函数，只看整数
+        let status = unsafe {
+            let kind =
+                rusticl_ext_mem_win32_check_object(obj.is_imported().into(), obj.is_d3d11().into());
+            if kind != RUSTICL_EXT_MEM_WIN32_OK {
+                kind
+            } else {
+                rusticl_ext_mem_win32_check_queue_device(obj.has_storage_on(q.device).into())
+            }
+        };
+        if status != RUSTICL_EXT_MEM_WIN32_OK {
+            ext_mem_reject(object, "memory object", addr, ext_mem_status_name(status));
+            // SAFETY: 纯函数，只看一个整数
+            return Err(unsafe { rusticl_ext_mem_win32_acquire_error(status) });
+        }
+    }
+
+    // 重复 acquire 与未 acquire 就 release 的行为由实现定义
+    // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]；
+    // 本实现拒绝，返回 CL_INVALID_VALUE。同一个对象在表里出现两次按重复处理
+    let mut seen = HashSet::new();
+    for obj in objs {
+        let addr = &**obj as *const MemBase as usize;
+        let wrong_state = if acquire {
+            obj.is_acquired()
+        } else {
+            !obj.is_acquired()
+        };
+        if wrong_state || !seen.insert(addr) {
+            ext_mem_reject(
+                object,
+                "memory object",
+                addr as i64,
+                if acquire {
+                    "memory object is already acquired, or is listed more than once"
+                } else {
+                    "memory object is not acquired, or is listed more than once"
+                },
+            );
+            return Err(CL_INVALID_VALUE);
+        }
+    }
+
+    Ok(())
 }
 
 #[cl_entrypoint(clEnqueueAcquireExternalMemObjectsKHR)]
 fn enqueue_acquire_external_mem_objects(
-    _command_queue: cl_command_queue,
-    _num_mem_objects: cl_uint,
-    _mem_objects: *const cl_mem,
-    _num_events_in_wait_list: cl_uint,
-    _event_wait_list: *const cl_event,
-    _event: *mut cl_event,
+    command_queue: cl_command_queue,
+    num_mem_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
 ) -> CLResult<()> {
-    Err(CL_INVALID_OPERATION)
+    // 其它平台不报 cl_khr_external_memory：没有可导入的外部句柄，调用照旧回不支持
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            command_queue,
+            num_mem_objects,
+            mem_objects,
+            num_events_in_wait_list,
+            event_wait_list,
+            event,
+        );
+        Err(CL_INVALID_OPERATION)
+    }
+
+    #[cfg(windows)]
+    {
+        let object = "clEnqueueAcquireExternalMemObjectsKHR";
+        let q = Queue::arc_from_raw(command_queue)?;
+        let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+        let objs = interop_object_vec(object, num_mem_objects, mem_objects)?;
+
+        // 0 个对象且对象表为空：等列表里的事件做完后直接完成，并更新完成事件
+        // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+        if objs.is_empty() {
+            return create_and_queue(
+                q,
+                CL_COMMAND_ACQUIRE_EXTERNAL_MEM_OBJECTS_KHR,
+                evs,
+                event,
+                false,
+                Box::new(|_, _| Ok(())),
+            );
+        }
+
+        check_ext_mem_objects(&q, object, &objs, true)?;
+
+        // 状态在入队时改：后面的 release 与内核都按队列顺序看到新状态
+        for obj in &objs {
+            obj.set_acquired(true);
+        }
+
+        // 同步沿用共享栅栏的做法：D3D11 一侧先把可共享的监视栅栏推到点 v，CL 的提交在
+        // GPU 侧等 fence >= v。栅栏的导入口在外部信号量一侧，这里没有可等的栅栏，所以
+        // acquire 只作为一条命令排在它之前的命令之后。
+        let work: EventSig = Box::new(move |_, _| Ok(()));
+        let res = create_and_queue(
+            q,
+            CL_COMMAND_ACQUIRE_EXTERNAL_MEM_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            work,
+        );
+
+        // 入队失败时把状态退回去，避免对象一直记着"由 CL 持有"
+        if res.is_err() {
+            for obj in &objs {
+                obj.set_acquired(false);
+            }
+        }
+
+        res
+    }
 }
 
 #[cl_entrypoint(clEnqueueReleaseExternalMemObjectsKHR)]
 fn enqueue_release_external_mem_objects(
-    _command_queue: cl_command_queue,
-    _num_mem_objects: cl_uint,
-    _mem_objects: *const cl_mem,
-    _num_events_in_wait_list: cl_uint,
-    _event_wait_list: *const cl_event,
-    _event: *mut cl_event,
+    command_queue: cl_command_queue,
+    num_mem_objects: cl_uint,
+    mem_objects: *const cl_mem,
+    num_events_in_wait_list: cl_uint,
+    event_wait_list: *const cl_event,
+    event: *mut cl_event,
 ) -> CLResult<()> {
-    Err(CL_INVALID_OPERATION)
+    // 其它平台不报 cl_khr_external_memory：没有可导入的外部句柄，调用照旧回不支持
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            command_queue,
+            num_mem_objects,
+            mem_objects,
+            num_events_in_wait_list,
+            event_wait_list,
+            event,
+        );
+        Err(CL_INVALID_OPERATION)
+    }
+
+    #[cfg(windows)]
+    {
+        let object = "clEnqueueReleaseExternalMemObjectsKHR";
+        let q = Queue::arc_from_raw(command_queue)?;
+        let evs = event_list_from_cl(&q, num_events_in_wait_list, event_wait_list)?;
+        let objs = interop_object_vec(object, num_mem_objects, mem_objects)?;
+
+        // 0 个对象且对象表为空：同 acquire
+        // [参考: OpenCL 规范 opencl_runtime_layer.asciidoc]
+        if objs.is_empty() {
+            return create_and_queue(
+                q,
+                CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR,
+                evs,
+                event,
+                false,
+                Box::new(|_, _| Ok(())),
+            );
+        }
+
+        check_ext_mem_objects(&q, object, &objs, false)?;
+
+        // 状态在入队时改，理由同 acquire
+        for obj in &objs {
+            obj.set_acquired(false);
+        }
+
+        // 同步沿用共享栅栏的做法：CL 的提交末尾把自己的栅栏推到点 w，D3D11 一侧在后续
+        // 命令前等这一份。栅栏的导出口同样在外部信号量一侧，所以这里只把 release 排成一条
+        // 命令，完成事件代表此前提交的 CL 命令都做完了。
+        let work: EventSig = Box::new(move |_, _| Ok(()));
+        let res = create_and_queue(
+            q,
+            CL_COMMAND_RELEASE_EXTERNAL_MEM_OBJECTS_KHR,
+            evs,
+            event,
+            false,
+            work,
+        );
+
+        if res.is_err() {
+            for obj in &objs {
+                obj.set_acquired(true);
+            }
+        }
+
+        res
+    }
 }

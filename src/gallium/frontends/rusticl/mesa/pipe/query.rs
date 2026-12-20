@@ -29,7 +29,7 @@ where
 {
     // The external interface to create a new query
     pub fn new(ctx: &PipeContext) -> Option<PipeQuery<'_, <Self as QueryResultTrait>::ResType>> {
-        PipeQuery::<<Self as QueryResultTrait>::ResType>::new(ctx, Q)
+        PipeQuery::<<Self as QueryResultTrait>::ResType>::new(ctx, Q as u32)
     }
 }
 

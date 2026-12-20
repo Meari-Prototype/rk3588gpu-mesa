@@ -268,9 +268,9 @@ impl SPIRVBin {
                         } else {
                             Default::default()
                         },
-                        access_qualifier: clc_kernel_arg_access_qualifier(a.access_qualifier),
+                        access_qualifier: clc_kernel_arg_access_qualifier(a.access_qualifier as _),
                         address_qualifier: a.address_qualifier,
-                        type_qualifier: clc_kernel_arg_type_qualifier(a.type_qualifier),
+                        type_qualifier: clc_kernel_arg_type_qualifier(a.type_qualifier as _),
                     })
                     .collect()
             }
@@ -438,8 +438,8 @@ impl Drop for SPIRVBin {
 impl SPIRVKernelArg {
     pub fn serialize(&self, blob: &mut blob) {
         unsafe {
-            blob_write_uint32(blob, self.access_qualifier.0);
-            blob_write_uint32(blob, self.type_qualifier.0);
+            blob_write_uint32(blob, self.access_qualifier.0 as u32);
+            blob_write_uint32(blob, self.type_qualifier.0 as u32);
 
             blob_write_string(blob, self.name.as_ptr());
             blob_write_string(blob, self.type_name.as_ptr());
@@ -470,9 +470,9 @@ impl SPIRVKernelArg {
                 //         blob to overrun state if none was found.
                 name: CStr::from_ptr(name).to_owned(),
                 type_name: CStr::from_ptr(type_name).to_owned(),
-                access_qualifier: clc_kernel_arg_access_qualifier(access_qualifier),
+                access_qualifier: clc_kernel_arg_access_qualifier(access_qualifier as _),
                 address_qualifier: address_qualifier,
-                type_qualifier: clc_kernel_arg_type_qualifier(type_qualifier),
+                type_qualifier: clc_kernel_arg_type_qualifier(type_qualifier as _),
             })
         }
     }

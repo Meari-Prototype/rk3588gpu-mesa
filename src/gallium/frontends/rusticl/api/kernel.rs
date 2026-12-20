@@ -612,9 +612,8 @@ fn set_kernel_exec_info(
         }
     };
 
-    // CL_INVALID_OPERATION for CL_KERNEL_EXEC_INFO_SVM_PTRS and
-    // CL_KERNEL_EXEC_INFO_SVM_FINE_GRAIN_SYSTEM if no devices in the context associated with kernel
-    // support SVM.
+    // CL_INVALID_OPERATION if param_name is CL_KERNEL_EXEC_INFO_SVM_PTRS and no devices in the
+    // context associated with kernel support SVM.
     let check_svm_support = || {
         if devs.iter().all(|dev| !dev.api_svm_supported()) {
             Err(CL_INVALID_OPERATION)
@@ -670,7 +669,6 @@ fn set_kernel_exec_info(
         }
         CL_KERNEL_EXEC_INFO_SVM_FINE_GRAIN_SYSTEM
         | CL_KERNEL_EXEC_INFO_SVM_FINE_GRAIN_SYSTEM_ARM => {
-            check_svm_support()?;
             let val = unsafe {
                 cl_slice::from_raw_parts_bytes_len::<cl_bool>(param_value, param_value_size)?
             };
@@ -681,7 +679,7 @@ fn set_kernel_exec_info(
             }
 
             // CL_INVALID_OPERATION if param_name is CL_KERNEL_EXEC_INFO_SVM_FINE_GRAIN_SYSTEM and
-            // param_value is CL_TRUE but no devices in context associated with kernel support
+            // param_value is CL_TRUE and no devices in the context associated with kernel support
             // fine-grain system SVM allocations.
             if val[0] == CL_TRUE && devs.iter().all(|dev| !dev.system_svm_supported()) {
                 return Err(CL_INVALID_OPERATION);
@@ -694,6 +692,34 @@ fn set_kernel_exec_info(
     Ok(())
 }
 
+/// D3D 互操作（cl_khr_d3d11_sharing、cl_khr_d3d10_sharing 与 cl_khr_dx9_media_sharing）：
+/// 内核命令入队时，参数里引用的 D3D 对象都要已 acquire。判定与错误码按对象的 API 分派，
+/// 见 core/d3d_share.rs 的 check_use。
+///
+/// 设参数只把对象绑到内核上，取得状态在命令真正要用这些对象时才判：应用可以先设参数再
+/// acquire（clinterop 的 d3d11tex 就这么做）。参数表存的是弱引用，对象已销毁的跳过：
+/// 那种情况入队本身也用不了它。
+#[cfg(windows)]
+fn check_d3d_args(object: &str, k: &Kernel) -> CLResult<()> {
+    for arg in k.arg_values().iter().flatten() {
+        match arg {
+            KernelArgValue::Buffer(buffer) => {
+                if let Some(buffer) = buffer.upgrade() {
+                    crate::core::d3d_share::check_use(object, &**buffer)?;
+                }
+            }
+            KernelArgValue::Image(image) => {
+                if let Some(image) = image.upgrade() {
+                    crate::core::d3d_share::check_use(object, &**image)?;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
 #[cl_entrypoint(clEnqueueNDRangeKernel)]
 fn enqueue_ndrange_kernel(
     command_queue: cl_command_queue,
@@ -701,7 +727,7 @@ fn enqueue_ndrange_kernel(
     work_dim: cl_uint,
     global_work_offset: *const usize,
     global_work_size: *const usize,
-    local_work_size: *const usize,
+    local_work_size_ptr: *const usize,
     num_events_in_wait_list: cl_uint,
     event_wait_list: *const cl_event,
     event: *mut cl_event,
@@ -734,8 +760,14 @@ fn enqueue_ndrange_kernel(
 
     // we assume the application gets it right and doesn't pass shorter arrays then actually needed.
     let global_work_size = unsafe { kernel_work_arr_or_default(global_work_size, work_dim) };
-    let local_work_size = unsafe { kernel_work_arr_or_default(local_work_size, work_dim) };
+    let local_work_size = unsafe { kernel_work_arr_or_default(local_work_size_ptr, work_dim) };
     let global_work_offset = unsafe { kernel_work_arr_or_default(global_work_offset, work_dim) };
+
+    // CL_INVALID_WORK_GROUP_SIZE if local_work_size is not NULL and if the total number of
+    // work-items in the work-group is zero
+    if !local_work_size_ptr.is_null() && local_work_size.iter().any(|&l| l == 0) {
+        return Err(CL_INVALID_WORK_GROUP_SIZE);
+    }
 
     let device_bits = q.device.address_bits();
     let device_max = u64::MAX >> (u64::BITS - device_bits);
@@ -795,6 +827,11 @@ fn enqueue_ndrange_kernel(
     if threads != 0 && threads > k.max_threads_per_block(q.device) {
         return Err(CL_INVALID_WORK_GROUP_SIZE);
     }
+
+    // D3D 互操作：参数里的 D3D 对象都要已 acquire。检查放在全部参数校验
+    // 之后，入队之前
+    #[cfg(windows)]
+    check_d3d_args("clEnqueueNDRangeKernel", &k)?;
 
     // If global_work_size is NULL, or the value in any passed dimension is 0 then the kernel
     // command will trivially succeed after its event dependencies are satisfied and subsequently

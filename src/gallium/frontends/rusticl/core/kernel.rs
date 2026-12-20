@@ -36,6 +36,8 @@ use std::ops::Not;
 use std::os::raw::c_void;
 use std::ptr;
 use std::slice;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::Weak;
@@ -180,9 +182,10 @@ impl KernelArg {
                 clc_kernel_arg_address_qualifier::CLC_KERNEL_ARG_ADDRESS_GLOBAL => {
                     if unsafe { glsl_type_is_image(nir.type_) } {
                         let access = nir.data.access();
-                        if access == gl_access_qualifier::ACCESS_NON_WRITEABLE.0 {
+                        // gl_access_qualifier 在 MSVC 上是 i32 的 newtype，access 是 u32。
+                        if access == gl_access_qualifier::ACCESS_NON_WRITEABLE.0 as u32 {
                             KernelArgType::Texture
-                        } else if access == gl_access_qualifier::ACCESS_NON_READABLE.0 {
+                        } else if access == gl_access_qualifier::ACCESS_NON_READABLE.0 as u32 {
                             KernelArgType::Image
                         } else {
                             KernelArgType::RWImage
@@ -697,7 +700,7 @@ fn compile_nir_to_args(
     mut nir: NirShader,
     args: &[spirv::SPIRVKernelArg],
     lib_clc: &NirShader,
-) -> (Vec<KernelArg>, NirShader) {
+) -> Result<(Vec<KernelArg>, NirShader), &'static CStr> {
     // this is a hack until we support fp16 properly and check for denorms inside vstore/vload_half
     nir.preserve_fp16_denorms();
 
@@ -729,7 +732,9 @@ fn compile_nir_to_args(
         progress
     } {}
     nir.inline(lib_clc);
-    nir.cleanup_functions();
+    nir = nir
+        .cleanup_functions()
+        .ok_or(c"nir_shader not fully linked")?;
     // that should free up tons of memory
     nir.sweep_mem();
 
@@ -743,7 +748,7 @@ fn compile_nir_to_args(
 
     opt_nir(&mut nir, dev, false);
 
-    (KernelArg::from_spirv_nir(args, &mut nir), nir)
+    Ok((KernelArg::from_spirv_nir(args, &mut nir), nir))
 }
 
 fn compile_nir_prepare_for_variants(
@@ -1047,7 +1052,11 @@ fn compile_nir_variant(
     }
     res.input_size = nir.uniform_size();
 
-    nir_pass!(nir, nir_lower_convert_alu_types, None);
+    nir_pass!(
+        nir,
+        nir_lower_convert_alu_types,
+        nir_options.lower_convert_alu_types
+    );
     nir_pass!(nir, nir_opt_intrinsics);
 
     opt_nir(nir, dev, true);
@@ -1223,16 +1232,18 @@ pub(super) fn convert_spirv_to_nir(
     args: &[spirv::SPIRVKernelArg],
     spec_constants: &HashMap<u32, nir_const_value>,
     dev: &'static Device,
-) -> SPIRVToNirResult {
+) -> Result<SPIRVToNirResult, &'static CStr> {
     let cache = dev.screen().shader_cache();
-    let key = build.hash_key(cache.as_ref(), name, spec_constants);
+    let key = build.hash_key(cache.as_ref(), name, spec_constants, &dev.lib_clc);
     let spirv_info = build.kernel_info(name).unwrap();
 
-    cache
+    match cache
         .as_ref()
         .and_then(|cache| cache.get(&mut key?))
         .and_then(|entry| SPIRVToNirResult::deserialize(&entry, dev, spirv_info))
-        .unwrap_or_else(|| {
+    {
+        Some(entry) => Ok(entry),
+        None => {
             let nir = build.to_nir(name, dev, spec_constants);
 
             if Platform::dbg().nir {
@@ -1240,7 +1251,7 @@ pub(super) fn convert_spirv_to_nir(
                 nir.print();
             }
 
-            let (mut args, nir) = compile_nir_to_args(dev, nir, args, &dev.lib_clc);
+            let (mut args, nir) = compile_nir_to_args(dev, nir, args, &dev.lib_clc)?;
             let (default_build, optimized) = compile_nir_remaining(dev, nir, &args, name);
 
             for build in [Some(&default_build), optimized.as_ref()].into_iter() {
@@ -1266,8 +1277,15 @@ pub(super) fn convert_spirv_to_nir(
                 }
             }
 
-            SPIRVToNirResult::new(dev, spirv_info, args, default_build, optimized)
-        })
+            Ok(SPIRVToNirResult::new(
+                dev,
+                spirv_info,
+                args,
+                default_build,
+                optimized,
+            ))
+        }
+    }
 }
 
 fn extract<'a, const S: usize>(buf: &'a mut &[u8]) -> &'a [u8; S] {
@@ -1559,13 +1577,47 @@ impl Kernel {
 
         self.optimize_local_size(q.device, work_dim, &mut grid, &mut block);
 
+        let kernel_name = self.name.clone();
+
         Ok(Box::new(move |cl_ctx, ctx| {
+            // 每次提交的工作组数：硬件每维的上限，线程数超过一个提交的上限时再按
+            // launch_grid_steps 收缩。不超过上限时 grid_steps 就是硬件上限。
             let hw_max_grid = ctx.dev.max_grid_size();
+            let threads_per_group = block.iter().map(|&b| b as usize).product::<usize>();
+            let max_launch_threads = Platform::dbg().max_launch_threads;
+            let grid_steps =
+                launch_grid_steps(grid, threads_per_group, hw_max_grid, max_launch_threads);
+
+            if grid_steps != hw_max_grid {
+                static LOGGED: AtomicBool = AtomicBool::new(false);
+
+                if !LOGGED.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "rusticl: launch of kernel {} with {} threads ({}x{}x{} work groups of \
+                         {}x{}x{}) exceeds {} threads per submit (RUSTICL_MAX_LAUNCH_THREADS), \
+                         split into {} submits of at most {}x{}x{} work groups (logged once per \
+                         process)",
+                        kernel_name,
+                        grid.iter().product::<usize>() as u128 * threads_per_group as u128,
+                        grid[0],
+                        grid[1],
+                        grid[2],
+                        block[0],
+                        block[1],
+                        block[2],
+                        max_launch_threads,
+                        launch_grid_pieces(grid, grid_steps),
+                        cmp::min(grid[0], grid_steps[0]),
+                        cmp::min(grid[1], grid_steps[1]),
+                        cmp::min(grid[2], grid_steps[2]),
+                    );
+                }
+            }
 
             let variant = if offsets == [0; 3]
-                && grid[0] <= hw_max_grid[0]
-                && grid[1] <= hw_max_grid[1]
-                && grid[2] <= hw_max_grid[2]
+                && grid[0] <= grid_steps[0]
+                && grid[1] <= grid_steps[1]
+                && grid[2] <= grid_steps[2]
                 && (work_group_size_hint == [0; 3] || block == work_group_size_hint)
             {
                 NirKernelVariant::Optimized
@@ -1801,25 +1853,47 @@ impl Kernel {
 
             let (resources, mut globals) = exec_builder.get_resources_and_globals();
 
+            let mut read_barriers = 0;
+            let mut write_barriers = 0;
+            if !resources.is_empty() || !bdas.is_empty() {
+                read_barriers |= PIPE_BARRIER_MAPPED_BUFFER
+                    | PIPE_BARRIER_SHADER_BUFFER
+                    | PIPE_BARRIER_UPDATE_BUFFER;
+                write_barriers |= PIPE_BARRIER_MAPPED_BUFFER
+                    | PIPE_BARRIER_SHADER_BUFFER
+                    | PIPE_BARRIER_UPDATE_BUFFER;
+            }
+            if !sviews.is_empty() {
+                read_barriers |= PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE_TEXTURE;
+            }
+            if !iviews.is_empty() {
+                // TODO: skip this if there are only write_only images
+                read_barriers |= PIPE_BARRIER_IMAGE | PIPE_BARRIER_UPDATE_TEXTURE;
+                write_barriers |=
+                    PIPE_BARRIER_IMAGE | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_UPDATE_TEXTURE;
+            }
+
             ctx.bind_kernel(&nir_kernel_builds, variant)?;
             ctx.bind_sampler_states(samplers);
             ctx.bind_sampler_views(sviews);
             ctx.bind_shader_images(iviews);
             ctx.set_global_binding(resources, &mut globals);
 
-            for z in 0..grid[2].div_ceil(hw_max_grid[2]) {
-                for y in 0..grid[1].div_ceil(hw_max_grid[1]) {
-                    for x in 0..grid[0].div_ceil(hw_max_grid[0]) {
+            ctx.memory_barrier(read_barriers);
+
+            for z in 0..grid[2].div_ceil(grid_steps[2]) {
+                for y in 0..grid[1].div_ceil(grid_steps[1]) {
+                    for x in 0..grid[0].div_ceil(grid_steps[0]) {
                         let this_offsets =
-                            [x * hw_max_grid[0], y * hw_max_grid[1], z * hw_max_grid[2]];
+                            [x * grid_steps[0], y * grid_steps[1], z * grid_steps[2]];
 
                         // Each iteration we need to update the kernel side workgroup id offsets.
                         exec_builder.set_workgroup_id_offset(this_offsets);
 
                         let this_grid = [
-                            cmp::min(hw_max_grid[0], grid[0] - hw_max_grid[0] * x) as u32,
-                            cmp::min(hw_max_grid[1], grid[1] - hw_max_grid[1] * y) as u32,
-                            cmp::min(hw_max_grid[2], grid[2] - hw_max_grid[2] * z) as u32,
+                            cmp::min(grid_steps[0], grid[0] - grid_steps[0] * x) as u32,
+                            cmp::min(grid_steps[1], grid[1] - grid_steps[1] * y) as u32,
+                            cmp::min(grid_steps[2], grid[2] - grid_steps[2] * z) as u32,
                         ];
 
                         ctx.update_cb0(exec_builder.input())?;
@@ -1838,9 +1912,8 @@ impl Kernel {
                 }
             }
 
+            ctx.memory_barrier(write_barriers);
             ctx.clear_global_binding(globals.len() as u32);
-
-            ctx.memory_barrier(PIPE_BARRIER_GLOBAL_BUFFER);
 
             if let Some(printf_buf) = &printf_buf {
                 let tx = ctx

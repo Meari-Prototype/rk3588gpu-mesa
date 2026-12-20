@@ -46,20 +46,31 @@ unsafe impl CLInfo<cl_event_info> for cl_event {
 unsafe impl CLInfo<cl_profiling_info> for cl_event {
     fn query(&self, q: cl_profiling_info, v: CLInfoValue) -> CLResult<CLInfoRes> {
         let event = Event::ref_from_raw(*self)?;
-        if event.cmd_type == CL_COMMAND_USER {
+
+        if event.is_user() {
             // CL_PROFILING_INFO_NOT_AVAILABLE [...] if event is a user event object.
             return Err(CL_PROFILING_INFO_NOT_AVAILABLE);
         }
 
-        match *q {
-            CL_PROFILING_COMMAND_QUEUED => v.write::<cl_ulong>(event.get_time(EventTimes::Queued)),
-            CL_PROFILING_COMMAND_SUBMIT => v.write::<cl_ulong>(event.get_time(EventTimes::Submit)),
-            CL_PROFILING_COMMAND_START => v.write::<cl_ulong>(event.get_time(EventTimes::Start)),
-            CL_PROFILING_COMMAND_END => v.write::<cl_ulong>(event.get_time(EventTimes::End)),
+        let res = match *q {
+            CL_PROFILING_COMMAND_QUEUED => event.get_time(EventTimes::Queued),
+            CL_PROFILING_COMMAND_SUBMIT => event.get_time(EventTimes::Submit),
+            CL_PROFILING_COMMAND_START => event.get_time(EventTimes::Start),
+            CL_PROFILING_COMMAND_END => event.get_time(EventTimes::End),
             // For now, we treat Complete the same as End
-            CL_PROFILING_COMMAND_COMPLETE => v.write::<cl_ulong>(event.get_time(EventTimes::End)),
-            _ => Err(CL_INVALID_VALUE),
+            CL_PROFILING_COMMAND_COMPLETE => event.get_time(EventTimes::End),
+            _ => return Err(CL_INVALID_VALUE),
+        };
+
+        // We do not have a strong reference to the queue, so just error when the result is 0.
+        if event.status() != CL_COMPLETE as cl_int || res == 0 {
+            // CL_PROFILING_INFO_NOT_AVAILABLE if the CL_QUEUE_PROFILING_ENABLE flag is not set for
+            // the command-queue, if the execution status of the command identified by event is not
+            // CL_COMPLETE
+            return Err(CL_PROFILING_INFO_NOT_AVAILABLE);
         }
+
+        v.write::<cl_ulong>(res)
     }
 }
 
@@ -141,6 +152,13 @@ fn set_event_callback(
 fn set_user_event_status(event: cl_event, execution_status: cl_int) -> CLResult<()> {
     let e = Event::ref_from_raw(event)?;
 
+    // CL_INVALID_EVENT if event is not a valid user event object.
+    // 命令事件的状态只由所在队列的线程改；不拦时应用可把已提交（CL_SUBMITTED）的命令事件
+    // 置为完成或错误，与队列线程随后的置状态互相覆盖
+    if !e.is_user() {
+        return Err(CL_INVALID_EVENT);
+    }
+
     // CL_INVALID_VALUE if the execution_status is not CL_COMPLETE or a negative integer value.
     if execution_status != CL_COMPLETE as cl_int && execution_status > 0 {
         return Err(CL_INVALID_VALUE);
@@ -165,11 +183,27 @@ pub fn create_and_queue(
     block: bool,
     work: EventSig,
 ) -> CLResult<()> {
+    create_and_queue_with_fallback(q, cmd_type, deps, event, block, work, None)
+}
+
+/// 同 create_and_queue，另带一份依赖失败时执行的收尾工作（见 Event::set_fallback）
+pub fn create_and_queue_with_fallback(
+    q: Arc<Queue>,
+    cmd_type: cl_command_type,
+    deps: Vec<Arc<Event>>,
+    event: *mut cl_event,
+    block: bool,
+    work: EventSig,
+    fallback: Option<EventSig>,
+) -> CLResult<()> {
     if deps.iter().any(|dep| dep.is_error()) {
         return Err(CL_EXEC_STATUS_ERROR_FOR_EVENTS_IN_WAIT_LIST);
     }
 
     let e = Event::new(&q, cmd_type, deps, work);
+    if let Some(fallback) = fallback {
+        e.set_fallback(fallback);
+    }
     if !event.is_null() {
         // SAFETY: we check for null and valid API use is to pass in a valid pointer
         unsafe {

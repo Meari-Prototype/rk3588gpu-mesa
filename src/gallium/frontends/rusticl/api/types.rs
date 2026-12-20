@@ -21,7 +21,9 @@ macro_rules! cl_callback {
     ($cb:ident($fn_alias:ident) {
         $($p:ident : $ty:ty,)*
     }) => {
-        pub type $fn_alias = unsafe extern "C" fn(
+        // 回调类型用 extern "system"：32 位 Windows 上 CL_CALLBACK 是 __stdcall。bindgen 生成的
+        // 分派表元素里的回调参数也是 extern "system"，两边类型一致，入口的签名才能按分派表核对。
+        pub type $fn_alias = unsafe extern "system" fn(
             $($p: $ty,)*
         );
 

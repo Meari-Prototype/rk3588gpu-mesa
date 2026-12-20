@@ -38,3 +38,23 @@
 #include "util/vma.h"
 
 #include "rusticl_nir.h"
+
+/* 外部内存导入的判定：纯函数，Rust 侧经 bindgen 的 inline wrapper 调用 */
+#include "rusticl_ext_mem_win32.h"
+
+/* D3D11 互操作：判定是纯函数，取 LUID 与 COM 引用计数在 rusticl_d3d11.c */
+#include "rusticl_d3d11.h"
+
+/* D3D10 互操作：判定是纯函数，取 LUID 与 COM 引用计数在 rusticl_d3d10.c */
+#include "rusticl_d3d10.h"
+
+/* D3D9 媒体表面互操作：判定是纯函数，取 LUID 与 COM 引用计数在 rusticl_dx9.c */
+#include "rusticl_dx9.h"
+
+/* RUSTICL_FEATURES 三项 D3D 共享扩展的缺省值与开关：纯函数，Rust 侧经 bindgen 的
+ * inline wrapper 调用，主机单测 rusticl_sharing_defaults_test.c */
+#include "rusticl_sharing_defaults.h"
+
+/* cl_khr_gl_sharing 的 WGL 入口与判定：判定是纯函数，取 opengl32.dll 的入口在
+ * rusticl_wgl.c */
+#include "rusticl_wgl.h"

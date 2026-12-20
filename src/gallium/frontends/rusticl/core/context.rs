@@ -5,6 +5,15 @@ use crate::api::icd::*;
 use crate::api::types::DeleteContextCB;
 use crate::api::util::bit_check;
 use crate::core::device::*;
+// D3D10、D3D11 的设备引用、D3D9 适配器的引用与三种 API 的 acquire、release 的同步状态：
+// 只有 Windows 上的 cl_khr_d3d10_sharing、cl_khr_d3d11_sharing 与 cl_khr_dx9_media_sharing
+// 用到
+#[cfg(windows)]
+use crate::core::d3d10::{self, D3D10DeviceRef};
+#[cfg(windows)]
+use crate::core::d3d11::{self, D3D11DeviceRef};
+#[cfg(windows)]
+use crate::core::dx9::{self, D3D9AdapterRef};
 use crate::core::format::*;
 use crate::core::gl::*;
 use crate::core::memory::*;
@@ -13,10 +22,8 @@ use crate::core::util::*;
 use crate::impl_cl_type_trait;
 
 use mesa_rust::pipe::context::RWFlags;
-use mesa_rust::pipe::fence::FenceFd;
 use mesa_rust::pipe::resource::*;
 use mesa_rust::pipe::screen::ResourceType;
-use mesa_rust::util;
 use mesa_rust_gen::*;
 use mesa_rust_util::conversion::*;
 use mesa_rust_util::properties::Properties;
@@ -26,9 +33,13 @@ use rusticl_opencl_gen::*;
 
 use std::alloc;
 use std::alloc::Layout;
+// cmp 只在 linux/freebsd 的 alloc_svm_ptr 里用到，别的平台导入会被当成未使用。
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::cmp;
 use std::collections::HashMap;
 use std::convert::TryInto;
+// c_int 只在 linux/freebsd 的 mmap 调用点用到，别的平台导入会被当成未使用。
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use std::ffi::c_int;
 use std::mem;
 use std::num::NonZeroU64;
@@ -67,7 +78,12 @@ impl SVMAlloc {
 impl Drop for SVMAlloc {
     fn drop(&mut self) {
         if let Some(vma) = self.vma {
+            // Windows 上 winshim 的 <sys/mman.h> 只给 mmap/munmap 声明、没有实现，
+            // 也没有 VMA 可释放：alloc_svm_ptr 在 Windows 上直接返回 CL_INVALID_OPERATION，
+            // vma 恒为 None。这里连 munmap 的引用都不留，避免链接期报未定义符号。
+            #[cfg(not(windows))]
             let address = vma.get() as usize as *mut c_void;
+            #[cfg(not(windows))]
             unsafe {
                 let ret = munmap(address, self.size());
                 debug_assert_eq!(0, ret);
@@ -111,13 +127,34 @@ pub struct Context {
     pub devs: Vec<&'static Device>,
     pub properties: Properties<cl_context_properties>,
     pub dtors: Mutex<Vec<DeleteContextCB>>,
+    // 上下文属性 CL_CONTEXT_ADAPTER_D3D9_KHR 或 CL_CONTEXT_ADAPTER_D3D9EX_KHR 交进来的
+    // IDirect3DDevice9，持有一次 COM 引用，连它是哪一项属性一份
+    #[cfg(windows)]
+    pub d3d9_adapter: Option<D3D9AdapterRef>,
+    // 上下文属性 CL_CONTEXT_D3D10_DEVICE_KHR 交进来的 ID3D10Device，持有一次 COM 引用
+    #[cfg(windows)]
+    pub d3d10_device: Option<D3D10DeviceRef>,
+    // 上下文属性 CL_CONTEXT_D3D11_DEVICE_KHR 交进来的 ID3D11Device，持有一次 COM 引用
+    #[cfg(windows)]
+    pub d3d11_device: Option<D3D11DeviceRef>,
+    // cl_khr_d3d10_sharing：acquire 与 release 的同步状态。第一次 acquire 时建一次，之后
+    // 每个 acquire 与 release 都用它；上下文销毁时随它一起毁
+    #[cfg(windows)]
+    pub d3d10_interop: Mutex<Option<Arc<d3d10::Interop>>>,
+    // cl_khr_d3d11_sharing：acquire 与 release 的同步状态。第一次 acquire 时建一次，之后
+    // 每个 acquire 与 release 都用它；上下文销毁时随它一起毁
+    #[cfg(windows)]
+    pub d3d11_interop: Mutex<Option<Arc<d3d11::Interop>>>,
+    // cl_khr_dx9_media_sharing：acquire 与 release 的同步状态。第一次 acquire 时建一次，
+    // 之后每个 acquire 与 release 都用它；上下文销毁时随它一起毁
+    #[cfg(windows)]
+    pub d3d9_interop: Mutex<Option<Arc<dx9::Interop>>>,
     // we track the pointers per device for quick access in hot paths.
     bda_ptrs: Mutex<
         HashMap<&'static Device, TrackedPointers<cl_mem_device_address_ext, TrackedBDAAlloc>>,
     >,
     svm: Mutex<SVMContext>,
     pub gl_ctx_manager: Option<GLCtxManager>,
-    pub worker_queue: util::queue::Queue,
 }
 
 impl_cl_type_trait!(cl_context, Context, CL_INVALID_CONTEXT);
@@ -127,22 +164,78 @@ impl Context {
         devs: Vec<&'static Device>,
         properties: Properties<cl_context_properties>,
         gl_ctx_manager: Option<GLCtxManager>,
+        #[cfg(windows)] d3d9_adapter: Option<D3D9AdapterRef>,
+        #[cfg(windows)] d3d10_device: Option<D3D10DeviceRef>,
+        #[cfg(windows)] d3d11_device: Option<D3D11DeviceRef>,
     ) -> Arc<Context> {
-        let worker_count = u32::max(util::cpu_count() / 2, 1);
-        let max_job_count = worker_count * 8;
-
         Arc::new(Self {
             base: CLObjectBase::new(RusticlTypes::Context),
             devs: devs,
             properties: properties,
             dtors: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            d3d9_adapter: d3d9_adapter,
+            #[cfg(windows)]
+            d3d10_device: d3d10_device,
+            #[cfg(windows)]
+            d3d11_device: d3d11_device,
+            #[cfg(windows)]
+            d3d10_interop: Mutex::new(None),
+            #[cfg(windows)]
+            d3d11_interop: Mutex::new(None),
+            #[cfg(windows)]
+            d3d9_interop: Mutex::new(None),
             bda_ptrs: Mutex::new(HashMap::new()),
             svm: Mutex::new(SVMContext {
                 svm_ptrs: TrackedPointers::new(),
             }),
             gl_ctx_manager: gl_ctx_manager,
-            worker_queue: util::queue::Queue::new(c"clctxworker", max_job_count, worker_count),
         })
+    }
+
+    // cl_khr_d3d10_sharing：这一次 acquire 与 release 用的同步状态。第一次调用时选路并建
+    // 一次，之后回同一个。选路要调 COM，失败原因由 core::d3d10 写日志
+    #[cfg(windows)]
+    pub fn d3d10_interop(&self) -> CLResult<Arc<d3d10::Interop>> {
+        let mut lock = self.d3d10_interop.lock().unwrap();
+
+        if let Some(interop) = lock.as_ref() {
+            return Ok(interop.clone());
+        }
+
+        let interop = Arc::new(d3d10::Interop::new(self)?);
+        *lock = Some(interop.clone());
+        Ok(interop)
+    }
+
+    // cl_khr_d3d11_sharing：这一次 acquire 与 release 用的同步状态。第一次调用时选路并建
+    // 一次，之后回同一个。选路要调 COM，失败原因由 core::d3d11 写日志
+    #[cfg(windows)]
+    pub fn d3d11_interop(&self) -> CLResult<Arc<d3d11::Interop>> {
+        let mut lock = self.d3d11_interop.lock().unwrap();
+
+        if let Some(interop) = lock.as_ref() {
+            return Ok(interop.clone());
+        }
+
+        let interop = Arc::new(d3d11::Interop::new(self)?);
+        *lock = Some(interop.clone());
+        Ok(interop)
+    }
+
+    // cl_khr_dx9_media_sharing：这一次 acquire 与 release 用的同步状态。第一次调用时选路并
+    // 建一次，之后回同一个。选路要调 COM，失败原因由 core::dx9 写日志
+    #[cfg(windows)]
+    pub fn d3d9_interop(&self) -> CLResult<Arc<dx9::Interop>> {
+        let mut lock = self.d3d9_interop.lock().unwrap();
+
+        if let Some(interop) = lock.as_ref() {
+            return Ok(interop.clone());
+        }
+
+        let interop = Arc::new(dx9::Interop::new(self)?);
+        *lock = Some(interop.clone());
+        Ok(interop)
     }
 
     pub fn create_buffer(
@@ -275,6 +368,109 @@ impl Context {
         Ok(res)
     }
 
+    // 外部内存导入要建资源的设备：上下文设备中出现在 handles 里的那些，按上下文的设备
+    // 顺序。CL_MEM_DEVICE_HANDLE_LIST_KHR 可以只列上下文的一部分设备，没列出的设备不
+    // 建资源，对象在那台设备上没有存储（acquire 与 release 按此拒绝该设备上的队列）。
+    #[cfg(windows)]
+    fn import_devs<'a>(
+        &'a self,
+        handles: &'a HashMap<&'static Device, u64>,
+    ) -> impl Iterator<Item = (&'static Device, u64)> + 'a {
+        self.devs
+            .iter()
+            .filter_map(|&dev| handles.get(dev).map(|&handle| (dev, handle)))
+    }
+
+    // 外部内存：按共享句柄导入缓冲，只在 handles 列出的设备上建资源（import_devs）。
+    // handle_type 是句柄的种类（WINSYS_HANDLE_TYPE_WIN32_HANDLE 或 _SHARED），由属性表里
+    // 用的是哪一种句柄类型键决定，见 core/memory.rs 的 ext_mem_import_handles。
+    // 拒绝的细节由 gallium 写（对象、句柄类型、格式、行距、大小与原因），这里只把失败
+    // 换成错误码。
+    #[cfg(windows)]
+    pub fn import_buffer(
+        &self,
+        size: usize,
+        handles: &HashMap<&'static Device, u64>,
+        handle_type: u32,
+    ) -> CLResult<HashMap<&'static Device, PipeResourceOwned>> {
+        let adj_size: u32 = size.try_into_with_err(CL_OUT_OF_HOST_MEMORY)?;
+        let mut res = HashMap::new();
+
+        for (dev, handle) in self.import_devs(handles) {
+            // modifier 0 就是 DRM_FORMAT_MOD_LINEAR：共享分配是线性的
+            let resource = dev.screen().resource_import_win32_handle(
+                handle,
+                handle_type,
+                0,
+                0,
+                pipe_texture_target::PIPE_BUFFER,
+                pipe_format::PIPE_FORMAT_NONE,
+                0,
+                adj_size,
+                1,
+                1,
+                1,
+                1,
+                0,
+                false,
+            );
+
+            res.insert(dev, resource.ok_or(CL_INVALID_VALUE)?);
+        }
+
+        Ok(res)
+    }
+
+    // 外部内存：按共享句柄导入线性二维图像，只在 handles 列出的设备上建资源。宽高、
+    // 行距与格式以建侧的表面描述为准，应用给的值只用来核形状（判在
+    // rusticl_ext_mem_win32.h）。plane 是平面的编号：D3D9 的 NV12 分两次导入
+    // （0 亮度、1 色度），其它共享资源都是 0。
+    #[cfg(windows)]
+    pub fn import_texture(
+        &self,
+        desc: &cl_image_desc,
+        format: &cl_image_format,
+        handles: &HashMap<&'static Device, u64>,
+        handle_type: u32,
+        plane: u32,
+    ) -> CLResult<HashMap<&'static Device, PipeResourceOwned>> {
+        let pipe_format = format.to_pipe_format().unwrap();
+
+        let width = desc.image_width.try_into_with_err(CL_OUT_OF_HOST_MEMORY)?;
+        let height = desc.image_height.try_into_with_err(CL_OUT_OF_HOST_MEMORY)?;
+        let target = cl_mem_type_to_texture_target(desc.image_type);
+
+        let mut res = HashMap::new();
+        for (dev, handle) in self.import_devs(handles) {
+            let enable_bind_as_image =
+                (dev.formats[format][&desc.image_type] as u32 & CL_MEM_WRITE_ONLY) != 0;
+
+            let resource = dev.screen().resource_import_win32_handle(
+                handle,
+                handle_type,
+                plane,
+                0,
+                target,
+                pipe_format,
+                0,
+                width,
+                height,
+                1,
+                1,
+                1,
+                0,
+                enable_bind_as_image,
+            );
+
+            res.insert(
+                dev,
+                resource.ok_or(CL_INVALID_IMAGE_FORMAT_DESCRIPTOR)?,
+            );
+        }
+
+        Ok(res)
+    }
+
     /// Returns the max allocation size supported by all devices
     pub fn max_mem_alloc(&self) -> u64 {
         self.devs
@@ -288,6 +484,24 @@ impl Context {
         self.devs.iter().any(|dev| dev.api_svm_supported())
     }
 
+    /// 系统级 SVM 的分配。
+    ///
+    /// 非 linux/freebsd 平台没有"固定地址、失败不覆盖"的映射语义，winshim 的 `<sys/mman.h>`
+    /// 也只给声明，所以直接回 `CL_INVALID_OPERATION`。设备能力已把 SVM 报成不支持，
+    /// 走到这条路径只是最后的处理。两平台各编一份：下面那段 linux 代码在 Windows 上不参与编译，
+    /// 于是没有未使用的 `layout`、`ptr` 和不可达语句。
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub fn alloc_svm_ptr(
+        &self,
+        size: NonZeroU64,
+        alignment: NonZeroU64,
+    ) -> CLResult<*mut c_void> {
+        let _ = (size, alignment);
+
+        Err(CL_INVALID_OPERATION)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub fn alloc_svm_ptr(
         &self,
         size: NonZeroU64,
@@ -334,11 +548,6 @@ impl Context {
                 MAP_FIXED | MAP_EXCL
             }
 
-            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
-            fn os_flags() -> u32 {
-                unreachable!("SVM supported only on Linux")
-            }
-
             let mut res = unsafe {
                 mmap(
                     vma.get() as usize as *mut c_void,
@@ -374,7 +583,7 @@ impl Context {
 
         let address = ptr as u64;
         let mut buffers = HashMap::new();
-        for &dev in &self.devs {
+        for dev in self.svm_devs() {
             let size: u32 = size.get().try_into().map_err(|_| CL_OUT_OF_HOST_MEMORY)?;
 
             // For system SVM devices we simply create a userptr resource.
@@ -624,7 +833,7 @@ impl Context {
 
     pub fn import_gl_buffer(
         &self,
-        handle: u32,
+        handle: u64,
         modifier: u64,
         image_type: cl_mem_object_type,
         gl_target: cl_GLenum,
@@ -646,31 +855,65 @@ impl Context {
                 false
             };
 
-            let resource = dev
-                .screen()
-                .resource_import_dmabuf(
-                    handle,
-                    modifier,
-                    target,
-                    pipe_format,
-                    gl_props.stride,
-                    gl_props.width,
-                    gl_props.height,
-                    gl_props.depth,
-                    gl_props.array_size,
-                    enable_bind_as_image,
-                )
-                .ok_or(CL_OUT_OF_RESOURCES)?;
+            // Windows：导出给的是 NT 句柄，按 WINSYS_HANDLE_TYPE_WIN32_HANDLE 导入，格式、
+            // 行距、深度、层数与偏移照 GL 导出的值。模板里只有一级 mip（clCreateFromGL*
+            // 的 miplevel 只收 0）。Linux 仍走 dmabuf fd。
+            #[cfg(windows)]
+            let resource = dev.screen().resource_import_win32_handle(
+                handle,
+                WINSYS_HANDLE_TYPE_WIN32_HANDLE,
+                0,
+                modifier,
+                target,
+                pipe_format,
+                gl_props.stride,
+                gl_props.width,
+                gl_props.height,
+                gl_props.depth,
+                gl_props.array_size,
+                gl_props.mip_levels,
+                gl_props.offset,
+                enable_bind_as_image,
+            );
 
-            res.insert(*dev, resource);
+            #[cfg(not(windows))]
+            let resource = dev.screen().resource_import_dmabuf(
+                handle as u32,
+                modifier,
+                target,
+                pipe_format,
+                gl_props.stride,
+                gl_props.width,
+                gl_props.height,
+                gl_props.depth,
+                gl_props.array_size,
+                enable_bind_as_image,
+            );
+
+            // Windows：导入失败可能是 GL 对象不支持（目标、级数、层数、修饰符、格式或大小
+            // 不合），按 CL_INVALID_GL_OBJECT 回，原因由 gallium 的拒绝行写；Linux 仍照
+            // 上游返回 CL_OUT_OF_RESOURCES。
+            #[cfg(windows)]
+            res.insert(*dev, resource.ok_or(CL_INVALID_GL_OBJECT)?);
+            #[cfg(not(windows))]
+            res.insert(*dev, resource.ok_or(CL_OUT_OF_RESOURCES)?);
         }
 
         Ok(res)
     }
 
-    pub fn flush_gl_mem_objects(&self, mem_objects: &[Mem]) -> CLResult<Option<FenceFd>> {
+    pub fn flush_gl_mem_objects(&self, mem_objects: &[Mem]) -> CLResult<GLFlush> {
         let gl_ctx = self.gl_ctx_manager.as_ref().ok_or(CL_INVALID_CONTEXT)?;
         gl_ctx.flush(mem_objects)
+    }
+
+    /// 上下文里支持 SVM 的设备。
+    ///
+    /// 只有非系统级 SVM 的分配路径用它，Windows 上那段不参与编译，所以一并按平台裁剪，
+    /// 避免出现未使用的函数。
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    fn svm_devs(&self) -> impl Iterator<Item = &'static Device> + use<'_> {
+        self.devs.iter().filter(|dev| dev.svm_supported()).copied()
     }
 }
 

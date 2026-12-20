@@ -38,14 +38,14 @@ unsafe impl Send for PipeContext {}
 #[derive(Clone, Copy)]
 #[repr(u32)]
 pub enum RWFlags {
-    RD = pipe_map_flags::PIPE_MAP_READ.0,
-    WR = pipe_map_flags::PIPE_MAP_WRITE.0,
-    RW = pipe_map_flags::PIPE_MAP_READ_WRITE.0,
+    RD = pipe_map_flags::PIPE_MAP_READ.0 as u32,
+    WR = pipe_map_flags::PIPE_MAP_WRITE.0 as u32,
+    RW = pipe_map_flags::PIPE_MAP_READ_WRITE.0 as u32,
 }
 
 impl From<RWFlags> for pipe_map_flags {
     fn from(rw: RWFlags) -> Self {
-        pipe_map_flags(rw as u32)
+        pipe_map_flags(rw as _)
     }
 }
 
@@ -90,7 +90,7 @@ impl PipeContext {
             self.pipe.as_ref().buffer_subdata.unwrap()(
                 self.pipe.as_ptr(),
                 res.pipe(),
-                pipe_map_flags::PIPE_MAP_WRITE.0, // TODO PIPE_MAP_x
+                pipe_map_flags::PIPE_MAP_WRITE.0 as u32, // TODO PIPE_MAP_x
                 offset,
                 size,
                 data,
@@ -111,7 +111,7 @@ impl PipeContext {
                 self.pipe.as_ptr(),
                 res.pipe(),
                 0,
-                pipe_map_flags::PIPE_MAP_WRITE.0, // TODO PIPE_MAP_x
+                pipe_map_flags::PIPE_MAP_WRITE.0 as u32, // TODO PIPE_MAP_x
                 bx,
                 data,
                 stride,
@@ -285,7 +285,7 @@ impl PipeContext {
                 self.pipe.as_ref().texture_map
             };
 
-            func.unwrap()(self.pipe.as_ptr(), res.pipe(), 0, flags.0, bx, &mut out)
+            func.unwrap()(self.pipe.as_ptr(), res.pipe(), 0, flags.0 as u32, bx, &mut out)
         };
 
         if ptr.is_null() {

@@ -136,13 +136,15 @@ unsafe impl Sync for NirPrintfInfo {}
 impl NirPrintfInfo {
     pub fn u_printf(&self, buf: &[u8]) {
         unsafe {
+            let stream = rusticl_printf_stream_open();
             u_printf(
-                stdout_ptr(),
+                stream,
                 buf.as_ptr().cast(),
                 buf.len(),
                 self.printf_info.cast(),
                 self.count as u32,
             );
+            rusticl_printf_stream_close(stream);
         }
     }
 }
@@ -307,6 +309,10 @@ impl NirShader {
         nir_pass!(self, nir_inline_functions);
     }
 
+    pub fn fully_linked(&self) -> bool {
+        unsafe { nir_shader_fully_linked(self.nir.as_ptr()) }
+    }
+
     pub fn gather_info(&mut self) {
         unsafe { nir_shader_gather_info(self.nir.as_ptr(), self.entrypoint()) }
     }
@@ -315,8 +321,16 @@ impl NirShader {
         unsafe { nir_remove_non_entrypoints(self.nir.as_ptr()) };
     }
 
-    pub fn cleanup_functions(&mut self) {
+    // 未完全链接时返回 None：nir_cleanup_functions 只能用在所有调用都能解析到定义的着色器上。
+    pub fn cleanup_functions(self) -> Option<Self> {
+        if !self.fully_linked() {
+            return None;
+        }
+
+        // SAFETY: 只有剩下的调用指令全都指向有定义的函数（链接时已解析全部函数）时，
+        //         这次调用才安全。
         unsafe { nir_cleanup_functions(self.nir.as_ptr()) };
+        Some(self)
     }
 
     pub fn variables(&mut self) -> ExecListIter<'_, nir_variable> {
@@ -399,7 +413,7 @@ impl NirShader {
         mode: nir_variable_mode,
     ) -> impl Iterator<Item = &mut nir_variable> {
         self.variables()
-            .filter(move |v| v.data.mode() & mode.0 != 0)
+            .filter(move |v| v.data.mode() & mode.0 as u32 != 0)
     }
 
     pub fn extract_constant_initializers(&mut self) {
@@ -503,6 +517,10 @@ impl NirShader {
             let var = nir_variable_create(self.nir.as_ptr(), mode, glsl_type, name.as_ptr());
             (*var).data.location = loc.try_into().unwrap();
         }
+    }
+
+    pub fn source_hash(&self) -> &[u8] {
+        &unsafe { self.nir.as_ref() }.info.source_blake3
     }
 }
 

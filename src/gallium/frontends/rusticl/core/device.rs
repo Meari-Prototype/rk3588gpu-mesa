@@ -30,6 +30,7 @@ use std::convert::TryInto;
 use std::env;
 use std::ffi::CStr;
 use std::fmt::Debug;
+use std::mem::size_of;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::os::raw::*;
@@ -777,9 +778,40 @@ impl DeviceBase {
         if self.are_semaphores_supported() {
             if self.are_external_semaphores_supported() {
                 add_ext(1, 0, 1, "cl_khr_external_semaphore");
+                // 句柄类型按平台分：Windows 上只报 D3D12 栅栏（D3D11 的栅栏经
+                // ID3D11Fence::CreateSharedHandle 给出的句柄也归这一种），其它平台只有
+                // sync fd。两者不一起报，因为句柄表里只有本平台那一种。
+                // 不透明句柄（cl_khr_external_semaphore_win32 的三种）不收，所以不报那句
+                #[cfg(windows)]
+                add_ext(0, 9, 0, "cl_khr_external_semaphore_dx_fence");
+                #[cfg(not(windows))]
                 add_ext(1, 0, 1, "cl_khr_external_semaphore_sync_fd");
             }
             add_ext(1, 0, 1, "cl_khr_semaphore");
+        }
+
+        // 外部内存：只在 Windows 报，句柄类型只报 NT 句柄一种
+        if self.are_external_memories_supported() {
+            add_ext(1, 0, 1, "cl_khr_external_memory");
+            add_ext(1, 1, 0, "cl_khr_external_memory_win32");
+        }
+
+        // D3D9 媒体表面互操作：要在 Windows 上、屏要报 LUID（clGetDeviceIDsFromDX9MediaAdapterKHR
+        // 按它匹配设备）、且开了 RUSTICL_FEATURES=dx9
+        if self.d3d9_sharing_supported() {
+            add_ext(1, 0, 0, "cl_khr_dx9_media_sharing");
+        }
+
+        // D3D10 互操作：要在 Windows 上、屏要报 LUID（clGetDeviceIDsFromD3D10KHR 按它
+        // 匹配设备）、且开了 RUSTICL_FEATURES=d3d10
+        if self.d3d10_sharing_supported() {
+            add_ext(1, 0, 0, "cl_khr_d3d10_sharing");
+        }
+
+        // D3D11 互操作：要在 Windows 上、屏要报 LUID（clGetDeviceIDsFromD3D11KHR 按它
+        // 匹配设备）、且开关没被 RUSTICL_FEATURES=d3d11=0 关掉（缺省开）
+        if self.d3d11_sharing_supported() {
+            add_ext(1, 0, 0, "cl_khr_d3d11_sharing");
         }
 
         self.extensions = exts;
@@ -891,6 +923,24 @@ impl DeviceBase {
     }
 
     pub fn is_gl_sharing_supported(&self) -> bool {
+        // Windows 上 GL 共享经 WGL 的互操作入口提供（见 core/gl.rs 与 rusticl_wgl.c）：
+        // 要开关 gl 打开（Windows 上缺省打开，RUSTICL_FEATURES=gl=0 关掉），设备要有 UUID
+        // （与 GL 一侧的 mesa_glinterop_device_info 比对），屏要能按句柄导入（Gallium 的
+        // resource_from_handle），不能是软件设备，而且进程里要有 opengl32.dll 的 WGL 入口
+        // （rusticl_wgl_interop_loaded）。最后一条是缺省报出之后新加的：没有 WGL 入口的
+        // 进程给不出三个 wglMesaGLInterop* 入口，报出来只会让 clCreateFromGL* 全失败。
+        // 没有 dmabuf：Windows 上导出的是 NT 句柄；也不要求 create_fence_fd。
+        //
+        // 这里用 cfg! 而不用 #[cfg]：下面非 Windows 的一支在 Windows 上仍然参与编译，
+        // 只靠运行时提前返回，避免 DeviceCaps 的 has_create_fence_fd 在 Windows 上成了
+        // 只写不读的字段。
+        if cfg!(windows) {
+            return Platform::features().gl
+                && self.screen.device_uuid().is_some()
+                && self.screen.is_res_handle_supported()
+                && !self.is_device_software()
+                && wgl_interop_loaded();
+        }
         self.screen.caps().cl_gl_sharing
             && self.screen.caps().dmabuf != 0
             && !self.is_device_software()
@@ -1223,8 +1273,11 @@ impl DeviceBase {
     /// Checks if the device supports SVM _and_ that we were able to initialize SVM support on a
     /// platform level.
     pub fn api_svm_supported(&self) -> bool {
-        self.system_svm_supported()
-            || (self.screen().is_vm_supported() && Platform::get().vm.is_some())
+        // 先过 svm_supported 的平台条件：不能分配 SVM 指针的平台上（clSVMAlloc 一律失败），
+        // 带系统级 SVM 的设备也不报 SVM 能力
+        self.svm_supported()
+            && (self.system_svm_supported()
+                || (self.screen().is_vm_supported() && Platform::get().vm.is_some()))
     }
 
     // returns (start, end)
@@ -1292,11 +1345,83 @@ impl DeviceBase {
     }
 
     pub fn are_external_semaphores_supported(&self) -> bool {
-        self.caps.has_create_fence_fd && self.screen().has_fence_get_fd()
+        #[cfg(windows)]
+        {
+            // 信号量的建、NT 句柄的进与出三个回调都要在：cl_khr_external_semaphore_dx_fence
+            // 收的是建时带 NtSecuritySharing 的栅栏，报之前先确认三样都有
+            self.screen().caps().fence_signal
+                && self.screen().has_semaphore_create()
+                && self.screen().has_create_fence_win32()
+                && self.screen().has_fence_get_win32_handle()
+        }
+        #[cfg(not(windows))]
+        {
+            self.caps.has_create_fence_fd && self.screen().has_fence_get_fd()
+        }
+    }
+
+    // 外部内存的导入：只在 Windows 有路径，且屏要能按 NT 句柄导入（判据见
+    // PipeScreen::supports_external_memory_import；x64 的 llvmpipe 不满足）。
+    // 报扩展、两个设备查询项与导入的判定都读这一个函数。
+    pub fn are_external_memories_supported(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.screen().supports_external_memory_import()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 
     pub fn are_semaphores_supported(&self) -> bool {
         self.screen().caps().fence_signal && self.screen().has_semaphore_create()
+    }
+
+    // D3D9 媒体表面互操作：开关在平台特性里（RUSTICL_FEATURES=dx9，只在 Windows 认）。报扩展
+    // 与 clGetExtensionFunctionAddress 都读这一个函数，两边因此一致：开了开关就报扩展、
+    // 就给入口。不按设备挑：没有 LUID 的设备（例如电脑上的 llvmpipe 档）照样报，
+    // clGetDeviceIDsFromDX9MediaAdapterKHR 在那台设备上按 LUID 找不到设备，回
+    // CL_DEVICE_NOT_FOUND。
+    pub fn d3d9_sharing_supported(&self) -> bool {
+        #[cfg(windows)]
+        {
+            Platform::features().d3d9
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    // D3D10 互操作：开关在平台特性里（RUSTICL_FEATURES=d3d10，只在 Windows 认）。报扩展
+    // 与 clGetExtensionFunctionAddress 都读这一个函数，两边因此一致：开了开关就报扩展、
+    // 就给入口。不按设备挑：没有 LUID 的设备（例如电脑上的 llvmpipe 档）照样报，
+    // clGetDeviceIDsFromD3D10KHR 在那台设备上按 LUID 找不到设备，返回 CL_DEVICE_NOT_FOUND。
+    pub fn d3d10_sharing_supported(&self) -> bool {
+        #[cfg(windows)]
+        {
+            Platform::features().d3d10
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    // D3D11 互操作：开关在平台特性里（Windows 上缺省开，RUSTICL_FEATURES=d3d11=0 关）。报扩展
+    // 与 clGetExtensionFunctionAddress 都读这一个函数，两边因此一致：开了开关就报扩展、
+    // 就给入口。不按设备挑：没有 LUID 的设备（例如电脑上的 llvmpipe 档）照样报，
+    // clGetDeviceIDsFromD3D11KHR 在那台设备上按 LUID 找不到设备，返回 CL_DEVICE_NOT_FOUND。
+    pub fn d3d11_sharing_supported(&self) -> bool {
+        #[cfg(windows)]
+        {
+            Platform::features().d3d11
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
 }
 
@@ -1429,6 +1554,24 @@ impl Device {
     }
 }
 
+impl Device {
+    pub fn mem_base_addr_align_bytes(&self) -> usize {
+        // CL spec: the minimum value is the size of the largest OpenCL built-in data type
+        // supported by the device (long16 in FULL profile, long16 or int16 in EMBEDDED profile).
+        // Sub-buffers are simply offsets internally, so no additional hardware alignment is needed.
+        if self.int64_supported() {
+            size_of::<[u64; 16]>()
+        } else {
+            size_of::<[u32; 16]>()
+        }
+    }
+
+    pub fn mem_base_addr_align_bits(&self) -> u32 {
+        const BITS_PER_BYTE: u32 = 8;
+        (self.mem_base_addr_align_bytes() as u32) * BITS_PER_BYTE
+    }
+}
+
 impl Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(&format!("Device@{:?}", self as *const _))
@@ -1453,4 +1596,32 @@ pub fn get_dev_for_uuid(uuid: [c_char; UUID_SIZE]) -> Option<&'static Device> {
         let uuid: [c_uchar; UUID_SIZE] = uuid.map(|val| val as c_uchar);
         uuid == d.screen().device_uuid().unwrap()
     })
+}
+
+/// 按适配器 LUID 找设备：clGetDeviceIDsFromD3D11KHR 用它把 D3D11 设备对上 OpenCL
+/// 设备。LUID 与 CL_DEVICE_LUID_KHR 报的是同一份 8 字节，两边的取法在
+/// panfrost 的 get_device_luid 里。没有 LUID 的设备不参与匹配。
+#[cfg(windows)]
+pub fn get_dev_for_luid(luid: [u8; LUID_SIZE]) -> Option<&'static Device> {
+    devs()
+        .iter()
+        .find(|d| d.screen().device_luid() == Some(luid))
+}
+
+/// 进程里有没有可用的 WGL 互操作入口：opengl32.dll 已装载并导出 wglGetProcAddress 与
+/// wglGetCurrentContext（判定在 rusticl_wgl.c 的 rusticl_wgl_interop_loaded）。只有
+/// Windows 上有，别的平台恒为假。
+///
+/// 用在这里的理由：cl_khr_gl_sharing 在 Windows 上缺省报出，报出之后设备不只要有 UUID 与
+/// 按句柄导入的能力，进程里还得真有 WGL 入口；没有入口时 clCreateFromGL* 一个也成不了，
+/// 报出来只会误导应用。
+#[cfg(windows)]
+fn wgl_interop_loaded() -> bool {
+    // SAFETY: C 侧只查进程里的模块与两个导出，不碰指针
+    unsafe { rusticl_wgl_interop_loaded() != 0 }
+}
+
+#[cfg(not(windows))]
+fn wgl_interop_loaded() -> bool {
+    false
 }

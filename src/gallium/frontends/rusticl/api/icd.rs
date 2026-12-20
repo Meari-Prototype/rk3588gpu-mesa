@@ -41,8 +41,14 @@ const fn cl_icd_dispatch_default() -> cl_icd_dispatch {
     unsafe { mem::transmute([None::<fn()>; ELEMS]) }
 }
 
+// 分派表的元素类型由 bindgen 生成，函数指针一律是 extern "system"（meson.build 里给 bindgen 的
+// --override-abi），与入口的写法相同。因此表项直接写 Some(入口)：入口的 ABI、参数表或返回类型与
+// cl_icd.h 不一致时编不过，32 位 Windows 上写成 extern "C" 的入口同样编不过。
 macro_rules! cl_dispatch {
-    ([$($func:ident: Some($val:tt)),*$(,)?]) => {
+    // 括号表后面可以再列带属性（如 #[cfg(windows)]）的入口：这些名字只在部分平台存在
+    // （cl_icd_dispatch 结构里也是同样的条件编译），属性同时用在结构字段与 icd2 查询的
+    // match 臂上。属性要按 #[$cfg:meta] 拆开匹配：$attr:meta 整体匹配在这里不生效
+    ([$($func:ident: Some($val:tt)),*$(,)?] $(, #[$cfg:meta] $gfunc:ident: Some($gval:tt))*) => {
         pub static DISPATCH: cl_icd_dispatch = cl_icd_dispatch {
             anon_1: _cl_icd_dispatch__bindgen_ty_1 {
                 clGetPlatformIDs_icd2_tag: CL_ICD2_TAG_KHR,
@@ -50,11 +56,12 @@ macro_rules! cl_dispatch {
             anon_2: _cl_icd_dispatch__bindgen_ty_2 {
                 clUnloadCompiler_icd2_tag: CL_ICD2_TAG_KHR,
             },
-            $($func: Some($val)),*,
+            $($func: Some($val),)*
+            $(#[$cfg] $gfunc: Some($gval),)*
             ..cl_icd_dispatch_default()
         };
 
-        unsafe extern "C" fn clIcdGetFunctionAddressForPlatformKHR(
+        unsafe extern "system" fn clIcdGetFunctionAddressForPlatformKHR(
             platform: cl_platform_id,
             func_name: *const c_char,
         ) -> *mut c_void {
@@ -71,6 +78,7 @@ macro_rules! cl_dispatch {
 
             match func_name {
                 $(stringify!($func) => $val as _,)*
+                $(#[$cfg] stringify!($gfunc) => $gval as _,)*
                 // A return value of NULL indicates that the specified function does not exist for
                 // platform.
                 _ => ptr::null_mut()
@@ -211,7 +219,31 @@ cl_dispatch!([
     clCreateBufferWithProperties: Some(clCreateBufferWithProperties),
     clCreateImageWithProperties: Some(clCreateImageWithProperties),
     clSetContextDestructorCallback: Some(clSetContextDestructorCallback),
-]);
+]
+// cl_khr_d3d10_sharing、cl_khr_d3d11_sharing 与 cl_khr_dx9_media_sharing 的入口。这些名字被
+// ICD 加载器当作 ICD-aware 扩展函数拦截，调用经加载器导出的跳板转回实现，表项按名字向实现
+// 查（clIcdGetFunctionAddressForPlatformKHR，上面 match 里的同名臂）或从这份表取。表里不填时
+// 加载器替实现返回 CL_INVALID_OPERATION，rusticl 连日志都写不上，开发板 d3d11tex 与 d3d11noshare
+// 的 -59 就是这么来的。没开 RUSTICL_FEATURES 的拒绝在入口自身做（core/dx9.rs、core/d3d10.rs、
+// core/d3d11.rs 的 feature_gate）。这些字段在 cl_icd_dispatch 里也是 #ifdef _WIN32，属性必须
+// 带上
+, #[cfg(windows)] clGetDeviceIDsFromD3D10KHR: Some(clGetDeviceIDsFromD3D10KHR)
+, #[cfg(windows)] clCreateFromD3D10BufferKHR: Some(clCreateFromD3D10BufferKHR)
+, #[cfg(windows)] clCreateFromD3D10Texture2DKHR: Some(clCreateFromD3D10Texture2DKHR)
+, #[cfg(windows)] clCreateFromD3D10Texture3DKHR: Some(clCreateFromD3D10Texture3DKHR)
+, #[cfg(windows)] clEnqueueAcquireD3D10ObjectsKHR: Some(clEnqueueAcquireD3D10ObjectsKHR)
+, #[cfg(windows)] clEnqueueReleaseD3D10ObjectsKHR: Some(clEnqueueReleaseD3D10ObjectsKHR)
+, #[cfg(windows)] clGetDeviceIDsFromDX9MediaAdapterKHR: Some(clGetDeviceIDsFromDX9MediaAdapterKHR)
+, #[cfg(windows)] clCreateFromDX9MediaSurfaceKHR: Some(clCreateFromDX9MediaSurfaceKHR)
+, #[cfg(windows)] clEnqueueAcquireDX9MediaSurfacesKHR: Some(clEnqueueAcquireDX9MediaSurfacesKHR)
+, #[cfg(windows)] clEnqueueReleaseDX9MediaSurfacesKHR: Some(clEnqueueReleaseDX9MediaSurfacesKHR)
+, #[cfg(windows)] clGetDeviceIDsFromD3D11KHR: Some(clGetDeviceIDsFromD3D11KHR)
+, #[cfg(windows)] clCreateFromD3D11BufferKHR: Some(clCreateFromD3D11BufferKHR)
+, #[cfg(windows)] clCreateFromD3D11Texture2DKHR: Some(clCreateFromD3D11Texture2DKHR)
+, #[cfg(windows)] clCreateFromD3D11Texture3DKHR: Some(clCreateFromD3D11Texture3DKHR)
+, #[cfg(windows)] clEnqueueAcquireD3D11ObjectsKHR: Some(clEnqueueAcquireD3D11ObjectsKHR)
+, #[cfg(windows)] clEnqueueReleaseD3D11ObjectsKHR: Some(clEnqueueReleaseD3D11ObjectsKHR)
+);
 
 pub type CLError = cl_int;
 pub type CLResult<T> = Result<T, CLError>;
@@ -487,9 +519,11 @@ macro_rules! impl_cl_type_trait {
     };
 }
 
+// 下面手写的入口按 extern "system" 写：32 位 Windows 上 OpenCL 的 CL_API_CALL 是 __stdcall，其它目标
+// 是 C 的调用约定。分派表与 cl_ext_func! 按 bindgen 生成的类型核对它们的签名。
 // SAFETY: The OpenCL spec demands this function to be exported with its plain C name
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn clGetPlatformInfo(
+pub unsafe extern "system" fn clGetPlatformInfo(
     platform: cl_platform_id,
     param_name: cl_platform_info,
     param_value_size: usize,
@@ -509,7 +543,7 @@ pub unsafe extern "C" fn clGetPlatformInfo(
 
 // SAFETY: The OpenCL spec demands this function to be exported with its plain C name
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn clIcdGetPlatformIDsKHR(
+pub unsafe extern "system" fn clIcdGetPlatformIDsKHR(
     num_entries: cl_uint,
     platforms: *mut cl_platform_id,
     num_platforms: *mut cl_uint,
@@ -519,6 +553,7 @@ pub unsafe extern "C" fn clIcdGetPlatformIDsKHR(
 
 macro_rules! cl_ext_func {
     ($func:ident: $api_type:ident) => {{
+        // 按 bindgen 生成的函数指针类型赋一次值，入口签名与扩展头文件不一致时编不过
         let _func: $api_type = Some($func);
         $func as *mut ::std::ffi::c_void
     }};
@@ -527,7 +562,7 @@ macro_rules! cl_ext_func {
 #[rustfmt::skip]
 // SAFETY: The OpenCL spec demands this function to be exported with its plain C name
 #[unsafe(no_mangle)]
-pub extern "C" fn clGetExtensionFunctionAddress(
+pub extern "system" fn clGetExtensionFunctionAddress(
     function_name: *const c_char,
 ) -> *mut c_void {
     if function_name.is_null() {
@@ -536,6 +571,52 @@ pub extern "C" fn clGetExtensionFunctionAddress(
     match unsafe { CStr::from_ptr(function_name) }.to_str().unwrap() {
         // cl_khr_create_command_queue
         "clCreateCommandQueueWithPropertiesKHR" => cl_ext_func!(clCreateCommandQueueWithProperties: clCreateCommandQueueWithPropertiesKHR_fn),
+
+        // cl_khr_dx9_media_sharing：开了 RUSTICL_FEATURES=dx9 才给入口，没开时按未知名字
+        // 回空。四个入口都在分发表里，经加载器的调用走那条路，没开开关时的拒绝由入口自身做
+        // （core/dx9.rs 的 feature_gate）
+        #[cfg(windows)]
+        "clGetDeviceIDsFromDX9MediaAdapterKHR" if Platform::features_once().d3d9 => cl_ext_func!(clGetDeviceIDsFromDX9MediaAdapterKHR: clGetDeviceIDsFromDX9MediaAdapterKHR_fn),
+        #[cfg(windows)]
+        "clCreateFromDX9MediaSurfaceKHR" if Platform::features_once().d3d9 => cl_ext_func!(clCreateFromDX9MediaSurfaceKHR: clCreateFromDX9MediaSurfaceKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueAcquireDX9MediaSurfacesKHR" if Platform::features_once().d3d9 => cl_ext_func!(clEnqueueAcquireDX9MediaSurfacesKHR: clEnqueueAcquireDX9MediaSurfacesKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueReleaseDX9MediaSurfacesKHR" if Platform::features_once().d3d9 => cl_ext_func!(clEnqueueReleaseDX9MediaSurfacesKHR: clEnqueueReleaseDX9MediaSurfacesKHR_fn),
+
+        // cl_khr_d3d10_sharing：开了 RUSTICL_FEATURES=d3d10 才给入口，没开时按未知名字
+        // 回空。加载器把六个名字都当 ICD-aware 扩展函数拦截，经自管的分发表把调用送回
+        // 实现，那条路在 cl_dispatch! 里填表，没开开关时的拒绝由入口自身做（core/d3d10.rs
+        // 的 feature_gate）
+        #[cfg(windows)]
+        "clGetDeviceIDsFromD3D10KHR" if Platform::features_once().d3d10 => cl_ext_func!(clGetDeviceIDsFromD3D10KHR: clGetDeviceIDsFromD3D10KHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D10BufferKHR" if Platform::features_once().d3d10 => cl_ext_func!(clCreateFromD3D10BufferKHR: clCreateFromD3D10BufferKHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D10Texture2DKHR" if Platform::features_once().d3d10 => cl_ext_func!(clCreateFromD3D10Texture2DKHR: clCreateFromD3D10Texture2DKHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D10Texture3DKHR" if Platform::features_once().d3d10 => cl_ext_func!(clCreateFromD3D10Texture3DKHR: clCreateFromD3D10Texture3DKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueAcquireD3D10ObjectsKHR" if Platform::features_once().d3d10 => cl_ext_func!(clEnqueueAcquireD3D10ObjectsKHR: clEnqueueAcquireD3D10ObjectsKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueReleaseD3D10ObjectsKHR" if Platform::features_once().d3d10 => cl_ext_func!(clEnqueueReleaseD3D10ObjectsKHR: clEnqueueReleaseD3D10ObjectsKHR_fn),
+
+        // cl_khr_d3d11_sharing：扩展报出时给入口（Windows 上缺省报，d3d11=0 关），没报时按未知名字
+        // 回空。这是直接取地址的那条路；加载器还会把这几个名字当 ICD-aware 扩展函数拦截
+        // 并经自管的分发表把调用送回实现，那条路在 cl_dispatch! 里填表，没开开关时的
+        // 拒绝由入口自身做（core/d3d11.rs 的 feature_gate）
+        #[cfg(windows)]
+        "clGetDeviceIDsFromD3D11KHR" if Platform::features_once().d3d11 => cl_ext_func!(clGetDeviceIDsFromD3D11KHR: clGetDeviceIDsFromD3D11KHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D11BufferKHR" if Platform::features_once().d3d11 => cl_ext_func!(clCreateFromD3D11BufferKHR: clCreateFromD3D11BufferKHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D11Texture2DKHR" if Platform::features_once().d3d11 => cl_ext_func!(clCreateFromD3D11Texture2DKHR: clCreateFromD3D11Texture2DKHR_fn),
+        #[cfg(windows)]
+        "clCreateFromD3D11Texture3DKHR" if Platform::features_once().d3d11 => cl_ext_func!(clCreateFromD3D11Texture3DKHR: clCreateFromD3D11Texture3DKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueAcquireD3D11ObjectsKHR" if Platform::features_once().d3d11 => cl_ext_func!(clEnqueueAcquireD3D11ObjectsKHR: clEnqueueAcquireD3D11ObjectsKHR_fn),
+        #[cfg(windows)]
+        "clEnqueueReleaseD3D11ObjectsKHR" if Platform::features_once().d3d11 => cl_ext_func!(clEnqueueReleaseD3D11ObjectsKHR: clEnqueueReleaseD3D11ObjectsKHR_fn),
 
         // cl_khr_external_memory
         "clEnqueueAcquireExternalMemObjectsKHR" => cl_ext_func!(clEnqueueAcquireExternalMemObjectsKHR: clEnqueueAcquireExternalMemObjectsKHR_fn),
@@ -574,7 +655,7 @@ pub extern "C" fn clGetExtensionFunctionAddress(
         "clEnqueueWaitSemaphoresKHR" => cl_ext_func!(clEnqueueWaitSemaphoresKHR: clEnqueueWaitSemaphoresKHR_fn),
         "clGetSemaphoreInfoKHR" => cl_ext_func!(clGetSemaphoreInfoKHR: clGetSemaphoreInfoKHR_fn),
         "clReleaseSemaphoreKHR" => cl_ext_func!(clReleaseSemaphoreKHR: clReleaseSemaphoreKHR_fn),
-        "clRetainSemaphoreKHR" => cl_ext_func!(clRetainSemaphoreKHR: clRetainSemaphoreKHR_t),
+        "clRetainSemaphoreKHR" => cl_ext_func!(clRetainSemaphoreKHR: clRetainSemaphoreKHR_fn),
 
         // cl_khr_suggested_local_work_size
         "clGetKernelSuggestedLocalWorkSizeKHR" => cl_ext_func!(clGetKernelSuggestedLocalWorkSizeKHR: clGetKernelSuggestedLocalWorkSizeKHR_fn),
@@ -600,7 +681,7 @@ pub extern "C" fn clGetExtensionFunctionAddress(
     }
 }
 
-extern "C" fn clLinkProgram(
+extern "system" fn clLinkProgram(
     context: cl_context,
     num_devices: cl_uint,
     device_list: *const cl_device_id,
@@ -634,14 +715,14 @@ extern "C" fn clLinkProgram(
     ptr
 }
 
-extern "C" fn clGetExtensionFunctionAddressForPlatform(
+extern "system" fn clGetExtensionFunctionAddressForPlatform(
     _platform: cl_platform_id,
     function_name: *const ::std::os::raw::c_char,
 ) -> *mut ::std::os::raw::c_void {
     clGetExtensionFunctionAddress(function_name)
 }
 
-extern "C" fn clSVMAlloc(
+extern "system" fn clSVMAlloc(
     context: cl_context,
     flags: cl_svm_mem_flags,
     size: usize,
@@ -650,11 +731,11 @@ extern "C" fn clSVMAlloc(
     svm_alloc(context, flags, size, alignment).unwrap_or(ptr::null_mut())
 }
 
-extern "C" fn clSVMFree(context: cl_context, svm_pointer: *mut ::std::os::raw::c_void) {
+extern "system" fn clSVMFree(context: cl_context, svm_pointer: *mut ::std::os::raw::c_void) {
     svm_free(context, svm_pointer as usize).ok();
 }
 
-unsafe extern "C" fn clGetKernelSubGroupInfo(
+unsafe extern "system" fn clGetKernelSubGroupInfo(
     kernel: cl_kernel,
     device: cl_device_id,
     param_name: cl_kernel_sub_group_info,
