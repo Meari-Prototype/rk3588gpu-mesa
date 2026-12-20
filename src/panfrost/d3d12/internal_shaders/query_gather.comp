@@ -1,0 +1,95 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：查询各段的汇集（模块文档
+ * rk3588gpu-win/docs/d3d12/queries-indirect/occlusion/design.md 与 query-resolve/）。
+ *
+ * 遮挡与二值遮挡、流输出统计两类查询的各段都经这里求和。每项查询的结果按字段
+ * 排：遮挡与二值遮挡一项一个 64 位值（通过深度模板测试的样本数），流输出统计
+ * 一项两个 64 位值（NumPrimitivesWritten、PrimitivesStorageNeeded，次序与
+ * D3D12DDI_QUERY_DATA_SO_STATISTICS 相同）。一次派发只覆盖一个堆，同一个堆的
+ * 字段数相同，由推常量的 field_count 给出。
+ *
+ * 一次 D3D12 查询跨过驱动推断出的多个渲染通道时，每个通道里的一段各有一组
+ * Vulkan 查询结果；段之间只按字段求和。调用方先把各段的结果复制进命令池的临时
+ * 缓冲（每段 field_count 个 uint64，紧接在上一堆的各段之后），再上传一张汇集表：
+ * 表按目的下标排好，每项写目的下标、首个结果号与结果个数。本着色器每个表项一个
+ * 线程，把该段各字段的结果相加后覆盖写进堆缓冲的该下标（堆缓冲也是一项
+ * field_count 个 uint64）：同一下标在一张列表里被查了多次时，后一次查询的段
+ * 已经把前一次的段丢弃，这里不需要累加。
+ *
+ * 64 位加法用 uint64_t：PanVK 报 shaderInt64 为真，生成的码流带 Int64 能力
+ * （d3d12_internal_shader_test.c 核对）。推常量块与 d3d12_internal_shader.h 的
+ * struct d3d12_internal_query_gather_push 逐字段一致，汇集表的每项与同文件的
+ * struct d3d12_internal_query_gather_entry 逐字段一致，两者都由该单测对照本
+ * 文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：D12-QRY-OCC
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 各段的结果：每段 field_count 个 uint64，调用方从 Vulkan 查询池按同样的步长
+ * 复制进来。 */
+layout(buffer_reference_align = 8, std430, buffer_reference) readonly buffer ResultBuf
+{
+   uint64_t values[];
+};
+
+/* 汇集表的一项：目的下标、首个结果号、结果个数，末字补足 16 字节（填 0）。 */
+struct GatherEntry
+{
+   uint dst_index;
+   uint first;
+   uint count;
+   uint pad;
+};
+
+/* 汇集表：按目的下标排好的一组项。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer TableBuf
+{
+   GatherEntry entries[];
+};
+
+/* 堆缓冲：遮挡堆建出时的 Count × 8 字节、流输出统计堆的 Count × 16 字节，
+ * 一项 field_count 个 uint64。 */
+layout(buffer_reference_align = 8, std430, buffer_reference) writeonly buffer HeapBuf
+{
+   uint64_t values[];
+};
+
+layout(push_constant) uniform Registers
+{
+   ResultBuf results;   /* 各段结果的地址（每段 field_count 个 uint64） */
+   TableBuf entries;    /* 汇集表的地址 */
+   HeapBuf heap;        /* 堆缓冲的地址 */
+   uint entry_count;    /* 汇集表的项数，即参与汇集的线程数 */
+   uint field_count;    /* 一项结果的字段数：遮挡 1、流输出统计 2；0 按 1 算 */
+};
+
+void main()
+{
+   /* 线性化的线程号：x 维排满后再进 y 维；调用方按同一公式算组数
+    * （d3d12_internal_shader.h 的 d3d12_internal_shader_groups）。 */
+   uint i = gl_GlobalInvocationID.x +
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y;
+   if (i >= entry_count)
+      return;
+
+   uint fields = field_count != 0u ? field_count : 1u;
+   GatherEntry entry = entries.entries[i];
+   for (uint f = 0u; f < fields; f++) {
+      uint64_t sum = uint64_t(0);
+      for (uint s = 0u; s < entry.count; s++)
+         sum += results.values[(entry.first + s) * fields + f];
+      heap.values[entry.dst_index * fields + f] = sum;
+   }
+}

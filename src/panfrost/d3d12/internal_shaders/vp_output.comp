@@ -1,0 +1,268 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：视频处理的输出一趟（模块文档 rk3588gpu-win/docs/video/d3d12-video/）。
+ *
+ * 中间缓冲是 RGBA16F 的全范围 RGB（大小为目标矩形），本趟把它换成输出的
+ * 取样值写进输出面：RGB 输出一个调用一个像素；NV12 输出分亮度与色度两趟
+ * （色度一个调用一个色度样本，按输出的色度采样位置在中间缓冲上取 2×2 的
+ * 平均）。编码半矩阵由录制入口按输出一侧的格式与范围换算好（
+ * VideoProcessorState.h 的 EncodeFromFullRgb），本趟只做矩阵乘与打包。
+ *
+ * 输出面按缓冲设备地址写：线性的面直接写；非线性的面（只出现在 RGB 纹理上）
+ * 由录制入口先换成紧排的线性暂存，写完之后再拷回，本趟按暂存的行距写。
+ * 打包用的字节序与 DXGI 格式一致。alpha 填充模式为 DESTINATION 时输出面原来
+ * 的 alpha 要保留：参数块的 alpha_write 为 0 时本趟读改写、只换 RGB。
+ *
+ * 参数块的结构与 d3d12_video_vp_rules.h 的 struct d3d12_video_vp_output_params
+ * 逐字段一致，推常量与 d3d12_internal_vp_push 逐字段一致，两者都由单测
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。格式码与趟别的取值
+ * 与 d3d12_video_vp_rules.h 的 enum 同值。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：VID-D12V
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+/* 组 8×8 个调用：一个调用一个输出像素（色度一趟一个色度样本），组数由
+ * d3d12_video_vp_rules.h 的 d3d12_video_vp_groups 与
+ * d3d12_video_vp_chroma_groups 算。 */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* 格式码，与 d3d12_video_vp_rules.h 的 enum d3d12_video_vp_fmt 同值。 */
+#define VP_FMT_NV12 1u
+#define VP_FMT_P010 2u
+#define VP_FMT_R8G8B8A8 5u
+#define VP_FMT_B8G8R8A8 6u
+#define VP_FMT_B8G8R8X8 7u
+#define VP_FMT_R10G10B10A2 8u
+#define VP_FMT_R16G16B16A16_FLOAT 9u
+
+/* 趟别，与 d3d12_video_vp_rules.h 的 enum d3d12_video_vp_pass 同值。 */
+#define VP_PASS_OUTPUT_RGB 3u
+#define VP_PASS_OUTPUT_LUMA 4u
+#define VP_PASS_OUTPUT_CHROMA 5u
+
+/* 输出参数块，与 d3d12_video_vp_rules.h 的
+ * struct d3d12_video_vp_output_params 逐字段一致（std430 布局，成员偏移由该头
+ * 的静态断言锁住）。 */
+layout(buffer_reference_align = 16, std430, buffer_reference) buffer VpOutputParams
+{
+   uint format;         /* 输出格式码 */
+   uint alpha_write;    /* 1 写 alpha，0 保留输出面原来的 alpha */
+   uint origin0_x;      /* 目标矩形在平面 0 里的原点（像素） */
+   uint origin0_y;
+   uint width;          /* 目标矩形（中间缓冲）的宽高 */
+   uint height;
+   float out_du;        /* 输出色度采样位置的偏移（纹理坐标） */
+   float out_dv;
+   uint64_t inter_addr; /* 中间缓冲的 GPU 地址 */
+   uint inter_pitch;    /* 中间缓冲一行的字节数 */
+   uint pad0;
+   uint64_t plane0_addr;
+   uint plane0_pitch;
+   uint pad1;
+   uint64_t plane1_addr;
+   uint plane1_pitch;
+   uint pad2;
+   uint origin1_x;      /* 平面 1 的原点：origin0_x / 2，色度样本下标 */
+   uint origin1_y;      /* 平面 1 的原点：origin0_y / 2 */
+   uint pad3;
+   uint pad4;
+   vec4 background;     /* 背景色与 alpha（背景一趟用） */
+   vec4 encode[3];      /* 编码半矩阵的三行 */
+};
+
+/* 平面与中间缓冲按 32 位字寻址。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer PlaneWords
+{
+   uint words[];
+};
+
+layout(push_constant) uniform Registers
+{
+   uint64_t params;  /* 参数块（本份是输出参数块）的 GPU 地址 */
+   uint pass;        /* 趟别（enum d3d12_video_vp_pass） */
+   uint pad;
+};
+
+/* ---- 中间缓冲的读取 -------------------------------------------------------- */
+
+/* 中间缓冲 (x, y) 处的四个分量：每像素两个字，低字 r、g，高字 b、a。 */
+vec4 intermediate_at(PlaneWords buf, uint pitch, uint x, uint y)
+{
+   uint i = (y * pitch + x * 8u) >> 2u;
+   return vec4(unpackHalf2x16(buf.words[i]), unpackHalf2x16(buf.words[i + 1u]));
+}
+
+/* 中间缓冲在像素坐标 (px, py) 处的双线性取样：像素中心在 i + 0.5，坐标夹在
+ * [0, 宽高] 内。色度一趟按输出的色度采样位置在 2×2 个像素上取平均。 */
+vec4 intermediate_bilinear(PlaneWords buf, uint pitch, float px, float py,
+                           uint width, uint height)
+{
+   float fx = px - 0.5;
+   float fy = py - 0.5;
+   float fx0 = floor(fx);
+   float fy0 = floor(fy);
+   float tx = fx - fx0;
+   float ty = fy - fy0;
+   uint x0 = uint(clamp(int(fx0), 0, int(width) - 1));
+   uint x1 = uint(clamp(int(fx0) + 1, 0, int(width) - 1));
+   uint y0 = uint(clamp(int(fy0), 0, int(height) - 1));
+   uint y1 = uint(clamp(int(fy0) + 1, 0, int(height) - 1));
+   vec4 c00 = intermediate_at(buf, pitch, x0, y0);
+   vec4 c10 = intermediate_at(buf, pitch, x1, y0);
+   vec4 c01 = intermediate_at(buf, pitch, x0, y1);
+   vec4 c11 = intermediate_at(buf, pitch, x1, y1);
+   return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+/* ---- 输出面的打包与写入 ---------------------------------------------------- */
+
+/* 全范围的分量按位宽打包成定点样值。取整用四舍五入（加半个最低位再向下取
+ * 整），与录制入口假定的一致；半途值不受浮点的实现差异影响。 */
+uint pack_unorm(float value, uint bits)
+{
+   return uint(floor(clamp(value, 0.0, 1.0) * float((1u << bits) - 1u) + 0.5));
+}
+
+/* 把一个字节写进平面：8 位亮度一个像素一个字节，同一个 32 位字由四个调用
+ * 各写一个字节，因此用原子与、或只换自己的字节。 */
+void store_byte(PlaneWords buf, uint byte_offset, uint value)
+{
+   uint shift = (byte_offset & 3u) * 8u;
+   uint mask = 0xffu << shift;
+   atomicAnd(buf.words[byte_offset >> 2u], ~mask);
+   atomicOr(buf.words[byte_offset >> 2u], (value & 0xffu) << shift);
+}
+
+/* 把一个 16 位样本写进平面（偏移是 2 的倍数）：P010 的亮度一个像素一个样本，
+ * 同一个 32 位字由两个调用各写一个样本。 */
+void store_half(PlaneWords buf, uint byte_offset, uint value)
+{
+   uint shift = (byte_offset & 3u) * 8u;
+   uint mask = 0xffffu << shift;
+   atomicAnd(buf.words[byte_offset >> 2u], ~mask);
+   atomicOr(buf.words[byte_offset >> 2u], (value & 0xffffu) << shift);
+}
+
+/* RGB 输出的一个像素：按格式码打包，alpha_write 为 0 时保留原来的 alpha。 */
+void store_rgb(PlaneWords buf, uint pitch, uint fmt, uint x, uint y, vec3 rgb,
+               float alpha, bool write_alpha)
+{
+   uint offset = y * pitch + x * (fmt == VP_FMT_R16G16B16A16_FLOAT ? 8u : 4u);
+
+   if (fmt == VP_FMT_R8G8B8A8 || fmt == VP_FMT_B8G8R8A8 ||
+       fmt == VP_FMT_B8G8R8X8) {
+      uint r = pack_unorm(rgb.x, 8u);
+      uint g = pack_unorm(rgb.y, 8u);
+      uint b = pack_unorm(rgb.z, 8u);
+      uint a = fmt == VP_FMT_B8G8R8X8 ? 0xffu : pack_unorm(alpha, 8u);
+      uint value = fmt == VP_FMT_R8G8B8A8 ? r | (g << 8u) | (b << 16u) | (a << 24u)
+                                          : b | (g << 8u) | (r << 16u) | (a << 24u);
+      if (!write_alpha && fmt != VP_FMT_B8G8R8X8)
+         value = (value & 0x00ffffffu) |
+                 (buf.words[offset >> 2u] & 0xff000000u);
+      buf.words[offset >> 2u] = value;
+      return;
+   }
+   if (fmt == VP_FMT_R10G10B10A2) {
+      uint value = pack_unorm(rgb.x, 10u) | (pack_unorm(rgb.y, 10u) << 10u) |
+                   (pack_unorm(rgb.z, 10u) << 20u) |
+                   (pack_unorm(alpha, 2u) << 30u);
+      if (!write_alpha)
+         value = (value & 0x3fffffffu) |
+                 (buf.words[offset >> 2u] & 0xc0000000u);
+      buf.words[offset >> 2u] = value;
+      return;
+   }
+   /* R16G16B16A16_FLOAT：两个 32 位字，低字 r、g，高字 b、a。 */
+   uint low = packHalf2x16(vec2(rgb.x, rgb.y));
+   uint high = packHalf2x16(vec2(rgb.z, alpha));
+   if (!write_alpha)
+      high = (high & 0x0000ffffu) | (buf.words[(offset + 4u) >> 2u] & 0xffff0000u);
+   buf.words[offset >> 2u] = low;
+   buf.words[(offset + 4u) >> 2u] = high;
+}
+
+vec3 apply_rows(vec4 row0, vec4 row1, vec4 row2, vec3 in_color)
+{
+   return vec3(dot(row0.xyz, in_color) + row0.w,
+               dot(row1.xyz, in_color) + row1.w,
+               dot(row2.xyz, in_color) + row2.w);
+}
+
+void main()
+{
+   VpOutputParams p = VpOutputParams(params);
+   PlaneWords inter = PlaneWords(p.inter_addr);
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+
+   if (pass == VP_PASS_OUTPUT_CHROMA) {
+      /* 色度一趟：一个调用一个色度样本。色度矩形按 4:2:0 的边界向外取整：
+       * 样本从 origin0_x / 2 起、（origin0_x + width + 1）/ 2 止，两者的差是
+       * 样本数（高度同理）。目标原点的 x 或 y 为奇数、宽或高为偶数时，样本数
+       * 比按宽高的一半多 1，最右一列、最下一行的亮度像素才能对应到色度样本。
+       * 录制入口按 origin0_x / 2、origin0_y / 2 填 origin1_x、origin1_y，写入
+       * 位置即这个原点加样本序号；样本 (origin1_x + x) 对应亮度列
+       * 2·(origin1_x + x) 与再加一，减掉中间缓冲的原点 origin0_x 之后加 1
+       * （居中）与输出色度采样位置的偏移。 */
+      uint chroma_width = (p.origin0_x + p.width + 1u) / 2u - p.origin0_x / 2u;
+      uint chroma_height =
+         (p.origin0_y + p.height + 1u) / 2u - p.origin0_y / 2u;
+      if (x >= chroma_width || y >= chroma_height)
+         return;
+      float px = 2.0 * float(p.origin1_x + x) - float(p.origin0_x) + 1.0 +
+                 p.out_du * float(p.width);
+      float py = 2.0 * float(p.origin1_y + y) - float(p.origin0_y) + 1.0 +
+                 p.out_dv * float(p.height);
+      vec3 rgb = intermediate_bilinear(inter, p.inter_pitch, px, py, p.width,
+                                       p.height).xyz;
+      rgb = apply_rows(p.encode[0], p.encode[1], p.encode[2], rgb);
+      uint u = pack_unorm(rgb.y, p.format == VP_FMT_P010 ? 10u : 8u);
+      uint v = pack_unorm(rgb.z, p.format == VP_FMT_P010 ? 10u : 8u);
+      uint ox = p.origin1_x + x;
+      uint oy = p.origin1_y + y;
+      PlaneWords plane1 = PlaneWords(p.plane1_addr);
+      if (p.format == VP_FMT_P010) {
+         /* 两个 16 位样本（各左移 6 位）恰是一个 32 位字。 */
+         plane1.words[(oy * p.plane1_pitch + 4u * ox) >> 2u] =
+            (u << 6u) | ((v << 6u) << 16u);
+      } else {
+         /* NV12 的色度两个字节（U 在前）一幅，同一个字里的相邻样本由别的
+          * 调用写，按字节原子写。 */
+         store_half(plane1, oy * p.plane1_pitch + 2u * ox, u | (v << 8u));
+      }
+      return;
+   }
+
+   if (x >= p.width || y >= p.height)
+      return;
+
+   vec4 texel = intermediate_at(inter, p.inter_pitch, x, y);
+   vec3 rgb = apply_rows(p.encode[0], p.encode[1], p.encode[2], texel.xyz);
+   PlaneWords plane0 = PlaneWords(p.plane0_addr);
+   uint ox = p.origin0_x + x;
+   uint oy = p.origin0_y + y;
+
+   if (pass == VP_PASS_OUTPUT_LUMA) {
+      /* NV12 的亮度一字节、P010 的亮度一个 16 位样本（值左移 6 位）。 */
+      if (p.format == VP_FMT_P010)
+         store_half(plane0, oy * p.plane0_pitch + 2u * ox,
+                    pack_unorm(rgb.x, 10u) << 6u);
+      else
+         store_byte(plane0, oy * p.plane0_pitch + ox, pack_unorm(rgb.x, 8u));
+      return;
+   }
+
+   store_rgb(plane0, p.plane0_pitch, p.format, ox, oy, rgb, texel.w,
+             p.alpha_write != 0u);
+}

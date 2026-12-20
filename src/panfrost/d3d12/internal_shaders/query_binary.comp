@@ -1,0 +1,60 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：二值遮挡的解析（模块文档
+ * rk3588gpu-win/docs/d3d12/queries-indirect/query-resolve/design.md）。
+ *
+ * D3D12 的二值遮挡查询一项的结果只能是 0 或 1，而 Vulkan 的遮挡查询给出的是
+ * 通过深度模板测试的样本数（可以大于 1）；同一个遮挡堆既给 OCCLUSION 也给
+ * BINARY_OCCLUSION 用，堆缓冲里存的是样本数。解析二值遮挡时复制不能直接照抄，
+ * 由本着色器按"非 0 即 1"归一后写进目的缓冲；同一段写成 8 字节（一项 uint64），
+ * 与 Vulkan 查询结果的 64 位一致。
+ *
+ * 推常量块与 d3d12_internal_shader.h 的 struct
+ * d3d12_internal_query_binary_push 逐字段一致，由
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。64 位读写用
+ * uint64_t：PanVK 报 shaderInt64 为真，生成的码流带 Int64 能力（同一单测核对）。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：D12-QRY-RSLV
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 源：遮挡堆的缓冲，一项 uint64（通过深度模板测试的样本数）。 */
+layout(buffer_reference_align = 8, std430, buffer_reference) readonly buffer SrcBuf
+{
+   uint64_t values[];
+};
+
+/* 目的：应用的目的缓冲里本次解析的一段，一项 uint64（0 或 1）。 */
+layout(buffer_reference_align = 8, std430, buffer_reference) writeonly buffer DstBuf
+{
+   uint64_t values[];
+};
+
+layout(push_constant) uniform Registers
+{
+   SrcBuf src;    /* 源地址（堆缓冲里首个要解析的项） */
+   DstBuf dst;    /* 目的地址（目的缓冲里首个写出的项） */
+   uint count;    /* 解析的项数，即参与归一的线程数 */
+};
+
+void main()
+{
+   /* 线性化的线程号：x 维排满后再进 y 维；调用方按同一公式算组数
+    * （d3d12_internal_shader.h 的 d3d12_internal_shader_groups）。 */
+   uint i = gl_GlobalInvocationID.x +
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y;
+   if (i >= count)
+      return;
+
+   dst.values[i] = src.values[i] != uint64_t(0) ? uint64_t(1) : uint64_t(0);
+}

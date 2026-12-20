@@ -1,0 +1,34 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_GOOGLE_include_directive : require
+
+/* 内部计算着色器：把 MinMip 反馈图解码进 R8_UINT 缓冲（模块文档
+ * rk3588gpu-win/docs/d3d12/advanced/sampler-feedback/）。缓冲一个纹素一个字节、一行
+ * resolution.x 个字节、行与行紧密排列（D3D12 的缓冲转码资源按字节计，整趟覆盖
+ * width × height 字节）；MinMip 的缓冲转码只在一层上用，层固定 0。一个调用解码
+ * 一个纹素：有请求时是最细的 mip 级，没有请求时是 0xFF。
+ *
+ * 反馈图是第 0 个绑定下标；推常量与 sfb_common.glsl 的解码块一致，目的缓冲的
+ * 地址在 dst_bytes。越界的调用直接返回。本文件不直接参与构建：由
+ *
+ * 文档：D12-ADV-SFB
+ * internal_shaders/gen_internal_spirv.py 编成 SPIR-V。 */
+
+#include "sfb_common.glsl"
+
+void
+main()
+{
+   ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+   int result;
+
+   if (any(greaterThanEqual(coord, resolution)))
+      return;
+
+   result = sfb_decode_min_mip(coord, 0);
+   dst_bytes.bytes[coord.y * resolution.x + coord.x] = uint8_t(result);
+}

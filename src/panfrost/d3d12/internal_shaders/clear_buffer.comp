@@ -1,0 +1,71 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：缓冲 UAV 清除的写入路径（rk3588gpu-win/docs/d3d12/commands/dispatch/
+ * design.md 的"内部计算着色器"一节）。把一个重复字图案写进
+ * 目的缓冲自 dst 起的 4*word_count 字节：每个线程写一个 32 位字；首尾不满一个
+ * 字的字改用 32 位原子与、或只写清掉的字节。
+ *
+ * 元素 1、2 字节的图案由调用方先拼成 4 字节字；图案按字重复：第 i 个触碰字
+ * （i 从 0 起）的图案值是 word_unit[(phase0 + i) % pattern_words]，相位含义见
+ * d3d12_internal_shader.h 的推常量块说明。推常量块与 d3d12_internal_shader.h
+ * 的 struct d3d12_internal_clear_push 逐字段一致，由单测
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：D12-CMD-DISP
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 目的缓冲按 32 位字寻址：dst 指向首个触碰字，words[i] 是第 i 个触碰字。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer WordBuf
+{
+   uint words[];
+};
+
+layout(push_constant) uniform Registers
+{
+   uvec4 word_unit;     /* 重复字图案，word_unit[x] 用于 x < pattern_words */
+   uint pattern_words;  /* 图案的字数，1～4 */
+   uint phase0;         /* 首个触碰字（i = 0）的图案相位 */
+   uint word_count;     /* 触碰的字数，≥ 1 */
+   uint head_bytes;     /* 首字开头保留的字节数，0～3 */
+   uint tail_bytes;     /* 末字结尾保留的字节数，0～3 */
+   WordBuf dst;         /* 首个触碰字的地址 */
+};
+
+void main()
+{
+   /* 线性化的线程号：x 维排满后再进 y 维；调用方按同一公式算组数
+    * （d3d12_internal_shader.h 的 d3d12_internal_shader_groups）。 */
+   uint i = gl_GlobalInvocationID.x +
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y;
+   if (i >= word_count)
+      return;
+
+   uint value = word_unit[(phase0 + i) % pattern_words];
+   uint keep_head = (i == 0u && head_bytes != 0u) ? head_bytes : 0u;
+   uint keep_tail = (i + 1u == word_count && tail_bytes != 0u) ? tail_bytes : 0u;
+   if (keep_head == 0u && keep_tail == 0u) {
+      dst.words[i] = value;
+      return;
+   }
+
+   /* 首尾不满一个字：clear_mask 是清掉的字节位，保留字节不在其中。触碰同一
+    * 个字的只有本线程，原子与、或成对地把图案字节写进去：先把保留字节之外
+    * 的位清 0，再把图案的对应字节或进来。 */
+   uint clear_mask = 0xffffffffu;
+   if (keep_head != 0u)
+      clear_mask &= ~((1u << (8u * keep_head)) - 1u);
+   if (keep_tail != 0u)
+      clear_mask &= (1u << (8u * (4u - keep_tail))) - 1u;
+   atomicAnd(dst.words[i], ~clear_mask);
+   atomicOr(dst.words[i], value & clear_mask);
+}

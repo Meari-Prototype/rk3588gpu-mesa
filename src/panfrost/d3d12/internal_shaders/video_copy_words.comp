@@ -1,0 +1,63 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：按整字拷贝（模块文档 rk3588gpu-win/docs/video/d3d12-video/
+ * aux-commands/）。
+ *
+ * 视频列表的谓词要按工作线程的判定做或不做一个缓冲拷贝，而 Vulkan 的缓冲拷贝没有
+ * 间接形式：拷贝改成一份计算着色器，源、目的与字数经推常量给，组数取 (字数,1,1)，
+ * 由工作线程在判定之后直接在 W 专用队列上派发（跳过的判定不派发）。本份就是这个
+ * 按 32 位字拷贝的着色器：一个调用拷一个字，第 i 个调用写 dst[i] = src[i]，
+ * i >= words 的调用什么都不做。
+ *
+ * 源与目的都按 4 字节对齐（调用方保证，缓冲本身与两端的偏移一起满足）。字节数不
+ * 是 4 的倍数时按整字取字数：目的余量放不下进位后的末字时向下取整到字数，末尾
+ * 1～3 字节不拷，由调用方写一行原因（受谓词管的 POC 类型 2 片拷贝这一路）；放得
+ * 下时按进位后的字数拷。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ * glslangValidator（-V、--target-env vulkan1.3，入口名 main）编成 SPIR-V，码流按
+ * 32 位字写进 d3d12_internal_spirv.h；同一次生成从码流的 OpMemberDecorate 读出
+ * 推常量块各成员的字节偏移，也写进那份头。推常量块的三项（src、dst、words）与
+ * d3d12_internal_shader.h 的 struct d3d12_internal_video_copy_push 逐字段一致，
+ * 该结构体在头里用 static_assert 钉住偏移 0、8、16 与总长 24 字节；单测
+ * d3d12_internal_shader_test.c 只核对其余各份着色器的偏移列表，本份的对应关系由
+ *
+ * 文档：VID-D12V
+ * 调用侧（d3d12_video_aux_copy_words_dispatch 填这个结构体）保证。 */
+
+/* 一个工作组一个线程：调用方按字数给出组数，第 i 个线程拷第 i 个字。 */
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+/* 源：整字的数组，起点按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer SrcBuf
+{
+   uint values[];
+};
+
+/* 目的：整字的数组，起点按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) writeonly buffer DstBuf
+{
+   uint values[];
+};
+
+layout(push_constant) uniform Registers
+{
+   SrcBuf src;   /* 源首字的 GPU 地址 */
+   DstBuf dst;   /* 目的首字的 GPU 地址 */
+   uint words;   /* 拷贝的字数，1 起 */
+};
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+
+   if (i >= words)
+      return;
+   dst.values[i] = src.values[i];
+}

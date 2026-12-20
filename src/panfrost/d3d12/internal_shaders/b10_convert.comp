@@ -1,0 +1,114 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：10 位解码的紧凑参考面转成应用的 P010（模块文档
+ * rk3588gpu-win/docs/video/d3d12-video/）。
+ *
+ * 解码单元写堆里 CurrPic 号的紧凑面：10 位码流按"一行 4 个样本 5 字节"的位串写
+ * （第 S 个样本占第 10S～10S+9 位，低位在前），8 位码流按一个样本一个字节写。
+ * 转换成 P010 时一个样本占 16 位：10 位值左移 6，8 位值左移 8。拆包规则与
+ * src/rockchip/vcore/VideoB10State.h 的 b10Sample 逐位相同。
+ *
+ * 一个调用转一行里的一组 4 个样本：读 5 字节（10 位源）或 4 字节（8 位源）、写
+ * 两个 32 位字。10 位源的一组起点是 5 的倍数，不按 4 字节对齐，因此读它所在的
+ * 4 字节对齐窗口（两个字共 8 字节）再按位取；紧凑面的块尾留了 16 字节余量，最后
+ * 一行的这次读不越出块。行末不满一组时只写有效的样本。
+ *
+ * 一次提交里派发两趟：亮度（每行样本数 = 宽、行数 = 高）与色度（每行样本数 =
+ * 宽，Cb、Cr 交错；行数 = 高 / 2）。组数由调用方按 x 维覆盖一行的组、y 维覆盖
+ * 行数算（每组的线程数 64）。推常量块与 d3d12_internal_shader.h 的
+ * struct d3d12_internal_b10_push 逐字段一致，由单测 d3d12_internal_shader_test.c
+ * 对照本文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：VID-D12V
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 紧凑平面按 32 位字寻址：行距按 256 对齐，行起点因此按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer CompactWords
+{
+   uint words[];
+};
+
+/* P010 平面：一项 16 位样本，4 个样本写成两个 32 位字（低半字在前）。行末不满
+ * 一组的那一次只改要写的半字，其余半字保持原样，因此可读可写。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer P010Words
+{
+   uint words[];
+};
+
+layout(push_constant) uniform Registers
+{
+   CompactWords src;   /* 紧凑平面这一趟的第一个样本组 */
+   P010Words dst;      /* P010 平面这一趟的第一个样本组 */
+   uint src_stride;    /* 紧凑平面一行的字节数 */
+   uint dst_stride;    /* P010 平面一行的字节数 */
+   uint samples;       /* 每行的样本数：亮度 = 宽，色度 = 宽（Cb、Cr 交错） */
+   uint rows;          /* 行数：亮度 = 高，色度 = 高 / 2 */
+   uint src_bits;      /* 源位深：8 或 10 */
+};
+
+void main()
+{
+   /* x 维是 4 个样本一组在本行的序号、y 维是行号。 */
+   uint group = gl_GlobalInvocationID.x;
+   uint row = gl_GlobalInvocationID.y;
+   uint first = group * 4u;
+
+   if (row >= rows || first >= samples)
+      return;
+
+   /* 本组有效的样本数：行末不满一组时为 1～3。 */
+   uint count = samples - first;
+   if (count > 4u)
+      count = 4u;
+
+   uint s0;
+   uint s1;
+   uint s2;
+   uint s3;
+   if (src_bits == 8u) {
+      /* 8 位源：一个样本一个字节，4 个样本恰是一个字（first 是 4 的倍数）。 */
+      uint w = src.words[(row * src_stride + first) >> 2u];
+      s0 = (w & 0xffu) << 8u;
+      s1 = ((w >> 8u) & 0xffu) << 8u;
+      s2 = ((w >> 16u) & 0xffu) << 8u;
+      s3 = (w >> 24u) << 8u;
+   } else {
+      /* 10 位源：4 个样本 5 字节，起点 5 × group 不按 4 字节对齐：读它所在的
+       * 4 字节对齐窗口（两个字共 8 字节），再右移掉窗口内前面的字节。 */
+      uint base = group * 5u;
+      uint aligned = base & ~3u;
+      uint word = (row * src_stride + aligned) >> 2u;
+      uint64_t window = uint64_t(src.words[word]) |
+                        (uint64_t(src.words[word + 1u]) << 32u);
+      uint64_t bits = window >> ((base - aligned) * 8u);
+      s0 = uint(bits & 0x3ffu) << 6u;
+      s1 = uint((bits >> 10u) & 0x3ffu) << 6u;
+      s2 = uint((bits >> 20u) & 0x3ffu) << 6u;
+      s3 = uint((bits >> 30u) & 0x3ffu) << 6u;
+   }
+
+   /* 目的：4 个 16 位样本是两个有半个字为序的 32 位字。 */
+   uint wi = (row * dst_stride + first * 2u) >> 2u;
+   if (count == 4u) {
+      dst.words[wi] = s0 | (s1 << 16u);
+      dst.words[wi + 1u] = s2 | (s3 << 16u);
+   } else if (count == 3u) {
+      dst.words[wi] = s0 | (s1 << 16u);
+      dst.words[wi + 1u] = (dst.words[wi + 1u] & 0xffff0000u) | s2;
+   } else if (count == 2u) {
+      dst.words[wi] = s0 | (s1 << 16u);
+   } else {
+      dst.words[wi] = (dst.words[wi] & 0xffff0000u) | s0;
+   }
+}

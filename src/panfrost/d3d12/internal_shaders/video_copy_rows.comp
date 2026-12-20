@@ -1,0 +1,69 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：按行整字拷贝（模块文档 rk3588gpu-win/docs/video/d3d12-video/
+ * decoder/ 与 legacy/）。
+ *
+ * 旧格式（VDPU121）解出的原生缓冲是隐含布局：亮度在前、色度在后，两者的行距都是
+ * 宏块宽 × 16，色度是 Cb、Cr 交错。应用的 NV12 是两块平面、行距按 256 对齐。两边
+ * 的每一行都是整字对齐的连续字节，拷贝因此是按行搬字，不需要取样或换格式。
+ *
+ * 源与目的都按 4 字节对齐（调用方保证：原生布局的行距是 16 的倍数，视频纹理的行距
+ * 按 256 对齐，平面起点 4 字节对齐）。一个调用拷一个字：x 是一行里的字第号，y 是
+ * 行号，第 (x, y) 个调用在 x < row_words 且 y < rows 时写
+ *   dst[y × dst_pitch / 4 + x] = src[y × src_pitch / 4 + x]。
+ * 每行多搬的 0～3 字节落在两边的行距余量里（row_words × 4 ≤ 两边的行距由调用方
+ * 核对）。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ * glslangValidator（-V、--target-env vulkan1.3，入口名 main）编成 SPIR-V，码流按
+ * 32 位字写进 d3d12_internal_spirv.h；同一次生成从码流的 OpMemberDecorate 读出
+ * 推常量块各成员的字节偏移，也写进那份头。推常量块的六项（src、dst、src_pitch、
+ * dst_pitch、row_words、rows）与 d3d12_internal_shader.h 的
+ * struct d3d12_internal_video_copy_rows_push 逐字段一致，该结构体在头里用
+ * static_assert 钉住偏移 0、8、16、20、24、28 与总长 32 字节；单测
+ *
+ * 文档：VID-D12V
+ * d3d12_internal_shader_test.c 另按码流的偏移列表核一遍。 */
+
+/* 一个工作组一行：x 维按每行的字数派发，y 维是行号。 */
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 源：整字的数组，起点按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer SrcBuf
+{
+   uint values[];
+};
+
+/* 目的：整字的数组，起点按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) writeonly buffer DstBuf
+{
+   uint values[];
+};
+
+layout(push_constant) uniform Registers
+{
+   SrcBuf src;      /* 源首字的 GPU 地址（本趟的第一行、第一个字） */
+   DstBuf dst;      /* 目的首字的 GPU 地址（本趟的第一行、第一个字） */
+   uint src_pitch;  /* 源行距，字节；4 的倍数 */
+   uint dst_pitch;  /* 目的行距，字节；4 的倍数 */
+   uint row_words;  /* 每行拷贝的字数，1 起 */
+   uint rows;       /* 行数，1 起 */
+};
+
+void main()
+{
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   uint src_stride = src_pitch / 4u;
+   uint dst_stride = dst_pitch / 4u;
+
+   if (x >= row_words || y >= rows)
+      return;
+   dst.values[y * dst_stride + x] = src.values[y * src_stride + x];
+}

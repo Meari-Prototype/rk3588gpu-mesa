@@ -1,0 +1,126 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：解码直方图（模块文档
+ * rk3588gpu-win/docs/video/d3d12-video/histogram/design.md 的"直方图的口径"）。
+ *
+ * 对一个分量的可见区累计 256 个分箱：样本 (x, y) 的字节偏移是
+ * y × pitch + x × sample_stride，读 sample_bytes 个字节（小端），右移 shift 后
+ * 落进分箱。NV12 的样本是 1 字节、shift 0；P010 的样本是 16 位（值左移 6），
+ * shift 8（即 v10 >> 2）。色度的 Cb、Cr 交错在同一个平面，V 的起点比 U 后移
+ * sample_bytes，sample_stride 是样本字节数的两倍。
+ *
+ * 两种模式：mode 0 清零，只有 (0, 0) 一组 64 个调用参加，第 i 个调用把目的
+ * 缓冲的第 4i～4i+3 个字写 0（共 256 个字）；mode 1 累计，一个调用一个样本，
+ * 先在共享内存的 256 个计数上 atomicAdd，组末每个调用把自己那 4 个非 0 计数
+ * atomicAdd 进目的缓冲。越出 width × height 的调用不计数，但仍然参加两次
+ * barrier()。推常量里的 bins 只收 256（调用方只传 256），其余值不写（防御）。
+ *
+ * 推常量块与 d3d12_internal_shader.h 的 struct d3d12_internal_dec_hist_push
+ * 逐字段一致，由单测 d3d12_internal_shader_test.c 对照本文件生成的码流核对；
+ * 同一份单测另有本文件取样与分箱算式的 C 参照。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：VID-D12V-HIST
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* 共享的 256 个分箱计数：组内先累计到这里，组末再加进目的缓冲，避免每个样本
+ * 都原子写显存。 */
+shared uint bins_local[256];
+
+/* 源：解码原生输出的这一个分量。按 32 位字寻址；行距按 256 对齐，行起点因此
+ * 按 4 字节对齐。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer HistSrc
+{
+   uint words[];
+};
+
+/* 目的：应用给这个分量的 256 个 32 位计数（1024 字节）。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer HistDst
+{
+   uint words[];
+};
+
+layout(push_constant) uniform Registers
+{
+   HistSrc src;         /* 这一个分量可见区第一个样本的地址 */
+   HistDst dst;         /* 这一个分量的 256 个计数 */
+   uint pitch;          /* 源一行的字节数 */
+   uint width;          /* 可见区的样本列数（亮度为解码宽，色度为宽 / 2） */
+   uint height;         /* 可见区的行数（亮度为解码高，色度为高 / 2） */
+   uint mode;           /* 0 清零，1 累计 */
+   uint sample_bytes;   /* 一个样本的字节数：NV12 为 1，P010 为 2 */
+   uint sample_stride;  /* 相邻样本的字节数：亮度同 sample_bytes，色度为它的两倍 */
+   uint shift;          /* 右移的位数：NV12 为 0，P010 为 8 */
+   uint bins;           /* 分箱数，只收 256 */
+};
+
+/* 读一个样本：offset 是从 src 起的字节偏移，结果按小端读 sample_bytes 个字节。
+ * 1 字节样本只读它所在的 32 位字；2 字节样本的起点可以落在字的第 2～3 个字节，
+ * 会跨两个字，按 b10_convert.comp 的做法读 4 字节对齐窗口（两个字共 8 字节）再移位。 */
+uint read_sample(uint offset)
+{
+   uint word = offset >> 2u;
+   uint lane = (offset & 3u) * 8u;
+
+   if (sample_bytes == 1u)
+      return (src.words[word] >> lane) & 0xffu;
+
+   uint64_t window = uint64_t(src.words[word]) |
+                     (uint64_t(src.words[word + 1u]) << 32u);
+   return uint(window >> lane) & 0xffffu;
+}
+
+void main()
+{
+   if (bins != 256u)
+      return;
+
+   if (mode == 0u) {
+      /* 只有工作组 (0, 0) 清零；其余组的调用直接返回，不碰 barrier。 */
+      if (gl_WorkGroupID.x != 0u || gl_WorkGroupID.y != 0u)
+         return;
+      uint first = gl_LocalInvocationIndex * 4u;
+      for (uint k = 0u; k < 4u; k++)
+         dst.words[first + k] = 0u;
+      return;
+   }
+
+   if (mode != 1u)
+      return;
+
+   /* 先清共享计数：64 个调用各清 4 个。 */
+   for (uint bin = gl_LocalInvocationIndex; bin < 256u; bin += 64u)
+      bins_local[bin] = 0u;
+   barrier();
+
+   /* 越界与不认识的样本宽度不计数，但必须仍然走到下一次 barrier。 */
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   if (x < width && y < height &&
+       (sample_bytes == 1u || sample_bytes == 2u)) {
+      uint value = read_sample(y * pitch + x * sample_stride);
+      uint bin = value >> shift;
+      /* 推常量与格式不符时（例如 16 位样值 shift 0）分箱会越界，不计数。 */
+      if (bin < 256u)
+         atomicAdd(bins_local[bin], 1u);
+   }
+   barrier();
+
+   /* 组末：每个调用把自己那 4 个非 0 计数加进目的缓冲。 */
+   uint first = gl_LocalInvocationIndex * 4u;
+   for (uint k = 0u; k < 4u; k++) {
+      uint count = bins_local[first + k];
+      if (count != 0u)
+         atomicAdd(dst.words[first + k], count);
+   }
+}

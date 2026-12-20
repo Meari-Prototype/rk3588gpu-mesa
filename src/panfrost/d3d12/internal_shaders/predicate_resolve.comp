@@ -1,0 +1,77 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：谓词解析（模块文档
+ * rk3588gpu-win/docs/d3d12/queries-indirect/predication/design.md）。
+ *
+ * D3D12 的谓词是应用缓冲里的一段 64 位值。SetPredication 在 GPU 执行到该命令时
+ * 取值并快照，之后的命令按 D3D12_PREDICATION_OP 决定执行与否；Vulkan 的条件渲染
+ * 只读一个 32 位值（0 表示丢弃其后的命令）。本驱动因此不把应用的缓冲交给条件
+ * 渲染，而在这里把 64 位值按操作解析成 32 位，写进命令池临时缓冲里的一格；
+ * 应用缓冲之后被应用改写也不影响已解析的值。
+ *
+ * 按两个 32 位字比较，不要求 shaderInt64（与本目录其余几份不同，本份不声明
+ * Int64 能力）。
+ *
+ * 真值表（操作与 64 位源值到解析出的 32 位值；32 位值为 0 时其后的命令不执行，
+ * 为 1 时执行）：
+ *
+ *   操作                  src64                  dst32  执行
+ *   EQUAL_ZERO            0x0000000000000000     0      否
+ *   EQUAL_ZERO            0x0000000000000001     1      是
+ *   EQUAL_ZERO            0x0000000000000002     1      是
+ *   EQUAL_ZERO            0x0000000100000000     1      是
+ *   EQUAL_ZERO            0xffffffffffffffff     1      是
+ *   EQUAL_ZERO            0x00000000ffffffff     1      是
+ *   NOT_EQUAL_ZERO        0x0000000000000000     1      是
+ *   NOT_EQUAL_ZERO        0x0000000000000001     0      否
+ *   NOT_EQUAL_ZERO        0x0000000000000002     0      否
+ *   NOT_EQUAL_ZERO        0x0000000100000000     0      否
+ *   NOT_EQUAL_ZERO        0xffffffffffffffff     0      否
+ *   NOT_EQUAL_ZERO        0x00000000ffffffff     0      否
+ *
+ * 推常量块与 d3d12_internal_shader.h 的 struct
+ * d3d12_internal_predicate_push 逐字段一致，由
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：D12-QRY-PRED
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+/* 源：应用谓词缓冲里的 64 位值（两个 32 位字），8 字节对齐。 */
+layout(buffer_reference_align = 8, std430, buffer_reference) readonly buffer SrcBuf
+{
+   uvec2 data;
+};
+
+/* 目的：命令池临时缓冲里的一格，4 字节，写 0 或 1。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) writeonly buffer DstBuf
+{
+   uint data;
+};
+
+layout(push_constant) uniform Registers
+{
+   SrcBuf src;   /* 源地址：应用谓词缓冲里的 64 位值 */
+   DstBuf dst;   /* 目的地址：解析出的 32 位值 */
+   uint invert;  /* 0 对应 EQUAL_ZERO，非 0 对应 NOT_EQUAL_ZERO */
+};
+
+void main()
+{
+   /* 取反的用法照 vkd3d-proton 的 cs_resolve_predicate：src64 全 0 与"取反"两者
+    * 真值不同时写 0（不执行），相同时写 1（执行）。一次派发只有一个线程，组数
+    * 恒为 1。 */
+   bool zero = src.data.x == 0u && src.data.y == 0u;
+   bool inverted = invert != 0u;
+
+   dst.data = (zero != inverted) ? 0u : 1u;
+}

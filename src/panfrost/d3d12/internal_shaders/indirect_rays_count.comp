@@ -1,0 +1,79 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：带计数缓冲的间接光追派发的参数改写（模块文档
+ * rk3588gpu-win/docs/d3d12/advanced/raytracing/design.md 的"间接派发的换算"一节）。
+ * 读计数，把参数缓冲里前 min(计数, max_commands) 条命令的整份参数
+ * （D3D12_DISPATCH_RAYS_DESC，104 字节、26 个 32 位字）按步长复制成目的缓冲里
+ * 连续的 104 字节参数，其余条整条写 0：展开成 max_commands 次间接光追派发时，
+ * 整条为 0 的那一条三个维度都是 0，换算着色器按"组数为 0"处理、不派发。
+ *
+ * 与 indirect_count.comp 的差异只有每条的字节数：派发参数是三个 32 位组数（12
+ * 字节、直接按字搬），光追派发参数是四块着色器表的地址、大小、步长与三个维度
+ * （104 字节），四块表的地址是 64 位值，因此整份按 32 位字搬、不做逐字段改写。
+ * 推常量块沿用 struct d3d12_internal_indirect_push，逐字段一致，由单测
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+// 文档：D12-ADV-RT
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 一条命令的 32 位字数：D3D12DDIARG_DISPATCH_RAYS_0054 是 104 字节。 */
+#define COMMAND_WORDS 26u
+
+/* 源参数缓冲：第 i 条命令的 26 个字在 values[i * stride_words .. +COMMAND_WORDS)。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer ParamBuf
+{
+   uint values[];
+};
+
+/* 目的缓冲：连续的 104 字节参数，第 i 条在 values[COMMAND_WORDS * i .. +COMMAND_WORDS)。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) writeonly buffer OutBuf
+{
+   uint values[];
+};
+
+/* 计数缓冲：一个 32 位计数。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer CountBuf
+{
+   uint value;
+};
+
+layout(push_constant) uniform Registers
+{
+   ParamBuf params;      /* 参数缓冲首条命令的地址 */
+   OutBuf dst;           /* 目的缓冲的地址 */
+   CountBuf count;       /* 计数所在的地址 */
+   uint stride_words;    /* 命令步长（32 位字，调用方按字节步长 / 4 填） */
+   uint max_commands;    /* 最多展开的条数 */
+};
+
+void main()
+{
+   /* 线性化的线程号：x 维排满后再进 y 维；调用方按同一公式算组数
+    * （d3d12_internal_shader.h 的 d3d12_internal_shader_groups）。 */
+   uint i = gl_GlobalInvocationID.x +
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y;
+   uint w;
+
+   if (i >= max_commands)
+      return;
+
+   if (i < count.value) {
+      uint src = i * stride_words;
+      uint base = COMMAND_WORDS * i;
+
+      for (w = 0u; w < COMMAND_WORDS; w++)
+         dst.values[base + w] = params.values[src + w];
+   } else {
+      for (w = 0u; w < COMMAND_WORDS; w++)
+         dst.values[COMMAND_WORDS * i + w] = 0u;
+   }
+}

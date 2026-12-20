@@ -1,0 +1,7 @@
+; Def files must stay ASCII with English comments (rk3588gpu-win tasks/process.md section 4).
+; The state object compiler runtime resolves D3D12OpenCompilerDDI after loading
+; rk3588gpu_d3d12plugin.dll; it is the only export. gen_vs_module_defs.py keeps the
+; @4 stdcall suffix only for gcc builds that are not clang on a 32-bit target. This
+; tree builds with clang-cl (the MSVC ABI), so the generated .def carries the
+; undecorated name; the plugin is built for x64 and ARM64 only.
+D3D12OpenCompilerDDI@4

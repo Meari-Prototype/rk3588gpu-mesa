@@ -1,0 +1,726 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：视频处理的一层（模块文档 rk3588gpu-win/docs/video/d3d12-video/）。
+ *
+ * 一次 ProcessFrame 对每一路输入各派一趟本程序（SOURCE_STREAM 的 alpha 另多
+ * 一趟只写 alpha）。本趟把这一路按颜色管线换算成全范围 RGB，与中间缓冲里已有
+ * 的内容按 As·Ap 在输出一侧的线性光上混合（两侧都按输出的传输特性解到线性，
+ * 加权后再编码回中间缓冲的存储）；alpha 趟只把取样到的像素 alpha 写进中间
+ * 缓冲的 alpha。
+ *
+ * 九种输入格式、逐行与按场取行（bob）、两种模式（混合 RGB、只写 alpha）、是否
+ * 换算原色与传输特性都由参数块在运行时选择：同一趟里各调用的分支一致。取样按
+ * 缓冲设备地址读平面，双线性在着色器里做（像素中心在纹素 i + 0.5），不占用
+ * 纹理单元。
+ *
+ * 层参数块的 lut_params 非 0 时，取样值先走查找表的复合级（输入映射、CSC、
+ * 一维表、三维表、输出映射），再进解码半；为 0 时与没有查找表时完全相同。
+ *
+ * 参数块的结构与 d3d12_video_vp_rules.h 的 struct d3d12_video_vp_layer_params
+ * 逐字段一致，推常量与 d3d12_internal_vp_push 逐字段一致，两者都由单测
+ * d3d12_internal_shader_test.c 对照本文件生成的码流核对。查找表参数块的结构与
+ * d3d12_video_lut_rules.h 的 struct d3d12_video_vp_lut_params 逐字段一致。格式码、
+ * 趟别与传输特性的取值与两头的 enum 同值。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：VID-D12V
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+/* 组 8×8 个调用：一个调用一个输出像素，组数由 d3d12_video_vp_rules.h 的
+ * d3d12_video_vp_groups 算。 */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* 格式码，与 d3d12_video_vp_rules.h 的 enum d3d12_video_vp_fmt 同值。 */
+#define VP_FMT_NV12 1u
+#define VP_FMT_P010 2u
+#define VP_FMT_YUY2 3u
+#define VP_FMT_AYUV 4u
+#define VP_FMT_R8G8B8A8 5u
+#define VP_FMT_B8G8R8A8 6u
+#define VP_FMT_B8G8R8X8 7u
+#define VP_FMT_R10G10B10A2 8u
+#define VP_FMT_R16G16B16A16_FLOAT 9u
+
+/* 三维表的插值模式码，与 d3d12_video_lut_rules.h 的
+ * D3D12_VIDEO_LUT_MODE_TRILINEAR、D3D12_VIDEO_LUT_MODE_TETRAHEDRAL 同值。 */
+#define VP_LUT_INTERP_TRILINEAR 0u
+#define VP_LUT_INTERP_TETRAHEDRAL 1u
+
+/* 趟别，与 d3d12_video_vp_rules.h 的 enum d3d12_video_vp_pass 同值；参数块的
+ * mode 取混合与只写 alpha 两趟的值，与推常量的 pass 由录制入口填同一个。 */
+#define VP_PASS_LAYER_RGB 1u
+#define VP_PASS_LAYER_ALPHA 2u
+
+/* 参数块 flags 的位：像素 alpha 参与混合。 */
+#define VP_FLAG_PIXEL_ALPHA 1u
+
+/* 传输特性码，与 VideoProcessorState.h 的 enum VlTransfer 同值（也就是 vl 的
+ * pipe_video_vpp_transfer_characteristic）。 */
+#define VP_TRC_BT709 1u
+#define VP_TRC_GAMMA22 4u
+#define VP_TRC_GAMMA28 5u
+#define VP_TRC_LINEAR 8u
+#define VP_TRC_SMPTE2084 16u
+
+/* ST 2084（PQ）曲线的常数与 SDR 白的亮度，与 vl_compositor_cs.c 的
+ * cs_trc_to_linear 相同。 */
+#define VP_SDR_WHITE 203.0
+#define VP_PQ_C1 (3424.0 / 4096.0)
+#define VP_PQ_C2 (2413.0 / 4096.0 * 32.0)
+#define VP_PQ_C3 (2392.0 / 4096.0 * 32.0)
+#define VP_PQ_M1 (2610.0 / 4096.0 * 0.25)
+#define VP_PQ_M2 (2523.0 / 4096.0 * 128.0)
+
+/* 一层参数块，与 d3d12_video_vp_rules.h 的
+ * struct d3d12_video_vp_layer_params 逐字段一致（std430 布局，成员偏移由该头
+ * 的静态断言锁住）。仿射的两行把中间缓冲的像素中心映到源平面的归一化坐标
+ * （m0·x + m1·y + m2，x 与 y 已加 0.5）；三个平面各给地址、行距、纹素宽高与
+ * 有内容的行数（bob 用）。lut_params 是查找表参数块的 GPU 地址，由录制入口
+ * 每帧填；为 0 时这一层的取样值直接进解码半。 */
+layout(buffer_reference_align = 16, std430, buffer_reference) buffer VpLayerParams
+{
+   uint format;         /* 输入格式码 */
+   uint mode;           /* 趟别：混合 RGB 或只写 alpha */
+   int field;           /* 场号 0 顶场、1 底场，-1 逐行 */
+   uint flags;          /* VP_FLAG_* */
+   float plane_alpha;   /* 平面 alpha（Ap） */
+   float du;            /* 色度的取样偏移（纹理坐标） */
+   float dv;
+   uint tone;           /* 是否换算原色与传输特性：1 做，0 不做 */
+   uint in_transfer;    /* 输入一侧的传输特性码 */
+   uint out_transfer;   /* 输出一侧的传输特性码 */
+   uint64_t lut_params; /* 查找表参数块的地址；0 表示这一层不走复合级 */
+   vec4 affine_u;       /* 中间缓冲像素中心到源 u：m0、m1、m2、0 */
+   vec4 affine_v;
+   vec4 clip;           /* 裁剪框（中间缓冲像素坐标，右与下为开区间） */
+   vec4 decode[3];      /* 解码半（含滤镜）的三行 */
+   vec4 primaries[3];   /* 原色矩阵的三行 */
+   vec4 encode[3];      /* 编码半的三行 */
+   uint64_t plane0_addr;
+   uint plane0_pitch;   /* 一行的字节数 */
+   uint plane0_width;   /* 纹素数（宽） */
+   uint plane0_height;  /* 纹素数（高） */
+   float plane0_rows;   /* 有内容的行数（bob 用） */
+   uint pad2;
+   uint pad3;
+   uint64_t plane1_addr;
+   uint plane1_pitch;
+   uint plane1_width;
+   uint plane1_height;
+   float plane1_rows;
+   uint pad4;
+   uint pad5;
+   uint64_t plane2_addr;
+   uint plane2_pitch;
+   uint plane2_width;
+   uint plane2_height;
+   float plane2_rows;
+   uint pad6;
+   uint pad7;
+   uint64_t inter_addr; /* 中间缓冲的 GPU 地址 */
+   uint inter_pitch;    /* 中间缓冲一行的字节数 */
+   uint pad8;
+};
+
+/* 平面与中间缓冲按 32 位字寻址。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer PlaneWords
+{
+   uint words[];
+};
+
+/* 查找表参数块，与 d3d12_video_lut_rules.h 的
+ * struct d3d12_video_vp_lut_params 逐字段一致（std430 布局；该头的静态断言锁
+ * 住每个偏移，单测另从本份生成的码流抄成员偏移逐项对照）。三段一起开一起关：
+ * CSC、一维表、三维表，应用用单位阵与线性坡度做某一级的缺省。
+ *
+ * 表按缓冲地址读，纹理的布局不参与：表由录制入口拷进命令分配器的临时缓冲，
+ * 行距与层距在 lut3d_row_pitch、lut3d_slice_pitch 里。csc 是 CSC 的三行四列，
+ * 第 c 行是 M0c、M1c、M2c、M3c；in_map 说明输入按 YUV 排（R = V、G = U、
+ * B = Y）；out_yuv 说明三维表的输出空间是 YCbCr（Y = B、U = G、V = R）；
+ * interp 取模式码（0 三线性、1 四面体）；spacing_addr 为 0 表示一维表按均匀
+ * 间隔。 */
+layout(buffer_reference_align = 16, std430, buffer_reference) buffer VpLutParams
+{
+   uint enable;         /* 0 表示这一层不走复合级 */
+   uint in_map;         /* 1 表示输入按 YUV 排：R = V、G = U、B = Y */
+   uint out_yuv;        /* 1 表示三维表的输出空间是 YCbCr：Y = B、U = G、V = R */
+   uint interp;         /* 0 三线性、1 四面体 */
+   vec4 csc[3];         /* CSC 的三行四列 */
+   uint64_t lut1d_addr; /* 一维表的 GPU 地址（每项三个通道） */
+   uint lut1d_fmt;      /* 一维表的格式码（enum d3d12_video_vp_fmt 的 5～9） */
+   uint lut1d_size;     /* 一维表与间隔曲线的项数 */
+   uint64_t spacing_addr; /* 间隔曲线的地址；0 表示均匀间隔 */
+   uint lut3d_fmt;      /* 三维表的格式码 */
+   uint lut3d_n;        /* 三维表每条边的顶点数 */
+   uint64_t lut3d_addr; /* 三维表的 GPU 地址 */
+   uint lut3d_row_pitch;   /* 三维表一行的字节数 */
+   uint lut3d_slice_pitch; /* 三维表相邻层的字节距离 */
+};
+
+layout(push_constant) uniform Registers
+{
+   uint64_t params;  /* 参数块（本份是层参数块）的 GPU 地址 */
+   uint pass;        /* 趟别（enum d3d12_video_vp_pass） */
+   uint pad;
+};
+
+/* ---- 按地址取平面的一个纹素 ------------------------------------------------- */
+
+/* 偏移 byte_offset 所在的 32 位字。 */
+uint word_at(PlaneWords buf, uint byte_offset)
+{
+   return buf.words[byte_offset >> 2u];
+}
+
+/* 偏移 byte_offset 的一个字节。 */
+uint byte_at(PlaneWords buf, uint byte_offset)
+{
+   return (word_at(buf, byte_offset) >> ((byte_offset & 3u) * 8u)) & 0xffu;
+}
+
+/* 偏移 byte_offset 的一个 16 位样本（偏移是 2 的倍数）。 */
+uint u16_at(PlaneWords buf, uint byte_offset)
+{
+   return (word_at(buf, byte_offset) >> ((byte_offset & 3u) * 8u)) & 0xffffu;
+}
+
+float unorm8(uint value)
+{
+   return float(value) / 255.0;
+}
+
+/* P010 的 16 位样本：有效 10 位在高位，右移 6 位再除以 1023。复合级按格式的
+ * 全表示范围归一化，P010 的 v10 就是 v10 / 1023（与视频处理的取样同口径）。 */
+float p010_sample(uint value)
+{
+   return float(value >> 6u) / 1023.0;
+}
+
+/* 打包 RGB 格式的一个纹素：字节起点 base 的那一行上第 x 个的四个分量。五种
+ * RGB 格式的拆包在 texel_at 与查找表两处共用（表的格式码与视频处理的 RGB 输入
+ * 是同一组码，表的值域按格式的全表示范围，R16G16B16A16_FLOAT 是 0 到 1 的浮点
+ * 范围）。 */
+vec4 rgb_texel_at(PlaneWords buf, uint fmt, uint base, uint x)
+{
+   if (fmt == VP_FMT_R8G8B8A8) {
+      uint packed = word_at(buf, base + 4u * x);
+      return vec4(unorm8(packed & 0xffu), unorm8((packed >> 8u) & 0xffu),
+                  unorm8((packed >> 16u) & 0xffu),
+                  unorm8((packed >> 24u) & 0xffu));
+   }
+   if (fmt == VP_FMT_B8G8R8A8 || fmt == VP_FMT_B8G8R8X8) {
+      uint packed = word_at(buf, base + 4u * x);
+      /* X 通道读作 1（D3D11 一侧同样按不透明处理）。 */
+      float a = fmt == VP_FMT_B8G8R8A8 ? unorm8((packed >> 24u) & 0xffu) : 1.0;
+      return vec4(unorm8((packed >> 16u) & 0xffu),
+                  unorm8((packed >> 8u) & 0xffu), unorm8(packed & 0xffu), a);
+   }
+   if (fmt == VP_FMT_R10G10B10A2) {
+      uint packed = word_at(buf, base + 4u * x);
+      return vec4(float(packed & 0x3ffu) / 1023.0,
+                  float((packed >> 10u) & 0x3ffu) / 1023.0,
+                  float((packed >> 20u) & 0x3ffu) / 1023.0,
+                  float(packed >> 30u) / 3.0);
+   }
+   /* R16G16B16A16_FLOAT：四个半精度，一个像素两个字。 */
+   uint low = word_at(buf, base + 8u * x);
+   uint high = word_at(buf, base + 8u * x + 4u);
+   return vec4(unpackHalf2x16(low), unpackHalf2x16(high));
+}
+
+/* 平面 plane 的整数纹素 (x, y) 的四个分量：NV12、P010 的亮度面是 (Y,0,0,0)、
+ * 色度面是 (U,V,0,0)；YUY2 是 (Y,U,V,0)；AYUV 是 (Y,U,V,A)（内存里 V、U、Y、
+ * A）；打包 RGB 是 (R,G,B,A)。 */
+vec4 texel_at(PlaneWords buf, uint pitch, uint fmt, uint plane, uint x, uint y)
+{
+   uint base = y * pitch;
+
+   if (fmt == VP_FMT_NV12) {
+      if (plane == 0u)
+         return vec4(unorm8(byte_at(buf, base + x)), 0.0, 0.0, 0.0);
+      return vec4(unorm8(byte_at(buf, base + 2u * x)),
+                  unorm8(byte_at(buf, base + 2u * x + 1u)), 0.0, 0.0);
+   }
+   if (fmt == VP_FMT_P010) {
+      if (plane == 0u)
+         return vec4(p010_sample(u16_at(buf, base + 2u * x)), 0.0, 0.0, 0.0);
+      uint pair = word_at(buf, base + 4u * x);
+      return vec4(p010_sample(pair & 0xffffu),
+                  p010_sample((pair >> 16u) & 0xffffu), 0.0, 0.0);
+   }
+   if (fmt == VP_FMT_YUY2) {
+      /* 每 4 字节两个像素 Y0 U Y1 V；x 为偶数取第一个亮度，奇数取第二个。 */
+      uint packed = word_at(buf, base + 4u * (x >> 1u));
+      uint luma = (x & 1u) != 0u ? (packed >> 16u) : packed;
+      return vec4(unorm8(luma & 0xffu), unorm8((packed >> 8u) & 0xffu),
+                  unorm8((packed >> 24u) & 0xffu), 0.0);
+   }
+   if (fmt == VP_FMT_AYUV) {
+      uint packed = word_at(buf, base + 4u * x);
+      return vec4(unorm8((packed >> 16u) & 0xffu), unorm8((packed >> 8u) & 0xffu),
+                  unorm8(packed & 0xffu), unorm8((packed >> 24u) & 0xffu));
+   }
+   /* 五种打包 RGB 格式（含 R16G16B16A16_FLOAT）：拆包与查找表的表项共用
+    * rgb_texel_at。 */
+   return rgb_texel_at(buf, fmt, base, x);
+}
+
+/* 平面 plane 在归一化坐标 (u, v) 处的四个分量：双线性取左右上下四个样本，
+ * 坐标夹在平面内（等价于 CLAMP_TO_EDGE 的线性过滤）。像素中心在 i + 0.5。 */
+vec4 bilinear(PlaneWords buf, uint pitch, uint fmt, uint plane, float u, float v,
+              uint width, uint height)
+{
+   float fx = u * float(width) - 0.5;
+   float fy = v * float(height) - 0.5;
+   float fx0 = floor(fx);
+   float fy0 = floor(fy);
+   float tx = fx - fx0;
+   float ty = fy - fy0;
+   uint x0 = uint(clamp(int(fx0), 0, int(width) - 1));
+   uint x1 = uint(clamp(int(fx0) + 1, 0, int(width) - 1));
+   uint y0 = uint(clamp(int(fy0), 0, int(height) - 1));
+   uint y1 = uint(clamp(int(fy0) + 1, 0, int(height) - 1));
+   vec4 c00 = texel_at(buf, pitch, fmt, plane, x0, y0);
+   vec4 c10 = texel_at(buf, pitch, fmt, plane, x1, y0);
+   vec4 c01 = texel_at(buf, pitch, fmt, plane, x0, y1);
+   vec4 c11 = texel_at(buf, pitch, fmt, plane, x1, y1);
+   return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+/* 按场取行：所选一场的两行中心与后一行的权重，与 VideoProcessorState.h 的
+ * BobRowsAt 同一组算式（行中心在纹理坐标 (2k + field + 0.5) / 行数，两个序号
+ * 夹在 [0, 最后一行序号] 内，最后一行按有内容的行数算）。 */
+void bob_rows(float v, float rows, float content, float field, out float row0,
+              out float row1, out float weight)
+{
+   float q = (v * rows - field - 0.5) * 0.5;
+   float last = max(floor((content - 1.0 - field) * 0.5 + 0.25), 0.0);
+   float k = floor(q);
+   float k0 = clamp(k, 0.0, last);
+   float k1 = clamp(k + 1.0, 0.0, last);
+   row0 = (2.0 * k0 + field + 0.5) / rows;
+   row1 = (2.0 * k1 + field + 0.5) / rows;
+   weight = q - k;
+}
+
+/* 一个平面的一次取样：逐行直接双线性；按场取行时在所选一场里取上下相邻的
+ * 两行再按场内位置加权，不取另一场的行。 */
+vec4 sample_plane(PlaneWords buf, uint pitch, uint fmt, uint plane, float u,
+                  float v, uint width, uint height, int field, float content)
+{
+   if (field < 0)
+      return bilinear(buf, pitch, fmt, plane, u, v, width, height);
+
+   float row0;
+   float row1;
+   float weight;
+   bob_rows(v, float(height), content, float(field), row0, row1, weight);
+   return mix(bilinear(buf, pitch, fmt, plane, u, row0, width, height),
+              bilinear(buf, pitch, fmt, plane, u, row1, width, height), weight);
+}
+
+/* ---- 颜色管线 -------------------------------------------------------------- */
+
+vec3 apply_rows(vec4 row0, vec4 row1, vec4 row2, vec3 in_color)
+{
+   return vec3(dot(row0.xyz, in_color) + row0.w,
+               dot(row1.xyz, in_color) + row1.w,
+               dot(row2.xyz, in_color) + row2.w);
+}
+
+/* ---- 查找表的复合级（取样之后、解码半之前） -------------------------------- */
+
+/* 输入映射：输入格式是 YUV（NV12、P010、YUY2、AYUV）时 R = V、G = U、B = Y，
+ * RGB 格式按 R、G、B。与 d3d12_video_lut_map_in 同式。 */
+vec3 lut_map_in(uint yuv, vec3 in_color)
+{
+   return yuv != 0u ? vec3(in_color.z, in_color.y, in_color.x) : in_color;
+}
+
+/* 输出映射：三维表的输出空间是 YCbCr 时按 Y = B、U = G、V = R 排回取样值的
+ * 三个通道，是 RGB 时原样。与 d3d12_video_lut_map_out 同式。 */
+vec3 lut_map_out(uint yuv, vec3 rgb)
+{
+   return yuv != 0u ? vec3(rgb.z, rgb.y, rgb.x) : rgb;
+}
+
+/* 一维表第 index 项的第 c 个通道。一维表每项三个通道（R、G、B），每通道用
+ * 自己的输入查同一张表的自己那一路（规范：array_slice_channel）。 */
+float lut1d_value(PlaneWords tbl, uint fmt, uint index, uint c)
+{
+   vec4 texel = rgb_texel_at(tbl, fmt, 0u, index);
+
+   if (c == 0u)
+      return texel.x;
+   if (c == 1u)
+      return texel.y;
+   return texel.z;
+}
+
+/* 间隔曲线的第 index 项：R16_FLOAT，每项 2 字节紧密排列（一行的字节数按 256
+ * 取整，1024 项共 2048 字节，正好是 256 的倍数）。 */
+float lut_spacing_value(PlaneWords space, uint index)
+{
+   return unpackHalf2x16(u16_at(space, 2u * index)).x;
+}
+
+/* 一维表、均匀间隔：第 i 项对应 i/(n-1)，在相邻两项之间线性插值，结果钳到
+ * [0, 1]。与 d3d12_video_lut_1d_uniform 同式。项数为 0 或 1 时按防御返回
+ * （项数由能力回答固定为 1024）。 */
+float lut_1d_uniform(PlaneWords tbl, uint fmt, uint n, uint c, float x)
+{
+   if (n == 0u)
+      return 0.0;
+   if (n == 1u)
+      return clamp(lut1d_value(tbl, fmt, 0u, c), 0.0, 1.0);
+
+   float p = clamp(x, 0.0, 1.0) * float(n - 1u);
+   uint i = min(uint(p), n - 2u);
+   float f = p - float(i);
+
+   return clamp(lut1d_value(tbl, fmt, i, c) * (1.0 - f) +
+                lut1d_value(tbl, fmt, i + 1u, c) * f, 0.0, 1.0);
+}
+
+/* 一维表、按间隔曲线：找 spacing[lo] < x ≤ spacing[hi] 的区间，在区间内线性
+ * 插值，结果钳到 [0, 1]；x 不大于首项取 table[0]，不小于末项取 table[n-1]。
+ * 与 d3d12_video_lut_1d_spacing 同式。区间二分固定 10 步：项数固定 1024，初宽
+ * 1023，10 次减半后为 1；表值不要求单调（只按间隔曲线分区）。 */
+float lut_1d_spacing(PlaneWords tbl, PlaneWords space, uint fmt, uint n, uint c,
+                     float x)
+{
+   if (n == 0u)
+      return 0.0;
+   if (n == 1u)
+      return clamp(lut1d_value(tbl, fmt, 0u, c), 0.0, 1.0);
+   if (x <= lut_spacing_value(space, 0u))
+      return clamp(lut1d_value(tbl, fmt, 0u, c), 0.0, 1.0);
+   if (x >= lut_spacing_value(space, n - 1u))
+      return clamp(lut1d_value(tbl, fmt, n - 1u, c), 0.0, 1.0);
+
+   uint lo = 0u;
+   uint hi = n - 1u;
+   for (uint step = 0u; step < 10u; ++step) {
+      if (hi - lo <= 1u)
+         break;
+      uint mid = lo + (hi - lo) / 2u;
+      if (lut_spacing_value(space, mid) < x)
+         lo = mid;
+      else
+         hi = mid;
+   }
+
+   float denom = lut_spacing_value(space, hi) - lut_spacing_value(space, lo);
+   if (denom <= 0.0)
+      return clamp(lut1d_value(tbl, fmt, hi, c), 0.0, 1.0);
+
+   float f = (x - lut_spacing_value(space, lo)) / denom;
+   return clamp(lut1d_value(tbl, fmt, lo, c) * (1.0 - f) +
+                lut1d_value(tbl, fmt, hi, c) * f, 0.0, 1.0);
+}
+
+/* 一维表的一步：有间隔曲线按曲线查，没有按均匀间隔查。 */
+float lut_1d_apply(VpLutParams lut, float x, uint c)
+{
+   PlaneWords tbl = PlaneWords(lut.lut1d_addr);
+
+   if (lut.spacing_addr != 0ul)
+      return lut_1d_spacing(tbl, PlaneWords(lut.spacing_addr), lut.lut1d_fmt,
+                            lut.lut1d_size, c, x);
+   return lut_1d_uniform(tbl, lut.lut1d_fmt, lut.lut1d_size, c, x);
+}
+
+/* 三维表的一个顶点：R 走宽（x）、G 走高（y）、B 走深（z），按层距与行距排。
+ * 每项三个分量按 R、G、B 排（表的填写次序）。 */
+vec3 lut_cube_at(PlaneWords buf, uint fmt, uint row_pitch, uint slice_pitch,
+                 uint x, uint y, uint z)
+{
+   return rgb_texel_at(buf, fmt, z * slice_pitch + y * row_pitch, x).xyz;
+}
+
+/* 输入坐标的落点与小数部分：坐标 = clamp01(rgb)·(n-1)，格子下标取不大于坐标
+ * 的最大整数、到末格为止。与 d3d12_video_lut_3d_cell 同式。 */
+void lut_3d_cell(uint n, vec3 rgb, out uvec3 idx, out vec3 frac)
+{
+   vec3 p = clamp(rgb, 0.0, 1.0) * float(n - 1u);
+
+   idx.x = min(uint(p.x), n - 2u);
+   idx.y = min(uint(p.y), n - 2u);
+   idx.z = min(uint(p.z), n - 2u);
+   frac = p - vec3(float(idx.x), float(idx.y), float(idx.z));
+}
+
+/* 三维表的三线性插值：取周围的 8 个顶点，按三方向的小数部分加权。
+ * 与 d3d12_video_lut_3d_trilinear 同式。 */
+vec3 lut_3d_trilinear(VpLutParams lut, vec3 rgb)
+{
+   uint n = lut.lut3d_n;
+
+   if (n < 2u)
+      return vec3(0.0);
+
+   uvec3 idx;
+   vec3 frac;
+   vec3 acc = vec3(0.0);
+   PlaneWords buf = PlaneWords(lut.lut3d_addr);
+
+   lut_3d_cell(n, rgb, idx, frac);
+   for (uint dz = 0u; dz < 2u; ++dz) {
+      for (uint dy = 0u; dy < 2u; ++dy) {
+         for (uint dx = 0u; dx < 2u; ++dx) {
+            vec3 v = lut_cube_at(buf, lut.lut3d_fmt, lut.lut3d_row_pitch,
+                                 lut.lut3d_slice_pitch, idx.x + dx, idx.y + dy,
+                                 idx.z + dz);
+            float w = (dx != 0u ? frac.x : 1.0 - frac.x) *
+                      (dy != 0u ? frac.y : 1.0 - frac.y) *
+                      (dz != 0u ? frac.z : 1.0 - frac.z);
+
+            acc += w * v;
+         }
+      }
+   }
+   return acc;
+}
+
+/* 三维表的四面体插值：按三个小数部分的大小次序选出六个四面体之一，取其中的
+ * 4 个顶点加权，立方体的对角线两端始终参与。与
+ * d3d12_video_lut_3d_tetrahedral 同式。 */
+vec3 lut_3d_tetrahedral(VpLutParams lut, vec3 rgb)
+{
+   uint n = lut.lut3d_n;
+
+   if (n < 2u)
+      return vec3(0.0);
+
+   uvec3 idx;
+   vec3 frac;
+   PlaneWords buf = PlaneWords(lut.lut3d_addr);
+   uint row = lut.lut3d_row_pitch;
+   uint slice = lut.lut3d_slice_pitch;
+   vec3 c000;
+   vec3 c111;
+   vec3 a;
+   vec3 b;
+   float w0;
+   float w1;
+   float w2;
+   float w3;
+
+   lut_3d_cell(n, rgb, idx, frac);
+   c000 = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y, idx.z);
+   c111 = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y + 1u,
+                      idx.z + 1u);
+
+   if (frac.x >= frac.y && frac.y >= frac.z) {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y, idx.z);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y + 1u,
+                      idx.z);
+      w0 = 1.0 - frac.x;
+      w1 = frac.x - frac.y;
+      w2 = frac.y - frac.z;
+      w3 = frac.z;
+   } else if (frac.x >= frac.z && frac.z >= frac.y) {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y, idx.z);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y,
+                      idx.z + 1u);
+      w0 = 1.0 - frac.x;
+      w1 = frac.x - frac.z;
+      w2 = frac.z - frac.y;
+      w3 = frac.y;
+   } else if (frac.z >= frac.x && frac.x >= frac.y) {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y, idx.z + 1u);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y,
+                      idx.z + 1u);
+      w0 = 1.0 - frac.z;
+      w1 = frac.z - frac.x;
+      w2 = frac.x - frac.y;
+      w3 = frac.y;
+   } else if (frac.y >= frac.x && frac.x >= frac.z) {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y + 1u, idx.z);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x + 1u, idx.y + 1u,
+                      idx.z);
+      w0 = 1.0 - frac.y;
+      w1 = frac.y - frac.x;
+      w2 = frac.x - frac.z;
+      w3 = frac.z;
+   } else if (frac.y >= frac.z && frac.z >= frac.x) {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y + 1u, idx.z);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y + 1u,
+                      idx.z + 1u);
+      w0 = 1.0 - frac.y;
+      w1 = frac.y - frac.z;
+      w2 = frac.z - frac.x;
+      w3 = frac.x;
+   } else {
+      a = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y, idx.z + 1u);
+      b = lut_cube_at(buf, lut.lut3d_fmt, row, slice, idx.x, idx.y + 1u,
+                      idx.z + 1u);
+      w0 = 1.0 - frac.z;
+      w1 = frac.z - frac.y;
+      w2 = frac.y - frac.x;
+      w3 = frac.x;
+   }
+
+   return w0 * c000 + w1 * a + w2 * b + w3 * c111;
+}
+
+/* 复合级：输入映射 → CSC（钳 [0, 1]）→ 一维表（每通道，钳 [0, 1]）→ 三维表
+ * → 输出映射。三段作用在取样值的三个通道上，alpha 不参与。与
+ * d3d12_video_lut_rules.h 的 C 参照逐段同式。 */
+vec3 lut_compound(VpLutParams lut, vec3 in_color)
+{
+   vec3 rgb = clamp(apply_rows(lut.csc[0], lut.csc[1], lut.csc[2],
+                               lut_map_in(lut.in_map, in_color)),
+                    0.0, 1.0);
+
+   rgb.x = lut_1d_apply(lut, rgb.x, 0u);
+   rgb.y = lut_1d_apply(lut, rgb.y, 1u);
+   rgb.z = lut_1d_apply(lut, rgb.z, 2u);
+
+   if (lut.interp == VP_LUT_INTERP_TETRAHEDRAL)
+      return lut_map_out(lut.out_yuv, lut_3d_tetrahedral(lut, rgb));
+   return lut_map_out(lut.out_yuv, lut_3d_trilinear(lut, rgb));
+}
+
+vec3 trc_to_linear(vec3 c, uint trc)
+{
+   c = max(c, vec3(0.0));
+   if (trc == VP_TRC_GAMMA22)
+      return pow(c, vec3(2.2));
+   if (trc == VP_TRC_GAMMA28)
+      return pow(c, vec3(2.8));
+   if (trc == VP_TRC_LINEAR)
+      return c;
+   if (trc == VP_TRC_SMPTE2084) {
+      vec3 p = pow(c, vec3(1.0 / VP_PQ_M2));
+      vec3 d1 = max(p - vec3(VP_PQ_C1), vec3(0.0));
+      vec3 d2 = vec3(VP_PQ_C2) - p * vec3(VP_PQ_C3);
+      return pow(d1 / d2, vec3(1.0 / VP_PQ_M1)) * vec3(10000.0 / VP_SDR_WHITE);
+   }
+   /* BT709 一档按 BT.1886（2.4 次幂）。 */
+   return pow(c, vec3(2.4));
+}
+
+vec3 trc_from_linear(vec3 c, uint trc)
+{
+   c = max(c, vec3(0.0));
+   if (trc == VP_TRC_GAMMA22)
+      return pow(c, vec3(1.0 / 2.2));
+   if (trc == VP_TRC_GAMMA28)
+      return pow(c, vec3(1.0 / 2.8));
+   if (trc == VP_TRC_LINEAR)
+      return c;
+   if (trc == VP_TRC_SMPTE2084) {
+      vec3 p = pow(c * vec3(VP_SDR_WHITE / 10000.0), vec3(VP_PQ_M1));
+      vec3 d1 = p * vec3(VP_PQ_C2) + vec3(VP_PQ_C1);
+      vec3 d2 = p * vec3(VP_PQ_C3) + vec3(1.0);
+      return pow(d1 / d2, vec3(VP_PQ_M2));
+   }
+   return pow(c, vec3(1.0 / 2.4));
+}
+
+void main()
+{
+   VpLayerParams p = VpLayerParams(params);
+
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+   if (float(x) < p.clip.x || float(x) >= p.clip.z || float(y) < p.clip.y ||
+       float(y) >= p.clip.w)
+      return;
+
+   /* 中间缓冲的像素中心映到源平面的归一化坐标。 */
+   vec3 pixel = vec3(float(x) + 0.5, float(y) + 0.5, 1.0);
+   float u = dot(p.affine_u.xyz, pixel);
+   float v = dot(p.affine_v.xyz, pixel);
+
+   PlaneWords plane0 = PlaneWords(p.plane0_addr);
+   uint fmt = p.format;
+   int field = p.field;
+   vec3 src;
+   float alpha = 1.0;
+
+   if (fmt == VP_FMT_NV12 || fmt == VP_FMT_P010) {
+      /* 两平面：亮度在平面 0；色度在平面 1，取样坐标加色度采样位置的偏移，
+       * 按场取行时色度用它自己平面的行数。 */
+      PlaneWords plane1 = PlaneWords(p.plane1_addr);
+      src.x = sample_plane(plane0, p.plane0_pitch, fmt, 0u, u, v,
+                           p.plane0_width, p.plane0_height, field,
+                           p.plane0_rows).x;
+      vec2 chroma = sample_plane(plane1, p.plane1_pitch, fmt, 1u, u + p.du,
+                                 v + p.dv, p.plane1_width, p.plane1_height,
+                                 field, p.plane1_rows).xy;
+      src.y = chroma.x;
+      src.z = chroma.y;
+   } else {
+      vec4 t = sample_plane(plane0, p.plane0_pitch, fmt, 0u, u, v,
+                            p.plane0_width, p.plane0_height, field,
+                            p.plane0_rows);
+      src = t.xyz;
+      if (fmt != VP_FMT_YUY2)
+         alpha = t.w;
+   }
+
+   /* 查找表的复合级：取样之后、解码半之前。层参数块的 lut_params 为 0、或
+    * 参数块的 enable 为 0（表配置没开）时这一段不做，代码路径与改动前相同。 */
+   if (p.lut_params != 0ul) {
+      VpLutParams lut = VpLutParams(p.lut_params);
+
+      if (lut.enable != 0u)
+         src = lut_compound(lut, src);
+   }
+
+   /* 解码半（含滤镜）→ 可选的原色与传输特性换算 → 编码半。三段都作用在
+    * 全范围的 RGB 上；中间缓冲按输出一侧的全范围 RGB 存。 */
+   vec3 rgb = apply_rows(p.decode[0], p.decode[1], p.decode[2], src);
+   if (p.tone != 0u) {
+      rgb = trc_to_linear(rgb, p.in_transfer);
+      rgb = apply_rows(p.primaries[0], p.primaries[1], p.primaries[2], rgb);
+      rgb = trc_from_linear(rgb, p.out_transfer);
+   }
+   rgb = apply_rows(p.encode[0], p.encode[1], p.encode[2], rgb);
+
+   /* 中间缓冲：每像素两个 32 位字，低字 r、g，高字 b、a。 */
+   PlaneWords dst = PlaneWords(p.inter_addr);
+   uint i = (y * p.inter_pitch + x * 8u) >> 2u;
+   vec2 rg = unpackHalf2x16(dst.words[i]);
+   vec2 ba = unpackHalf2x16(dst.words[i + 1u]);
+
+   if (p.mode == VP_PASS_LAYER_ALPHA) {
+      /* 只写 alpha：取采样到的像素 alpha，平面 alpha 不参与，RGB 不改。 */
+      ba.y = alpha;
+   } else {
+      /* 混合系数是每像素 alpha 乘平面 alpha；启用流 alpha 之前平面 alpha 为
+       * 1、像素 alpha 不参与，系数 1 即覆盖。 */
+      float k = p.plane_alpha;
+      if ((p.flags & VP_FLAG_PIXEL_ALPHA) != 0u)
+         k *= alpha;
+      k = clamp(k, 0.0, 1.0);
+      /* 混合在输出一侧的线性光上做：中间缓冲存的是输出传递特性上的值，混合的
+       * 两侧都要先解到线性、加权之后再编码回去。k 为 1 与 0 时不做换算，结果与
+       * 不透明的覆盖、完全透明的保留逐个相同。 */
+      if (k >= 1.0) {
+         rg = vec2(rgb.x, rgb.y);
+         ba.x = rgb.z;
+      } else if (k > 0.0) {
+         vec3 lin = trc_to_linear(rgb, p.out_transfer);
+         vec3 dst = trc_to_linear(vec3(rg, ba.x), p.out_transfer);
+         vec3 mixed = mix(dst, lin, vec3(k));
+         vec3 enc = trc_from_linear(mixed, p.out_transfer);
+         rg = enc.xy;
+         ba.x = enc.z;
+      }
+   }
+
+   dst.words[i] = packHalf2x16(rg);
+   dst.words[i + 1u] = packHalf2x16(ba);
+}

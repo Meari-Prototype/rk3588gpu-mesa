@@ -1,0 +1,72 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+
+/* 内部计算着色器：带计数缓冲的间接执行的参数改写（rk3588gpu-win/docs/d3d12/commands/
+ * dispatch/design.md 的"内部计算着色器"一节）。读计数，把
+ * 参数缓冲里前 min(计数, max_commands) 条按步长复制成目的缓冲里连续的 12 字节
+ * 参数（D3D12 的 DISPATCH_ARGUMENTS，Vulkan 的 VkDispatchIndirectCommand），
+ * 其余条写 0,0,0：展开成 max_commands 次 vkCmdDispatchIndirect 时，0,0,0 的
+ * 条什么也不派发（工作组数为 0 的派发不执行着色器）。
+ *
+ * 推常量块与 d3d12_internal_shader.h 的 struct d3d12_internal_indirect_push
+ * 逐字段一致，由单测 d3d12_internal_shader_test.c 对照本文件生成的码流核对。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：D12-CMD
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+/* 源参数缓冲：第 i 条命令的三个字在 values[i * stride_words .. +3)。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer ParamBuf
+{
+   uint values[];
+};
+
+/* 目的缓冲：连续的 12 字节参数，第 i 条在 values[3 * i .. +3)。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) writeonly buffer OutBuf
+{
+   uint values[];
+};
+
+/* 计数缓冲：一个 32 位计数。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) readonly buffer CountBuf
+{
+   uint value;
+};
+
+layout(push_constant) uniform Registers
+{
+   ParamBuf params;      /* 参数缓冲首条命令的地址 */
+   OutBuf dst;           /* 目的缓冲的地址 */
+   CountBuf count;       /* 计数所在的地址 */
+   uint stride_words;    /* 命令步长（32 位字，调用方按字节步长 / 4 填） */
+   uint max_commands;    /* 最多展开的条数 */
+};
+
+void main()
+{
+   /* 线性化的线程号：x 维排满后再进 y 维；调用方按同一公式算组数
+    * （d3d12_internal_shader.h 的 d3d12_internal_shader_groups）。 */
+   uint i = gl_GlobalInvocationID.x +
+            gl_NumWorkGroups.x * gl_WorkGroupSize.x * gl_GlobalInvocationID.y;
+   if (i >= max_commands)
+      return;
+
+   if (i < count.value) {
+      uint src = i * stride_words;
+      dst.values[3u * i + 0u] = params.values[src + 0u];
+      dst.values[3u * i + 1u] = params.values[src + 1u];
+      dst.values[3u * i + 2u] = params.values[src + 2u];
+   } else {
+      dst.values[3u * i + 0u] = 0u;
+      dst.values[3u * i + 1u] = 0u;
+      dst.values[3u * i + 2u] = 0u;
+   }
+}

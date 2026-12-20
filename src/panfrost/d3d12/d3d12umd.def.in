@@ -1,0 +1,8 @@
+; Def files must stay ASCII with English comments.
+; The D3D12 runtime resolves OpenAdapter12 after loading rk3588gpu_umd12.dll
+; (UserModeDriverName entry 4); it is the only export. gen_vs_module_defs.py keeps
+; the @4 stdcall suffix only for gcc builds that are not clang on a 32-bit target.
+; This tree builds with clang-cl (the MSVC ABI), so the generated .def carries the
+; undecorated name on all three architectures; on x86 the linker maps it to
+; _OpenAdapter12@4.
+OpenAdapter12@4

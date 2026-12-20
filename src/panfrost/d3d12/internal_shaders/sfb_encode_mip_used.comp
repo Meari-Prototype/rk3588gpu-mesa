@@ -1,0 +1,34 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_GOOGLE_include_directive : require
+
+/* 内部计算着色器：从 R8_UINT 图像编码 MipRegionUsed 反馈图的一级 mip（模块文档
+ * rk3588gpu-win/docs/d3d12/advanced/sampler-feedback/）。一个调用读源图像的一个纹素，
+ * 置或清反馈图同一纹素的第 dst_mip 级 4 位，并清掉邻居位；一次派发只编一级，
+ * 调用方逐级派发，级与级之间加屏障。
+ *
+ * 源图像在 mip 级上的选择由调用方建视图时定（存储视图只覆盖一级）。推常量与
+ * sfb_common.glsl 的编码块一致。越界的调用直接返回。本文件不直接参与构建：由
+ *
+ * 文档：D12-ADV-SFB
+ * internal_shaders/gen_internal_spirv.py 编成 SPIR-V。 */
+
+#define SFB_ENCODE
+#include "sfb_common.glsl"
+
+void
+main()
+{
+   ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+   uint value;
+
+   if (any(greaterThanEqual(coord, resolution)))
+      return;
+
+   value = imageLoad(SfbImages[0], ivec3(coord + src_offset, int(gl_WorkGroupID.z))).x;
+   sfb_encode_mip_used(coord, int(gl_WorkGroupID.z), value != 0u);
+}

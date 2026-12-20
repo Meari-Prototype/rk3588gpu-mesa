@@ -1,0 +1,36 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_GOOGLE_include_directive : require
+
+/* 内部计算着色器：把 MipRegionUsed 反馈图的一级 mip 解码进 R8_UINT 图像（模块
+ * 文档 rk3588gpu-win/docs/d3d12/advanced/sampler-feedback/）。一个调用解码一个纹素：
+ * 该级被请求过写 0xFF，没有写 0。反馈图是第 0 个绑定下标、解码目的是第 1 个；
+ * 层由组号 z 维选，级由推常量的 mip_level 选。
+ *
+ * 与 MinMip 的解码不同，这一路只看一位、不做逐级扩展：取四邻时按解码坐标的
+ * 起点加源矩形的偏移。推常量与 sfb_common.glsl 的解码块一致。越界的调用直接
+ * 返回。本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 编成
+ *
+ * 文档：D12-ADV-SFB
+ * SPIR-V。 */
+
+#include "sfb_common.glsl"
+
+void
+main()
+{
+   ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+   int layer = int(gl_WorkGroupID.z);
+   bool used;
+
+   if (any(greaterThanEqual(coord, resolution)))
+      return;
+
+   used = sfb_fetch_mip(vec2(coord + src_offset), mip_level, layer);
+   imageStore(SfbImages[1], ivec3(coord + dst_offset, layer),
+              uvec4(used ? 0xffu : 0u, 0u, 0u, 0u));
+}

@@ -1,0 +1,93 @@
+#version 450
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+/* 内部计算着色器：视频处理的背景一趟（模块文档
+ * rk3588gpu-win/docs/video/d3d12-video/）。
+ *
+ * 每次 ProcessFrame 先合成到一块 RGBA16F 的线性中间缓冲（大小为目标矩形），
+ * 本趟把整块缓冲写成背景色与 alpha 填充要写的 alpha。颜色已由录制入口按输出
+ * 一侧换算成全范围 RGB（VideoProcessorState.h 的 BackgroundTargetColor），
+ * 本趟不再换算。alpha 取参数块 background 的第四个分量：录制入口按填充模式填
+ * 1.0（OPAQUE、DESTINATION、SOURCE_STREAM）、背景色的 alpha（BACKGROUND）。
+ *
+ * 一个调用写一个中间缓冲像素。参数块的结构与 d3d12_video_vp_rules.h 的
+ * struct d3d12_video_vp_output_params 逐字段一致，推常量与推常量结构
+ * d3d12_internal_vp_push 逐字段一致，两者都由单测 d3d12_internal_shader_test.c
+ * 对照本文件生成的码流核对。中间缓冲按缓冲设备地址访问（每像素 8 字节的
+ * RGBA16F），不给内部着色器开描述符。
+ *
+ * 本文件不直接参与构建：由 internal_shaders/gen_internal_spirv.py 经
+ *
+ * 文档：VID-D12V
+ * glslangValidator 编成 SPIR-V，生成的码流存进 d3d12_internal_spirv.h。 */
+
+/* 组 8×8 个调用：一个调用一个输出像素，组数由 d3d12_video_vp_rules.h 的
+ * d3d12_video_vp_groups 算。 */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* 输出参数块，与 d3d12_video_vp_rules.h 的 struct d3d12_video_vp_output_params
+ * 逐字段一致（std430 布局，成员偏移由该头的静态断言锁住）。 */
+layout(buffer_reference_align = 16, std430, buffer_reference) buffer VpOutputParams
+{
+   uint format;         /* 输出格式码（enum d3d12_video_vp_fmt） */
+   uint alpha_write;    /* 输出一趟写不写 alpha：1 写，0 保留原值 */
+   uint origin0_x;      /* 目标矩形在平面 0 里的原点 */
+   uint origin0_y;
+   uint width;          /* 目标矩形（中间缓冲）的宽高 */
+   uint height;
+   float out_du;        /* 输出色度采样位置的偏移（纹理坐标） */
+   float out_dv;
+   uint64_t inter_addr; /* 中间缓冲的 GPU 地址 */
+   uint inter_pitch;    /* 中间缓冲一行的字节数 */
+   uint pad0;
+   uint64_t plane0_addr;
+   uint plane0_pitch;
+   uint pad1;
+   uint64_t plane1_addr;
+   uint plane1_pitch;
+   uint pad2;
+   uint origin1_x;      /* 目标矩形在平面 1 里的原点 */
+   uint origin1_y;
+   uint pad3;
+   uint pad4;
+   vec4 background;     /* 背景色与 alpha（RGBA，全范围） */
+   vec4 encode[3];      /* 编码半矩阵的三行，输出一趟用 */
+};
+
+/* 线性缓冲按 32 位字寻址。 */
+layout(buffer_reference_align = 4, std430, buffer_reference) buffer PlaneWords
+{
+   uint words[];
+};
+
+layout(push_constant) uniform Registers
+{
+   uint64_t params;  /* 参数块（本份是输出参数块）的 GPU 地址 */
+   uint pass;        /* 趟别（enum d3d12_video_vp_pass） */
+   uint pad;
+};
+
+void main()
+{
+   VpOutputParams p = VpOutputParams(params);
+   uint x = gl_GlobalInvocationID.x;
+   uint y = gl_GlobalInvocationID.y;
+
+   if (x >= p.width || y >= p.height)
+      return;
+
+   /* 中间缓冲一行 p.inter_pitch 字节、一个像素 8 字节：两个 32 位字放四个
+    * 半精度分量（低字 r、g，高字 b、a）。 */
+   uint offset = y * p.inter_pitch + x * 8u;
+   PlaneWords buf = PlaneWords(p.inter_addr);
+   uint i = offset >> 2u;
+   buf.words[i] = packHalf2x16(p.background.xy);
+   buf.words[i + 1u] = packHalf2x16(p.background.zw);
+}
