@@ -41,8 +41,22 @@ struct wsi_swapchain;
 #define WSI_DEBUG_LINEAR      (1ull << 3)
 #define WSI_DEBUG_DXGI        (1ull << 4)
 #define WSI_DEBUG_NOWLTS      (1ull << 5)
+/* 硬件呈现路径的两个诊断开关，缺省关。frames：每次 Present1 之后写一行帧记录，
+ * 并在帧序不对时另写一行原因；copysync：每帧等这次 CopyResource 在 GPU 上完成
+ * 之后再 Present1。两者都只用于排查，不改变缺省行为。 */
+#define WSI_DEBUG_FRAMES      (1ull << 6)
+#define WSI_DEBUG_COPYSYNC    (1ull << 7)
+/* t450：硬件呈现一帧里各段的耗时分布（等拷贝、取后备缓冲、CopyResource、同步
+ * 令牌、DComp 提交、Present1 各自一行 X-T450 pres=…），呈现链销毁时打。逐帧只多
+ * 几对 QueryPerformanceCounter；关着时这些读点一次钟都不取。同样只用于排查。 */
+#define WSI_DEBUG_T450        (1ull << 8)
 
 extern uint64_t WSI_DEBUG;
+
+/* MESA_VK_WSI_DEBUG=t450：公共层两段（节流等待、零命令缓冲的提交）的分布。定义与
+ * 累加都在 wsi_common.c，指针不跨文件；打的时候由驱动侧的
+ * wsi_win32_t450_emit 调一次，行与链级的那些同形（at=common）。 */
+void wsi_t450_common_emit(void);
 
 enum wsi_image_type {
    WSI_IMAGE_TYPE_CPU,

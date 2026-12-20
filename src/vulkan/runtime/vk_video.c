@@ -3256,6 +3256,27 @@ static VkResult
 is_h264_profile_supported(const VkVideoProfileInfoKHR *video_profile,
                           StdVideoH264ProfileIdc profile_idc)
 {
+   /* 本仓库的本地差异：放行 H.264 High 10 的 4:2:0 10 位。
+    *
+    * 依据规范的 High 10 一节（h264_decode.adoc 的 profile 表与 H.264 7.4.1.2.1）：
+    * High 10 的 chroma_format_idc 为 1、bit_depth_luma_minus8 与
+    * bit_depth_chroma_minus8 为 2，即 4:2:0 10 位。上游这份函数只给 High 4:4:4
+    * Predictive 放非 8 位与 4:2:2／4:4:4，把 High 10 一律算成组合不合规；RK3588
+    * 的解码单元做 High 10 的 4:2:0 10 位（TRM 5.1.1 的特性表与
+    * part1-ch05-vpu.txt:43），panvk 也按 profile 收，因此在运行时这一层补一条。
+    * 只放 4:2:0 两个 10 位；High 10 配 4:2:2、4:4:4、单色或 8 位仍按下面的检查拒。
+    * 这个函数解码与编码两处都用：编码侧的 profile 由驱动另判（VEPU580 只做 H.264
+    * High，见 panvk_video_enc_rules.h），因此这条只对解码生效。
+    * 上游若改了这段要对齐（升级 mesa 时看这里是否已收 High 10，收了就删这条）。 */
+   if (profile_idc == STD_VIDEO_H264_PROFILE_IDC_HIGH_10) {
+      if (video_profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR &&
+          video_profile->lumaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR &&
+          video_profile->chromaBitDepth == VK_VIDEO_COMPONENT_BIT_DEPTH_10_BIT_KHR)
+         return VK_SUCCESS;
+
+      return VK_ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR;
+   }
+
    /* Only High and High 4:4:4 Predictive allow chroma_format_idc to be 0 */
    if (video_profile->chromaSubsampling == VK_VIDEO_CHROMA_SUBSAMPLING_MONOCHROME_BIT_KHR &&
        (profile_idc != STD_VIDEO_H264_PROFILE_IDC_HIGH &&

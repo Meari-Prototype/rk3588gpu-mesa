@@ -198,10 +198,13 @@ setup_xfb_buffer(global struct poly_geometry_params *p, uint i, uint stride,
     *
     *    floor(P) <= (stride + size - xfb_offset - output_end)
     *                 // (stride * verts_per_prim)
+    *
+    * rk3588gpu-win：算式放在 geometry.h 的 poly_xfb_buffer_prims_fit，主机单测调用同一
+    * 函数。vertices_per_prim 是流输出记账的每图元顶点数：未细分的补丁直送流输出时
+    * 是控制点数，整块补丁放不进缓冲时不写这个补丁。
     */
-   int numer_s = p->xfb_size[i] + (stride - max_output_end) - xfb_offset;
-   uint numer = max(numer_s, 0);
-   return numer / (stride * vertices_per_prim);
+   return poly_xfb_buffer_prims_fit(p->xfb_size[i], xfb_offset, stride,
+                                    max_output_end, vertices_per_prim);
 }
 
 void

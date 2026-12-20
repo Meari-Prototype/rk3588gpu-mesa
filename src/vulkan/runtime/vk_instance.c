@@ -410,6 +410,11 @@ vk_instance_add_driver_trace_modes(struct vk_instance *instance,
    instance->trace_mode |= parse_debug_string(os_get_option("MESA_VK_TRACE"), modes);
 }
 
+#ifndef _WIN32
+/* rk3588gpu-win：DRM 枚举路径（drmGetDevices2/drmFreeDevices）。Windows 上
+ * 驱动走 physical_devices.enumerate（如 PanVK 的 WDDM 适配器枚举），不挂
+ * try_create_for_drm——调用点一并不编（HAVE_LIBDRM 仍定义，util/libdrm.h
+ * 的内联桩不生效。 */
 static VkResult
 enumerate_drm_physical_devices_locked(struct vk_instance *instance)
 {
@@ -441,6 +446,7 @@ enumerate_drm_physical_devices_locked(struct vk_instance *instance)
    drmFreeDevices(devices, max_devices);
    return result;
 }
+#endif /* !_WIN32 */
 
 static VkResult
 enumerate_physical_devices_locked(struct vk_instance *instance)
@@ -453,6 +459,7 @@ enumerate_physical_devices_locked(struct vk_instance *instance)
 
    VkResult result = VK_SUCCESS;
 
+#ifndef _WIN32
    if (instance->physical_devices.try_create_for_drm) {
       result = enumerate_drm_physical_devices_locked(instance);
       if (result != VK_SUCCESS) {
@@ -460,6 +467,7 @@ enumerate_physical_devices_locked(struct vk_instance *instance)
          return result;
       }
    }
+#endif /* !_WIN32 */
 
    return result;
 }

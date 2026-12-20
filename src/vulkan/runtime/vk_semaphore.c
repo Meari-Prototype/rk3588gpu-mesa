@@ -38,6 +38,32 @@
 #include "vk_physical_device.h"
 #include "vk_util.h"
 
+#ifdef _WIN32
+#include "util/log.h"
+
+/* Win32 句柄入口的拒绝行用 mesa_loge 写，同一原因只写第一次
+ * （vk_sync_win32_reject_first，说明见 vk_sync.h）。 */
+
+static VkResult
+semaphore_win32_reject(struct vk_semaphore *semaphore, const char *entry,
+                       VkExternalSemaphoreHandleTypeFlagBits handle_type,
+                       uint32_t flags, const struct vk_sync *sync,
+                       const char *reason)
+{
+   if (vk_sync_win32_reject_first(reason))
+      mesa_loge("%s rejected: VkSemaphore=%p semaphoreType=%s handleType=0x%x "
+                "flags=0x%x sync type features=0x%x sync flags=0x%x, "
+                "reason: %s (later cases with this reason are not logged)",
+                entry, (void *)semaphore,
+                semaphore->type == VK_SEMAPHORE_TYPE_TIMELINE ? "TIMELINE"
+                                                              : "BINARY",
+                (unsigned)handle_type, flags,
+                sync != NULL ? (unsigned)sync->type->features : 0u,
+                sync != NULL ? (unsigned)sync->flags : 0u, reason);
+   return vk_error(semaphore, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+}
+#endif
+
 static VkExternalSemaphoreHandleTypeFlags
 vk_sync_semaphore_import_types(const struct vk_sync_type *type,
                                VkSemaphoreType semaphore_type)
@@ -50,11 +76,9 @@ vk_sync_semaphore_import_types(const struct vk_sync_type *type,
    if (type->export_sync_file && semaphore_type == VK_SEMAPHORE_TYPE_BINARY)
       handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
-   if (type->import_win32_handle) {
-      handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-      if (type->features & VK_SYNC_FEATURE_TIMELINE)
-         handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
-   }
+#ifdef _WIN32
+   handle_types |= vk_win32_semaphore_import_types(type);
+#endif
 
    return handle_types;
 }
@@ -71,11 +95,9 @@ vk_sync_semaphore_export_types(const struct vk_sync_type *type,
    if (type->export_sync_file && semaphore_type == VK_SEMAPHORE_TYPE_BINARY)
       handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
 
-   if (type->export_win32_handle) {
-      handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-      if (type->features & VK_SYNC_FEATURE_TIMELINE)
-         handle_types |= VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT;
-   }
+#ifdef _WIN32
+   handle_types |= vk_win32_semaphore_export_types(type);
+#endif
 
    return handle_types;
 }
@@ -200,8 +222,26 @@ vk_common_CreateSemaphore(VkDevice _device,
    }
 
 #ifdef _WIN32
+   /* handleTypes 不含 Win32 NT 句柄类型时带这个结构是使用错误
+    * （VUID-VkExportSemaphoreWin32HandleInfoKHR-handleTypes-01125），载荷不是按
+    * 可共享建的，运行时的 vk_sync_set_win32_export_params 会断言：写一行原因，
+    * 忽略这个结构，信号量仍然建成。 */
    const VkExportSemaphoreWin32HandleInfoKHR *export_win32 =
       vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR);
+   if (export_win32 &&
+       !(handle_types & (VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT |
+                         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT))) {
+      static const char reason[] =
+         "VkExportSemaphoreWin32HandleInfoKHR is given but "
+         "VkExportSemaphoreCreateInfo::handleTypes has no OPAQUE_WIN32 or "
+         "D3D12_FENCE";
+
+      if (vk_sync_win32_reject_first(reason))
+         mesa_loge("vkCreateSemaphore: VkExportSemaphoreWin32HandleInfoKHR "
+                   "ignored: handleTypes=0x%x, reason: %s (later cases with "
+                   "this reason are not logged)", handle_types, reason);
+      export_win32 = NULL;
+   }
    if (export_win32) {
       result = vk_sync_set_win32_export_params(device, &semaphore->permanent, export_win32->pAttributes,
                                                export_win32->dwAccess, export_win32->name);
@@ -432,9 +472,11 @@ vk_common_ImportSemaphoreWin32HandleKHR(VkDevice _device,
    const wchar_t *name = pImportSemaphoreWin32HandleInfo->name;
    const VkExternalSemaphoreHandleTypeFlagBits handle_type =
       pImportSemaphoreWin32HandleInfo->handleType;
+   const uint32_t flags = pImportSemaphoreWin32HandleInfo->flags;
+   const char *reason;
 
    struct vk_sync *temporary = NULL, *sync;
-   if (pImportSemaphoreWin32HandleInfo->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) {
+   if (flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) {
       /* From the Vulkan 1.2.194 spec:
        *
        *    VUID-VkImportSemaphoreWin32HandleInfoKHR-flags-03322
@@ -445,6 +487,15 @@ vk_common_ImportSemaphoreWin32HandleKHR(VkDevice _device,
        *    VK_SEMAPHORE_TYPE_TIMELINE"
        */
       if (unlikely(semaphore->type == VK_SEMAPHORE_TYPE_TIMELINE)) {
+         static const char timeline_reason[] =
+            "a timeline semaphore cannot take a temporary import";
+
+         if (vk_sync_win32_reject_first(timeline_reason))
+            mesa_loge("vkImportSemaphoreWin32HandleKHR rejected: "
+                      "VkSemaphore=%p semaphoreType=TIMELINE handleType=0x%x "
+                      "flags=0x%x, reason: %s (VK_ERROR_UNKNOWN; later cases "
+                      "with this reason are not logged)", (void *)semaphore,
+                      (unsigned)handle_type, flags, timeline_reason);
          return vk_errorf(device, VK_ERROR_UNKNOWN,
                           "Cannot temporarily import into a timeline "
                           "semaphore");
@@ -452,6 +503,12 @@ vk_common_ImportSemaphoreWin32HandleKHR(VkDevice _device,
 
       const struct vk_sync_type *sync_type =
          get_semaphore_sync_type(device->physical, semaphore->type, handle_type);
+
+      reason = vk_win32_semaphore_import_reject_reason(sync_type, handle_type);
+      if (reason != NULL)
+         return semaphore_win32_reject(semaphore,
+                                       "vkImportSemaphoreWin32HandleKHR",
+                                       handle_type, flags, NULL, reason);
 
       VkResult result = vk_sync_create(device, sync_type, 0 /* flags */,
                                        0 /* initial_value */, &temporary);
@@ -461,20 +518,18 @@ vk_common_ImportSemaphoreWin32HandleKHR(VkDevice _device,
       sync = temporary;
    } else {
       sync = &semaphore->permanent;
-   }
-   assert(handle_type &
-          vk_sync_semaphore_handle_types(sync->type, semaphore->type));
 
-   VkResult result;
-   switch (pImportSemaphoreWin32HandleInfo->handleType) {
-   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT:
-   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT:
-      result = vk_sync_import_win32_handle(device, sync, handle, name);
-      break;
-
-   default:
-      result = vk_error(semaphore, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      /* 永久载荷的类型在建时选定；二值信号量的类型没有 Win32 回调，句柄类型
+       * 不合时按规范以 VK_ERROR_INVALID_EXTERNAL_HANDLE 拒绝，不断言 */
+      reason = vk_win32_semaphore_import_reject_reason(sync->type, handle_type);
+      if (reason != NULL)
+         return semaphore_win32_reject(semaphore,
+                                       "vkImportSemaphoreWin32HandleKHR",
+                                       handle_type, flags, sync, reason);
    }
+
+   /* 打开失败的原因由类型的回调与 kmod 写出（句柄、名字、返回码） */
+   VkResult result = vk_sync_import_win32_handle(device, sync, handle, name);
 
    if (result != VK_SUCCESS) {
       if (temporary != NULL)
@@ -507,18 +562,19 @@ vk_common_GetSemaphoreWin32HandleKHR(VkDevice _device,
 
    struct vk_sync *sync = vk_semaphore_get_active_sync(semaphore);
 
-   VkResult result;
-   switch (pGetWin32HandleInfo->handleType) {
-   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT:
-   case VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT:
-      result = vk_sync_export_win32_handle(device, sync, pHandle);
-      if (result != VK_SUCCESS)
-         return result;
-      break;
+   /* 句柄类型不合或载荷不可共享是使用错误；按规范的错误码拒绝并写原因，
+    * 不走到 vk_sync_export_win32_handle 的断言 */
+   const char *reason =
+      vk_win32_semaphore_export_reject_reason(sync,
+                                              pGetWin32HandleInfo->handleType);
+   if (reason != NULL)
+      return semaphore_win32_reject(semaphore, "vkGetSemaphoreWin32HandleKHR",
+                                    pGetWin32HandleInfo->handleType, 0, sync,
+                                    reason);
 
-   default:
-      UNREACHABLE("Invalid semaphore export handle type");
-   }
+   VkResult result = vk_sync_export_win32_handle(device, sync, pHandle);
+   if (result != VK_SUCCESS)
+      return vk_sync_win32_export_result(result);
 
    /* From the Vulkan 1.2.194 spec:
     *

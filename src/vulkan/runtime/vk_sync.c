@@ -29,6 +29,7 @@
 #include "util/u_debug.h"
 #include "util/macros.h"
 #include "util/os_time.h"
+#include "util/u_atomic.h"
 
 #include "vk_alloc.h"
 #include "vk_device.h"
@@ -553,10 +554,36 @@ vk_sync_set_win32_export_params(struct vk_device *device,
                                 uint32_t access,
                                 const wchar_t *name)
 {
-   assert(sync->flags & VK_SYNC_IS_SHARED);
+   /* rk3588gpu-win：vkCreateSemaphore / vkCreateFence 在建好对象、还没有导出过的时候调
+    * 本函数（VkExportSemaphoreWin32HandleInfoKHR 与 VkExportFenceWin32HandleInfoKHR
+    * 只在创建时给），这时对象只带 vk_sync_init 置的 VK_SYNC_IS_SHAREABLE，
+    * VK_SYNC_IS_SHARED 要等第一次导出或导入才置。前置条件是"按可共享建"，与
+    * vk_sync_export_win32_handle 相同 */
+   assert(sync->flags & VK_SYNC_IS_SHAREABLE);
 
    return sync->type->set_win32_export_params(device, sync, security_attributes, access, name);
 }
+
+#ifdef _WIN32
+#define VK_SYNC_WIN32_REJECT_REASONS 16
+
+bool
+vk_sync_win32_reject_first(const char *reason)
+{
+   /* 栅栏与信号量的入口共用这一张表：原因字符串各不相同，按指针区分 */
+   static void *seen[VK_SYNC_WIN32_REJECT_REASONS];
+
+   for (unsigned i = 0; i < VK_SYNC_WIN32_REJECT_REASONS; i++) {
+      void *cur = p_atomic_cmpxchg_ptr(&seen[i], NULL, (void *)reason);
+
+      if (cur == NULL)
+         return true;   /* 本次占了空槽：第一次出现 */
+      if (cur == (void *)reason)
+         return false;
+   }
+   return true;   /* 原因的种类超过槽数：照写 */
+}
+#endif
 
 /**
  * Unwraps a vk_sync_wait, removing any vk_sync_timeline or vk_sync_binary

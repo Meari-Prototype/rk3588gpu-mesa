@@ -12,12 +12,62 @@
 
 #ifdef __OPENCL_VERSION__
 #include "compiler/libcl/libcl_vk.h"
+#else
+/* rk3588gpu-win：MSVC 目标上 uint 由这里定义（glibc 从 <sys/types.h> 取） */
+#include "util/compiler.h"
 #endif
 
 #pragma once
 
 #define POLY_MAX_SO_BUFFERS     4
 #define POLY_MAX_VERTEX_STREAMS 4
+
+/* 计算段派发网格每维的上限：Vulkan 的 maxComputeWorkGroupCount 三个分量都是
+ * 65535，硬件也只支持这么多（见 panvk_vX_physical_device.c 的报值）。外壳着色器
+ * 与几何链的计数段、主段按这个上限折派发网格；顶点着色器的软件变体不折，按这个
+ * 上限把实例分成几次派发（见 panvk_cmd_gs_params.h 的 panvk_sw_vs_chunk）。 */
+#define POLY_WG_COUNT_MAX 65535u
+
+/* 把逻辑网格 (x, y) 折成物理网格 grid[3]，各维都不超过 POLY_WG_COUNT_MAX。
+ *
+ * x 是每实例的补丁数、顶点数或图元数，原样放在 x 维。y 是实例数：不超过上限时
+ * 原样放在 y 维、z 维为 1；超过时折成两维，y 维放低位、z 维放高位。着色器按
+ * poly_wg_unfold_y 还原实例号。
+ *
+ * 折出来的网格覆盖 grid[1] × grid[2] 个实例，比 y 多出至多 grid[2] − 1 个；
+ * 多出来的实例落在最后一层，着色器按实例号小于实例数剔除。
+ *
+ * y 为 0 时 z 维也是 0，调用方按"不派发"处理。
+ */
+static inline void
+poly_wg_fold_y(uint32_t x, uint32_t y, uint32_t grid[3])
+{
+   grid[0] = x;
+   grid[1] = MIN2(y, POLY_WG_COUNT_MAX);
+   grid[2] = DIV_ROUND_UP(y, POLY_WG_COUNT_MAX);
+}
+
+/* 逻辑实例数超过上限时，派发网格的 z 维才不止 1（见 poly_wg_fold_y）。着色器一侧
+ * 按它决定还原实例号要不要拼上工作组号的 z。 */
+static inline bool
+poly_wg_folded(uint32_t instances)
+{
+   return instances > POLY_WG_COUNT_MAX;
+}
+
+/* 从工作组号的 y、z 两维还原实例号，与 poly_wg_fold_y 对应。
+ *
+ * instances 是逻辑实例数。不超过上限时网格的 z 维是 1，还原式只有 y：与折法引入
+ * 之前逐位相同，这时不读工作组号的 z。超过上限时 y 放低位、z 放高位。
+ */
+static inline uint32_t
+poly_wg_unfold_y(uint32_t wg_y, uint32_t wg_z, uint32_t instances)
+{
+   if (!poly_wg_folded(instances))
+      return wg_y;
+
+   return wg_y + wg_z * POLY_WG_COUNT_MAX;
+}
 
 enum poly_gs_shape {
    /* Indexed, where indices are encoded as:
@@ -116,24 +166,39 @@ static_assert(sizeof(struct poly_heap) == 4 * 4,
               "struct poly_heap must be 4 words");
 
 #ifdef __OPENCL_VERSION__
+/* 堆用尽时 heap->bottom 的最高位（堆最大 64 MiB，最高位空着）。置位之后这次绘制
+ * 的后续分配一律失败，调用方据此丢弃这次绘制（见 poly_heap_overflowed 与
+ * poly/cl/tessellator.h 的 poly_heap_alloc_points）。 */
+#define POLY_HEAP_OVERFLOW (1u << 31)
+
+static inline bool
+poly_heap_overflowed(global struct poly_heap *heap)
+{
+   return (heap->bottom & POLY_HEAP_OVERFLOW) != 0;
+}
+
+/* 从 heap 分 size_B 字节。放不下时不再 printf + abort（那是 GPU 侧看不到的"中止
+ * 整个调用"）：撤回这次加、置溢出位、返回 0（heap 基址，可写、读出来是数据，
+ * 不触发页错误）。调用方按 poly_heap_overflowed 判丢弃这次绘制。 */
 static inline uint
 poly_heap_alloc_offs(global struct poly_heap *heap, uint size_B)
 {
-   size_B = align(size_B, 16);
+   volatile atomic_uint *bottom = (volatile atomic_uint *)(&heap->bottom);
+   uint heap_size = heap->size;
 
-   uint offs =
-      atomic_fetch_add((volatile atomic_uint *)(&heap->bottom), size_B);
+   /* 超大请求永远放不下；也避免 align() 绕回去 */
+   if (size_B <= heap_size) {
+      size_B = align(size_B, 16);
 
-   /* Use printf+abort because assert is stripped from release builds. */
-   if (heap->bottom >= heap->size) {
-      printf(
-         "FATAL: GPU heap overflow, allocating size %u, at offset %u, heap size %u!",
-         size_B, offs, heap->size);
+      uint offs = atomic_fetch_add(bottom, size_B);
+      if (offs <= heap_size && size_B <= heap_size - offs)
+         return offs;
 
-      abort();
+      atomic_fetch_sub(bottom, size_B);
    }
 
-   return offs;
+   atomic_fetch_or(bottom, POLY_HEAP_OVERFLOW);
+   return 0;
 }
 
 static inline global void *
@@ -314,9 +379,34 @@ struct poly_geometry_params {
     * layout() declared input class.
     */
    uint32_t input_topology;
+
+   /* rk3588gpu-win：流输出写追踪（RK_GS_XFB_TRACE）。rast 着色器每次尝试写一个输出顶点
+    * 记一条记录。记录按（rast 顶点号、输出槽、副本）索引，不同顶点、槽或副本的记录不会
+    * 重叠。0 表示没有追踪缓冲。
+    */
+   uint32_t xfb_trace_records;
+
+   /* CPU-written trace serial (read back by the driver after the draw), then
+    * the address of the record buffer. Appended at the end so the offsets of
+    * the fields above (used by pre-generated libpan kernels) do not move.
+    */
+   DEVICE(uint) xfb_trace;
+
+   /* rk3588gpu-win：几何着色器的转交区。主 GS 把两类结果写进这里，rast 段按同一个下标
+    * 读回：结果被用到的原子的返回值，以及结果取决于通道组成的子组运算（ballot、
+    * reduce、通道号等）的结果，见 poly_nir_lower_gs.c 的 forward_results_main 与
+    * forward_results_rast。这里是一个 poly_heap 的地址：转交区从
+    * base + bottom 起，到 size 为止，每次调用占 poly_gs_info::atomic_result_words
+    * 个字，共 input_primitives 次调用。直接绘制时驱动在命令缓冲内存里建一个
+    * bottom 为 0 的 poly_heap；数量在 GPU 上的绘制填设备的 heap，转交区紧接在
+    * setup 内核的分配之后，不推进 bottom。没有要转交的结果
+    * （poly_gs_info::atomic_result_words 为 0）时 poly_nir_lower_gs 不读这个
+    * 字段。追加在末尾，上面各字段的偏移不变。
+    */
+   DEVICE(struct poly_heap) atomic_results_heap;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 79 * 4,
-              "struct poly_geometry_params must be 79 words");
+static_assert(sizeof(struct poly_geometry_params) == 84 * 4,
+              "struct poly_geometry_params must be 84 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,
@@ -331,16 +421,17 @@ poly_geometry_params_init(struct poly_geometry_params *p,
    };
 }
 
+/* rk3588gpu-win：按每个实例的输入图元数设网格、输入图元数与 rast 的数量。
+ * poly_geometry_params_set_draw 按顶点数计算图元数后调用它；输入是未细分的补丁
+ * 时，调用方先用 poly_decomposed_prims_for_vertices_with_tess 按每个补丁的控制
+ * 点数计算图元数，再直接调用它（u_decomposed_prims_for_vertices 不认补丁）。
+ */
 static inline void
-poly_geometry_params_set_draw(struct poly_geometry_params *p,
-                              enum mesa_prim prim,
+poly_geometry_params_set_grid(struct poly_geometry_params *p,
                               enum poly_gs_shape shape, uint32_t max_indices,
-                              uint32_t vertex_count, uint32_t instance_count)
+                              uint32_t prim_per_instance,
+                              uint32_t instance_count)
 {
-   /* Calculate number of primitives input into the GS */
-   const uint32_t prim_per_instance =
-      u_decomposed_prims_for_vertices(prim, vertex_count);
-
    /* Invoke GS as (primitives, instances) */
    p->grid[0] = prim_per_instance;
    p->grid[1] = instance_count;
@@ -352,6 +443,40 @@ poly_geometry_params_set_draw(struct poly_geometry_params *p,
       shape, max_indices, prim_per_instance, instance_count);
    p->draw.instance_count = poly_gs_rast_instances(
       shape, max_indices, prim_per_instance, instance_count);
+}
+
+static inline void
+poly_geometry_params_set_draw(struct poly_geometry_params *p,
+                              enum mesa_prim prim,
+                              enum poly_gs_shape shape, uint32_t max_indices,
+                              uint32_t vertex_count, uint32_t instance_count)
+{
+   /* Calculate number of primitives input into the GS */
+   poly_geometry_params_set_grid(
+      p, shape, max_indices, u_decomposed_prims_for_vertices(prim, vertex_count),
+      instance_count);
+}
+
+/* rk3588gpu-win：流输出缓冲从当前偏移 offset_B 起还能放下几个整图元（pre-GS 的
+ * setup_xfb_buffer 调用，主机单测也直接调用）。第 P 个图元写到的最远字节是
+ * offset_B + (P - 1) × 每图元字节 + (vertices_per_prim - 1) × stride_B +
+ * max_output_end_B，不能超过 size_B，所以
+ * P <= (size_B + stride_B - max_output_end_B - offset_B) / (stride_B × vertices_per_prim)。
+ * 放不下一个整图元的部分不写（Vulkan 规范 vertexpostproc.adoc "If there is less
+ * space remaining in any of the transform feedback buffers than the size of all
+ * of the vertex data for that primitive ... then no vertex data of that
+ * primitive is recorded"；D3D11.3 功能规范 "a given primitive is written only
+ * if there is enough space for its entire contents"）。vertices_per_prim 是流输出
+ * 记账的每图元顶点数：点 1、线 2、三角形 3，未细分的补丁直送流输出时是控制点数。
+ */
+static inline uint32_t
+poly_xfb_buffer_prims_fit(uint32_t size_B, uint32_t offset_B,
+                          uint32_t stride_B, uint32_t max_output_end_B,
+                          uint32_t vertices_per_prim)
+{
+   int numer_s = size_B + (stride_B - max_output_end_B) - offset_B;
+   uint32_t numer = numer_s > 0 ? (uint32_t)numer_s : 0;
+   return numer / (stride_B * vertices_per_prim);
 }
 
 /* TCS shared memory layout:
@@ -487,12 +612,17 @@ _poly_write_strip(GLOBAL uint32_t *index_buffer, uint32_t index_offset,
       out[verts_in_prim] = -1;
 }
 
+/* 补丁每 verts_per_patch 个顶点一个图元，余下不足一个补丁的顶点不成图元（D3D11.3
+ * 功能规范 11.8.1.1～11.8.1.2 只处理完整的补丁）。rk3588gpu-win：控制点数为 0（调用方
+ * 不知道补丁大小）时返回 0 个图元，不做除以 0。其余拓扑与 u_decomposed_prims_for_vertices
+ * 相同。
+ */
 static inline unsigned
 poly_decomposed_prims_for_vertices_with_tess(enum mesa_prim prim, int vertices,
                                              unsigned verts_per_patch)
 {
    if (prim >= MESA_PRIM_PATCHES) {
-      return vertices / verts_per_patch;
+      return verts_per_patch ? vertices / verts_per_patch : 0;
    } else {
       return u_decomposed_prims_for_vertices(prim, vertices);
    }
@@ -650,6 +780,23 @@ poly_gs_setup_indirect(uint64_t index_buffer, constant uint *draw,
          poly_heap_alloc_offs(heap, p->draw.index_count * 4);
       p->draw.first_index = index_offset / 4;
       p->output_index_buffer = (global uint *)(heap->base + index_offset);
+   }
+
+   /* 堆放不下（溢出位已置）：丢弃这次绘制，网格与数量清零，后续各段读的指针指到
+    * heap 基址（可写）。见 poly_heap_alloc_offs。 */
+   if (poly_heap_overflowed(heap)) {
+      vp->grid[0] = 0;
+      vp->grid[1] = 0;
+      vp->output_buffer = (uintptr_t)heap->base;
+      p->grid[0] = 0;
+      p->grid[1] = 0;
+      p->input_primitives = 0;
+      p->draw.index_count = 0;
+      p->draw.instance_count = 0;
+      p->output_index_buffer = (global uint *)heap->base;
+
+      if (is_prefix_summing)
+         p->count_buffer = (global uint *)heap->base;
    }
 }
 

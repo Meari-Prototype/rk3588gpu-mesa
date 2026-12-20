@@ -196,6 +196,15 @@ poly_heap_alloc_points(constant struct poly_tess_params *p, uint patch,
    uint32_t alloc_B = poly_heap_alloc_offs(p->heap, elsize_B * count);
    uint32_t alloc_el = alloc_B / elsize_B;
 
+   /* 堆放不下：置溢出位之后把这次绘制的输出绘制参数清零（后面的段看到 0 个索引
+    * 与实例，这次绘制丢弃）。域点写进 heap 基址（可写），没有段会读它。 */
+   if (poly_heap_overflowed(p->heap)) {
+      if (p->out_draws != NULL) {
+         for (unsigned i = 0; i < 5; i++)
+            p->out_draws[i] = 0;
+      }
+   }
+
    p->coord_allocs[patch] = alloc_el;
    return (global struct poly_tess_point *)(((uintptr_t)p->heap->base) +
                                             alloc_B);
@@ -849,7 +858,12 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    FXP insideTessFactor;
    bool outsideTessFactorOdd[TRI_EDGES];
    bool insideTessFactorOdd;
-   TESS_FACTOR_CONTEXT outsideTessFactorCtx[TRI_EDGES];
+   // 每条外环边一份上下文，用具名变量代替按边下标的数组：结构体数组的变量下标
+   // 在 GPU 上的偏移算成了 64 位，后端按字节右移，读出的字段全是 0；具名变量的
+   // 偏移都是编译期常量。取某条边的上下文时按值赋给一个局部变量。
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxUeq0;
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxVeq0;
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxWeq0;
    TESS_FACTOR_CONTEXT insideTessFactorCtx;
    // Stuff below is just specific to the traversal order
    // this code happens to use to generate points/lines
@@ -926,10 +940,12 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
    }
 
    // Compute per-TessFactor metadata
-   for (int edge = 0; edge < TRI_EDGES; edge++) {
-      ComputeTessFactorCtx(outsideTessFactorOdd[edge], outsideTessFactor[edge],
-                           &outsideTessFactorCtx[edge]);
-   }
+   ComputeTessFactorCtx(outsideTessFactorOdd[Ueq0], outsideTessFactor[Ueq0],
+                        &outsideTessFactorCtxUeq0);
+   ComputeTessFactorCtx(outsideTessFactorOdd[Veq0], outsideTessFactor[Veq0],
+                        &outsideTessFactorCtxVeq0);
+   ComputeTessFactorCtx(outsideTessFactorOdd[Weq0], outsideTessFactor[Weq0],
+                        &outsideTessFactorCtxWeq0);
    ComputeTessFactorCtx(insideTessFactorOdd, insideTessFactor,
                         &insideTessFactorCtx);
 
@@ -981,7 +997,13 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
             // below edge2, UV, has U decreasing, so reverse 1D points below
             int q = odd ? p : endPoint - p;
 
-            FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
+            TESS_FACTOR_CONTEXT edgeTessFactorCtx = outsideTessFactorCtxUeq0;
+            if (edge == Veq0)
+               edgeTessFactorCtx = outsideTessFactorCtxVeq0;
+            else if (edge == Weq0)
+               edgeTessFactorCtx = outsideTessFactorCtxWeq0;
+
+            FXP fxpParam = PlacePointIn1D(&edgeTessFactorCtx,
                                           outsideTessFactorOdd[edge], q);
             DefinePoint(&ctx.Point[pointOffset], (edge == 0) ? 0 : fxpParam,
                         (edge == 0)   ? fxpParam
@@ -1115,12 +1137,17 @@ poly_tess_tri_process(constant struct poly_tess_params *p, uint32_t patch,
                outsideBaseOffset = outsideEdgePointBaseOffset;
             }
             if (ring == 1) {
+               int outsideNumHalfTessFactorPoints =
+                  (edge == Ueq0)
+                     ? outsideTessFactorCtxUeq0.numHalfTessFactorPoints
+                  : (edge == Veq0)
+                     ? outsideTessFactorCtxVeq0.numHalfTessFactorPoints
+                     : outsideTessFactorCtxWeq0.numHalfTessFactorPoints;
                StitchTransition(
                   &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
                   insideTessFactorCtx.numHalfTessFactorPoints,
                   insideTessFactorOdd, outsideBaseOffset,
-                  outsideTessFactorCtx[edge].numHalfTessFactorPoints,
-                  outsideTessFactorOdd[edge]);
+                  outsideNumHalfTessFactorPoints, outsideTessFactorOdd[edge]);
             } else {
                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
                              /*baseIndexOffset: */ NumIndices,
@@ -1177,8 +1204,14 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    FXP insideTessFactor[QUAD_AXES];
    bool outsideTessFactorOdd[QUAD_EDGES];
    bool insideTessFactorOdd[QUAD_AXES];
-   TESS_FACTOR_CONTEXT outsideTessFactorCtx[QUAD_EDGES];
-   TESS_FACTOR_CONTEXT insideTessFactorCtx[QUAD_AXES];
+   // 每条外环边、每条内环轴各一份上下文，用具名变量代替按边下标的数组，原因与
+   // 三角形域相同：结构体数组的变量下标在 GPU 上算出错的偏移。
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxUeq0;
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxVeq0;
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxUeq1;
+   TESS_FACTOR_CONTEXT outsideTessFactorCtxVeq1;
+   TESS_FACTOR_CONTEXT insideTessFactorCtxU;
+   TESS_FACTOR_CONTEXT insideTessFactorCtxV;
    // Stuff below is just specific to the traversal order
    // this code happens to use to generate points/lines
    int numPointsForOutsideEdge[QUAD_EDGES];
@@ -1264,15 +1297,19 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
    }
 
    // Compute TessFactor-specific metadata
-   for (int edge = 0; edge < QUAD_EDGES; edge++) {
-      ComputeTessFactorCtx(outsideTessFactorOdd[edge], outsideTessFactor[edge],
-                           &outsideTessFactorCtx[edge]);
-   }
+   ComputeTessFactorCtx(outsideTessFactorOdd[Ueq0], outsideTessFactor[Ueq0],
+                        &outsideTessFactorCtxUeq0);
+   ComputeTessFactorCtx(outsideTessFactorOdd[Veq0], outsideTessFactor[Veq0],
+                        &outsideTessFactorCtxVeq0);
+   ComputeTessFactorCtx(outsideTessFactorOdd[Ueq1], outsideTessFactor[Ueq1],
+                        &outsideTessFactorCtxUeq1);
+   ComputeTessFactorCtx(outsideTessFactorOdd[Veq1], outsideTessFactor[Veq1],
+                        &outsideTessFactorCtxVeq1);
 
-   for (int axis = 0; axis < QUAD_AXES; axis++) {
-      ComputeTessFactorCtx(insideTessFactorOdd[axis], insideTessFactor[axis],
-                           &insideTessFactorCtx[axis]);
-   }
+   ComputeTessFactorCtx(insideTessFactorOdd[U], insideTessFactor[U],
+                        &insideTessFactorCtxU);
+   ComputeTessFactorCtx(insideTessFactorOdd[V], insideTessFactor[V],
+                        &insideTessFactorCtxV);
 
    int NumPoints = 0;
 
@@ -1313,7 +1350,14 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          for (int p = 0; p < endPoint; p++, pointOffset++) {
             int q =
                ((edge == 1) || (edge == 2)) ? p : endPoint - p; // reverse order
-            FXP fxpParam = PlacePointIn1D(&outsideTessFactorCtx[edge],
+            TESS_FACTOR_CONTEXT edgeTessFactorCtx = outsideTessFactorCtxUeq0;
+            if (edge == Veq0)
+               edgeTessFactorCtx = outsideTessFactorCtxVeq0;
+            else if (edge == Ueq1)
+               edgeTessFactorCtx = outsideTessFactorCtxUeq1;
+            else if (edge == Veq1)
+               edgeTessFactorCtx = outsideTessFactorCtxVeq1;
+            FXP fxpParam = PlacePointIn1D(&edgeTessFactorCtx,
                                           outsideTessFactorOdd[edge], q);
 
             FXP u = odd ? fxpParam : ((edge == 2) ? FXP_ONE : 0);
@@ -1340,9 +1384,12 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
             int odd[QUAD_AXES] = {edge & 0x1, ((edge + 1) & 0x1)};
             int perpendicularAxisPoint =
                (edge < 2) ? startPoint : endPoint[odd[0]];
-            FXP fxpPerpParam = PlacePointIn1D(&insideTessFactorCtx[odd[0]],
-                                              insideTessFactorOdd[odd[0]],
-                                              perpendicularAxisPoint);
+            TESS_FACTOR_CONTEXT perpendicularTessFactorCtx =
+               (odd[0] == U) ? insideTessFactorCtxU : insideTessFactorCtxV;
+            FXP fxpPerpParam =
+               PlacePointIn1D(&perpendicularTessFactorCtx,
+                              insideTessFactorOdd[odd[0]],
+                              perpendicularAxisPoint);
 
             for (int p = startPoint; p < endPoint[odd[1]]; p++,
                      pointOffset++) // don't include end: next edge starts with
@@ -1352,7 +1399,9 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
                int q = ((edge == 1) || (edge == 2))
                           ? p
                           : endPoint[odd_] - (p - startPoint);
-               FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[odd_],
+               TESS_FACTOR_CONTEXT edgeTessFactorCtx =
+                  odd_ ? insideTessFactorCtxV : insideTessFactorCtxU;
+               FXP fxpParam = PlacePointIn1D(&edgeTessFactorCtx,
                                              insideTessFactorOdd[odd_], q);
                DefinePoint(&ctx.Point[pointOffset],
                            odd_ ? fxpPerpParam : fxpParam,
@@ -1366,7 +1415,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          int startPoint = numRings;
          int endPoint = numPointsForInsideTessFactor[U] - 1 - startPoint;
          for (int p = startPoint; p <= endPoint; p++, pointOffset++) {
-            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[U],
+            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtxU,
                                           insideTessFactorOdd[U], p);
             DefinePoint(&ctx.Point[pointOffset], fxpParam, FXP_ONE_HALF);
          }
@@ -1376,7 +1425,7 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
          int startPoint = numRings;
          int endPoint = numPointsForInsideTessFactor[V] - 1 - startPoint;
          for (int p = endPoint; p >= startPoint; p--, pointOffset++) {
-            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtx[V],
+            FXP fxpParam = PlacePointIn1D(&insideTessFactorCtxV,
                                           insideTessFactorOdd[V], p);
             DefinePoint(&ctx.Point[pointOffset], FXP_ONE_HALF, fxpParam);
          }
@@ -1527,12 +1576,21 @@ poly_tess_quad_process(constant struct poly_tess_params *p, uint32_t patch,
                outsideBaseOffset = outsideEdgePointBaseOffset;
             }
             if (ring == 1) {
+               TESS_FACTOR_CONTEXT insideTessFactorCtxEdge =
+                  odd ? insideTessFactorCtxV : insideTessFactorCtxU;
+               int outsideNumHalfTessFactorPoints =
+                  (edge == Ueq0)
+                     ? outsideTessFactorCtxUeq0.numHalfTessFactorPoints
+                  : (edge == Veq0)
+                     ? outsideTessFactorCtxVeq0.numHalfTessFactorPoints
+                  : (edge == Ueq1)
+                     ? outsideTessFactorCtxUeq1.numHalfTessFactorPoints
+                     : outsideTessFactorCtxVeq1.numHalfTessFactorPoints;
                StitchTransition(
                   &ctx, /*baseIndexOffset: */ NumIndices, insideBaseOffset,
-                  insideTessFactorCtx[odd].numHalfTessFactorPoints,
+                  insideTessFactorCtxEdge.numHalfTessFactorPoints,
                   insideTessFactorOdd[odd], outsideBaseOffset,
-                  outsideTessFactorCtx[edge].numHalfTessFactorPoints,
-                  outsideTessFactorOdd[edge]);
+                  outsideNumHalfTessFactorPoints, outsideTessFactorOdd[edge]);
             } else {
                StitchRegular(&ctx, /*bTrapezoid*/ true, DIAGONALS_MIRRORED,
                              /*baseIndexOffset: */ NumIndices,

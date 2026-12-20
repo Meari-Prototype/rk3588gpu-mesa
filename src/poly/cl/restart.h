@@ -151,6 +151,13 @@ poly_setup_unroll_for_draw(global struct poly_heap *heap,
     */
    uint old_heap_bottom_B = poly_heap_alloc_offs(heap, alloc_size);
 
+   /* 展开用的索引缓冲放不下：这次绘制丢弃（展开后的数量写 0，调用方见
+    * poly_unroll_restart），索引写到 heap 基址、没有段会读。 */
+   if (poly_heap_overflowed(heap)) {
+      out_draw[0] = 0;
+      return (global uchar *)heap->base;
+   }
+
    /* Setup most of the descriptor. Count will be determined after unroll. */
    out_draw[1] = in_draw[1];                       /* instance count */
    out_draw[2] = old_heap_bottom_B / index_size_B; /* index offset */
@@ -189,6 +196,14 @@ poly_unroll_restart(global uint32_t *out_draw,
       out_ptr = *(uintptr_t *)scratch;
    } else {
       out_ptr = sub_group_broadcast(out_ptr, 0);
+   }
+
+   /* 展开用的索引缓冲放不下：这次绘制丢弃（数量与实例数都是 0），不再写索引。 */
+   if (poly_heap_overflowed(heap)) {
+      count = 0;
+      if (tid == 0)
+         out_draw[0] = 0;
+      return;
    }
 
    uintptr_t in_ptr = (uintptr_t)(poly_index_buffer(

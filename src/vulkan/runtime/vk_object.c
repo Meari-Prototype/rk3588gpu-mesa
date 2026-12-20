@@ -226,6 +226,28 @@ get_swapchain_private_data_locked(struct vk_device *device,
    return VK_SUCCESS;
 }
 
+/* 交换链销毁时删掉它在设备表里的私有数据。表按句柄的地址作键，句柄销毁后地址
+ * 可能分给下一条交换链；不删时新交换链会读到上一条留下的值，而规定的初值是 0。
+ * 表在设备销毁前只增不减，不删时每条交换链还各留下一棵稀疏数组。 */
+void
+vk_device_forget_swapchain_private_data(struct vk_device *device,
+                                        uint64_t objectHandle)
+{
+   mtx_lock(&device->swapchain_private_mtx);
+   if (device->swapchain_private != NULL) {
+      struct hash_entry *entry =
+         _mesa_hash_table_search(device->swapchain_private,
+                                 (void *)(uintptr_t)objectHandle);
+      if (entry != NULL) {
+         struct util_sparse_array *swapchain_private = entry->data;
+         util_sparse_array_finish(swapchain_private);
+         ralloc_free(swapchain_private);
+         _mesa_hash_table_remove(device->swapchain_private, entry);
+      }
+   }
+   mtx_unlock(&device->swapchain_private_mtx);
+}
+
 static VkResult
 vk_object_base_private_data(struct vk_device *device,
                             VkObjectType objectType,

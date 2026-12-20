@@ -424,6 +424,9 @@ main(int argc, const char **argv)
          do {
             progress = false;
             NIR_PASS(progress, s, nir_opt_loop);
+            /* 化简掉的循环会留下引用同一个值的 phi，不清理的话后面的
+             * nir_opt_if 与 nir_opt_loop_unroll 认不出平凡分支，拿不到进展 */
+            NIR_PASS(progress, s, nir_opt_remove_phis);
          } while (progress);
 
          pan_preprocess_nir(s, inputs.gpu_id);

@@ -92,6 +92,20 @@ endif
 if with_imagination_vk or with_tools.contains('imagination')
   subdir('imagination')
 endif
+# 视频一侧的五个目录：解码寄存器库（rockchip/vcodec）、编码写表库（rockchip/venc）、
+# RGA3 写表库（rockchip/rga3）、IEP2 写表库（rockchip/iep2）与前端公共层
+# （rockchip/vcore，内容是与 D3D 无关的纯逻辑头）。五者都只用标准头、Windows SDK 与
+# 主仓库 driver/ 的契约头，不引用 panfrost 的任何对象；要排在 panfrost 之前处理：kmod
+# 的 C 层与它的单测、D3D12 前端与 d3d10umd 都按 idep_rkvcodec、idep_rkvenc、
+# idep_rkrga3、idep_rkiep2、idep_rkvcore 取它们。只在 Windows 且至少一档 panfrost
+# 开着时编。
+if host_machine.system() == 'windows' and (with_gallium_panfrost or with_panfrost_vk)
+  subdir('rockchip/vcodec')
+  subdir('rockchip/venc')
+  subdir('rockchip/rga3')
+  subdir('rockchip/iep2')
+  subdir('rockchip/vcore')
+endif
 if with_gallium_panfrost or with_gallium_lima or with_panfrost_vk or with_tools.contains('panfrost')
   subdir('panfrost')
 endif

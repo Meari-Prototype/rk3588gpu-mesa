@@ -57,8 +57,63 @@ static const struct debug_control debug_control[] = {
    { "linear",       WSI_DEBUG_LINEAR },
    { "dxgi",         WSI_DEBUG_DXGI },
    { "nowlts",       WSI_DEBUG_NOWLTS },
+   { "frames",       WSI_DEBUG_FRAMES },
+   { "copysync",     WSI_DEBUG_COPYSYNC },
+   { "t450",         WSI_DEBUG_T450 },
    { NULL, },
 };
+
+/* MESA_VK_WSI_DEBUG=t450：一次 vkQueuePresentKHR 里公共层自己花掉的两段。呈现调用
+ * 的其余时间在驱动那一侧（wsi_common_win32.cpp 的同名读点），探针的 seg=present
+ * 减掉这两段与驱动那一侧的 total，剩下的才是 wsi_common_queue_present 里的记账与
+ * 信号量准备。
+ *
+ * - throttle：每帧开头等这张图像上一次的完成（WaitForFences 加 ResetFences），
+ *   稳态下栅栏已满足，这一段的 CPU 就是两次同步对象调用；
+ * - cbsubmit：下面那次"零命令缓冲的 QueueSubmit2"——把应用的渲染信号量换成这张
+ *   图像的栅栏。Windows 上 device->vk.copy_sync_payloads 为空（panvk 不挂），走不到
+ *   wsi_queue_submit2_unordered 里"只复制载荷、跳过队列"的快路，所以每帧真的进一次
+ *   panvk 提交：一次 GPU 等待加一次 GPU 信号两个内核往返，没有命令缓冲。
+ *
+ * 这两段与链无关，按进程记一份（一次运行一条链，读数与链级的那几行可直接并列）；
+ * 同一进程里有多条链时它们是各链之和，行里的 n 因此可能大于一条链的帧数。 */
+#define WSI_T450_COMMON_THROTTLE 0u
+#define WSI_T450_COMMON_CBSUBMIT 1u
+#define WSI_T450_COMMON_COUNT 2u
+
+static struct wsi_win32_t450_hist wsi_t450_common[WSI_T450_COMMON_COUNT];
+static const char *const wsi_t450_common_name[WSI_T450_COMMON_COUNT] = {
+   "throttle", "cbsubmit",
+};
+
+/* 公共层两段的分布：与链级的那些行同形（X-T450 pres=<段名> at=common …）。
+ * 由 wsi_common_win32.cpp 的 wsi_win32_t450_emit 在每次打链级读数时一起调。 */
+void
+wsi_t450_common_emit(void)
+{
+   for (unsigned i = 0; i < WSI_T450_COMMON_COUNT; i++) {
+      const struct wsi_win32_t450_hist *h = &wsi_t450_common[i];
+
+      if (h->n == 0)
+         continue;
+
+      fprintf(stderr,
+              "X-T450 pres=%s at=common avg_us=%.1f p50_us=%llu p99_us=%llu "
+              "max_us=%llu n=%u\n",
+              wsi_t450_common_name[i], (double)h->sum_us / (double)h->n,
+              (unsigned long long)wsi_win32_t450_pct(h, 50),
+              (unsigned long long)wsi_win32_t450_pct(h, 99),
+              (unsigned long long)h->max_us, (unsigned)h->n);
+   }
+}
+
+/* 记一段的时刻：只在开关打开时取钟，关着时什么也不做。 */
+#define WSI_T450_COMMON_MARK(slice, t0)                                        \
+   do {                                                                        \
+      if (WSI_DEBUG & WSI_DEBUG_T450)                                          \
+         wsi_win32_t450_add(&wsi_t450_common[(slice)],                         \
+                            (os_time_get_nano() - (t0)) / 1000);               \
+   } while (0)
 
 static bool present_false(VkPhysicalDevice pdevice, int fd) {
    return false;
@@ -1137,6 +1192,10 @@ wsi_DestroySwapchainKHR(VkDevice _device,
    else
      alloc = &device->alloc;
 
+   /* 交换链的私有数据不在句柄里，在设备按句柄地址建的表里；随句柄一起删掉 */
+   vk_device_forget_swapchain_private_data(device,
+                                           (uint64_t)(uintptr_t)_swapchain);
+
    swapchain->destroy(swapchain, alloc);
 }
 
@@ -1476,6 +1535,10 @@ wsi_common_queue_present(const struct wsi_device *wsi,
             continue;
       } else {
          MESA_TRACE_SCOPE("throttle");
+         /* MESA_VK_WSI_DEBUG=t450 的 throttle 一段：等图加上复位这一次 */
+         const uint64_t t450_throttle_start =
+            (WSI_DEBUG & WSI_DEBUG_T450) ? os_time_get_nano() : 0;
+
          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
                                          1, &swapchain->fences[image_index],
                                          true, ~0ull);
@@ -1484,6 +1547,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
 
          results[i] = wsi->ResetFences(vk_device_to_handle(dev),
                                        1, &swapchain->fences[image_index]);
+         WSI_T450_COMMON_MARK(WSI_T450_COMMON_THROTTLE, t450_throttle_start);
          if (results[i] != VK_SUCCESS)
             continue;
       }
@@ -1603,6 +1667,9 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     * blit queue, we just signal the blit semaphores here and wait to signal
     * the per-image semaphores and fences with the blit.
     */
+   /* MESA_VK_WSI_DEBUG=t450 的 cbsubmit 一段：从开始组装这次提交到它返回 */
+   const uint64_t t450_submit_start =
+      (WSI_DEBUG & WSI_DEBUG_T450) ? os_time_get_nano() : 0;
    {
       STACK_ARRAY(VkCommandBufferSubmitInfo, blit_command_buffer_infos,
                   pPresentInfo->swapchainCount);
@@ -1678,6 +1745,7 @@ wsi_common_queue_present(const struct wsi_device *wsi,
       };
       VkResult result = wsi_queue_submit2_unordered(wsi, queue, &submit_info,
                                                     fence_count, fences);
+      WSI_T450_COMMON_MARK(WSI_T450_COMMON_CBSUBMIT, t450_submit_start);
       if (result != VK_SUCCESS) {
          /* If this failed, everything failed */
          for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
@@ -2580,6 +2648,6 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
    for (uint32_t i = 0; i < swapchainCount; i++) {
       VK_FROM_HANDLE(wsi_swapchain, swapchain, pSwapchains[i]);
       if (swapchain->set_hdr_metadata)
-         swapchain->set_hdr_metadata(swapchain, pMetadata);
+         swapchain->set_hdr_metadata(swapchain, &pMetadata[i]);
    }
 }

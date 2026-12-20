@@ -74,7 +74,10 @@ msb_idx_u32(uint32_t n)
 
   return index;
 
-#elif defined(__GNUC__)
+/* Windows 上的 clang-cl 同时定义 _MSC_VER 与 __clang__：第一支排除了 clang，第二支
+ * 只认 __GNUC__，两处都不匹配。clang 提供 __builtin_clz，与 __GNUC__ 一支同式，故
+ * 并入第二支。 */
+#elif defined(__GNUC__) || defined(__clang__)
 
   return __builtin_clz(n) ^ 31;
 

@@ -291,6 +291,9 @@ vk_object_base_get_private_data(struct vk_device *device,
                                 uint64_t objectHandle,
                                 VkPrivateDataSlot privateDataSlot,
                                 uint64_t *pData);
+void
+vk_device_forget_swapchain_private_data(struct vk_device *device,
+                                        uint64_t objectHandle);
 
 const char *
 vk_object_base_name(struct vk_object_base *obj);

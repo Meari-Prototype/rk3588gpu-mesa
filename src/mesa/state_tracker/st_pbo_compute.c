@@ -184,7 +184,13 @@ struct pbo_data {
              uint8_t r11g11b10_or_sint : 1;
              uint8_t r9g9b9e5 : 1;
              uint8_t swap : 1;
-             uint16_t alignment : 2;
+             /* 与同一字节的其它位域同为 uint8_t：MSVC 布局（cl、clang-cl）下类型
+              * 不同的相邻位域不共用存储单元。写成 uint16_t 时 alignment 另占第
+              * 12～13 字节，channels 起的一组后移到第 16～19 字节，结构变为 20
+              * 字节；着色器按一个 uvec4 在第 12～15 字节取 channels、integer 等，
+              * 取到的全错，整数格式读回为 0。上游同样写成 uint8_t。
+              */
+             uint8_t alignment : 2;
              uint8_t dst_bit_size : 2; //8, 16, 32, 64
           };
 
@@ -204,6 +210,9 @@ struct pbo_data {
    };
 };
 
+/* init_pbo_shader_data 按一个 uvec4 取字段，布局超出 16 字节时在编译期报错。
+ * 上游同样有这条断言。 */
+static_assert(sizeof(struct pbo_data) == 16, "pbo_data must fit in a vec4");
 
 #define STRUCT_OFFSET(name) (offsetof(struct pbo_data, name) * 8)
 

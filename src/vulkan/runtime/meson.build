@@ -338,3 +338,36 @@ idep_vulkan_runtime = declare_dependency(
     idep_vulkan_runtime_body,
   ]
 )
+
+# 交换链与表面句柄上的私有数据、表面调试名的主机单测：用 vk_device_init 建设备，
+# 照一致性测试 wsi.*.swapchain.private_data.* 的调用序列读写，再核交换链销毁后
+# 读到 0。整库链接运行时，不经驱动。交叉构建的产物不能在构建机上运行，只在 x64 上建。
+if with_tests and host_machine.cpu_family() == 'x86_64'
+  test(
+    'vk_swapchain_private_data',
+    executable(
+      'vk_swapchain_private_data_test',
+      files('tests/vk_swapchain_private_data_test.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_vulkan_runtime, vulkan_runtime_deps],
+    ),
+    suite : ['vulkan'],
+  )
+
+  # 设备丢失报告与队列链表的并发（vk_device::queues）：建拆队列持锁，报告遍历时
+  # 持锁抄出队列、锁外报错，回调里再进一次 vkGetDeviceQueue2 验证不死锁。
+  test(
+    'vk_queue_list_lost',
+    executable(
+      'vk_queue_list_lost_test',
+      files('tests/vk_queue_list_lost_test.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_vulkan_runtime, vulkan_runtime_deps],
+    ),
+    suite : ['vulkan'],
+  )
+endif

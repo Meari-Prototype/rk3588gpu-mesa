@@ -189,6 +189,7 @@ vk_device_init(struct vk_device *device,
    p_atomic_set(&device->private_data_next_index, 0);
 
    list_inithead(&device->queues);
+   simple_mtx_init(&device->queues_mtx, mtx_plain);
 
    device->mem_cache = NULL;
 
@@ -220,10 +221,15 @@ vk_device_init(struct vk_device *device,
       UNREACHABLE("Invalid timeline mode");
    }
 
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   /* 交换链与表面的私有数据、表面的调试名各有一张表，各由一把锁保护。取锁的
+    * 代码在每个平台上都执行（vk_object_base_private_data 与
+    * vk_common_SetDebugUtilsObjectNameEXT），因此两把锁在每个平台上都要初始化：
+    * Windows 的 mtx_t 是 CRITICAL_SECTION，对全零的 CRITICAL_SECTION 调用
+    * EnterCriticalSection 会访问空指针。 */
    mtx_init(&device->swapchain_private_mtx, mtx_plain);
    device->swapchain_private = NULL;
-#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+   mtx_init(&device->swapchain_name_mtx, mtx_plain);
+   device->swapchain_name = NULL;
 
    simple_mtx_init(&device->trace_mtx, mtx_plain);
 
@@ -279,6 +285,7 @@ vk_device_finish(struct vk_device *device)
 {
    /* Drivers should tear down their own queues */
    assert(list_is_empty(&device->queues));
+   simple_mtx_destroy(&device->queues_mtx);
 
    if (device->sync)
       device->sync->finalize(device->sync);
@@ -286,13 +293,20 @@ vk_device_finish(struct vk_device *device)
    vk_device_memory_report_finish(device);
    vk_memory_trace_finish(device);
 
-#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   /* 与 vk_device_init 里的两把锁配对，每个平台都执行 */
    if (device->swapchain_private) {
       hash_table_foreach(device->swapchain_private, entry)
          util_sparse_array_finish(entry->data);
       ralloc_free(device->swapchain_private);
    }
-#endif /* VK_USE_PLATFORM_ANDROID_KHR */
+   mtx_destroy(&device->swapchain_private_mtx);
+
+   if (device->swapchain_name) {
+      hash_table_foreach(device->swapchain_name, entry)
+         vk_free(&device->alloc, entry->data);
+      ralloc_free(device->swapchain_name);
+   }
+   mtx_destroy(&device->swapchain_name_mtx);
 
    simple_mtx_destroy(&device->trace_mtx);
 
@@ -369,13 +383,31 @@ _vk_device_report_lost(struct vk_device *device)
 
    device->_lost.reported = true;
 
+   /* 队列链表可能正被别的线程建拆（D3D12 前端按命令队列建拆运行时队列），
+    * 遍历时持住 device->queues_mtx。报错走 __vk_errorf，会调到应用的调试
+    * 消息回调，回调可能再进运行时（vkGetDeviceQueue2 也走这张链表），所以
+    * 持锁时只抄出出错的队列，报错放在锁外。 */
+   uint32_t lost_count = 0;
+   simple_mtx_lock(&device->queues_mtx);
+   vk_foreach_queue(queue, device)
+      lost_count += queue->_lost.lost ? 1 : 0;
+
+   STACK_ARRAY(struct vk_queue *, lost_queues, lost_count);
+   uint32_t lost_index = 0;
    vk_foreach_queue(queue, device) {
-      if (queue->_lost.lost) {
-         __vk_errorf(queue, VK_ERROR_DEVICE_LOST,
-                     queue->_lost.error_file, queue->_lost.error_line,
-                     "%s", queue->_lost.error_msg);
-      }
+      /* 两趟之间新加进来又出错的队列不补报；趟之间拆掉的不会留下指针 */
+      if (queue->_lost.lost && lost_index < lost_count)
+         lost_queues[lost_index++] = queue;
    }
+   simple_mtx_unlock(&device->queues_mtx);
+
+   for (uint32_t i = 0; i < lost_index; i++) {
+      struct vk_queue *queue = lost_queues[i];
+      __vk_errorf(queue, VK_ERROR_DEVICE_LOST,
+                  queue->_lost.error_file, queue->_lost.error_line,
+                  "%s", queue->_lost.error_msg);
+   }
+   STACK_ARRAY_FINISH(lost_queues);
 
    vk_logd(VK_LOG_OBJS(device), "Timeline mode is %s.",
            timeline_mode_str(device));
@@ -464,6 +496,7 @@ vk_common_GetDeviceQueue2(VkDevice _device,
    VK_FROM_HANDLE(vk_device, device, _device);
 
    struct vk_queue *queue = NULL;
+   simple_mtx_lock(&device->queues_mtx);
    vk_foreach_queue(iter, device) {
       if (iter->queue_family_index == pQueueInfo->queueFamilyIndex &&
           iter->index_in_family == pQueueInfo->queueIndex) {
@@ -471,6 +504,7 @@ vk_common_GetDeviceQueue2(VkDevice _device,
          break;
       }
    }
+   simple_mtx_unlock(&device->queues_mtx);
 
    /* From the Vulkan 1.1.70 spec:
     *

@@ -421,6 +421,28 @@ VkResult MUST_CHECK vk_sync_set_win32_export_params(struct vk_device *device,
                                                     uint32_t access,
                                                     const wchar_t *name);
 
+#ifdef _WIN32
+/* rk3588gpu-win：Win32 句柄入口（vk_fence.c、vk_semaphore.c）拒绝行的去重。
+ * vk_errorf 只交给应用注册的调试回调，没有回调时什么都不写，这些入口因此另用
+ * mesa_loge 写原因。reason 是判定函数交回的字符串常量，按指针区分：某个原因
+ * 第一次出现时返回 true，调用方写出全文；之后返回 false，调用方不再写。最多分开记
+ * 16 种原因，更多的种类一律返回 true。多线程可同时调用（原子操作）。 */
+bool vk_sync_win32_reject_first(const char *reason);
+
+/* rk3588gpu-win：vkGetFenceWin32HandleKHR 与 vkGetSemaphoreWin32HandleKHR 的错误码
+ * 只有 TOO_MANY_OBJECTS、OUT_OF_HOST_MEMORY 与 UNKNOWN [规范: xml/vk.xml:16481、
+ * 16521]。入口先按判定函数拒绝使用错误，之后类型的导出回调失败都是运行时
+ * 失败：这两个码原样交回，其余一律换成 VK_ERROR_UNKNOWN（原因行由回调写）。 */
+static inline VkResult
+vk_sync_win32_export_result(VkResult result)
+{
+   if (result == VK_ERROR_OUT_OF_HOST_MEMORY ||
+       result == VK_ERROR_TOO_MANY_OBJECTS)
+      return result;
+   return VK_ERROR_UNKNOWN;
+}
+#endif
+
 VkResult MUST_CHECK vk_sync_move(struct vk_device *device,
                                  struct vk_sync *dst,
                                  struct vk_sync *src);

@@ -4,7 +4,9 @@
 
 
 if get_option('precomp-compiler') == 'system'
-  prog_panfrost_compile = find_program('panfrost_compile', native : true)
+  # rk3588gpu-win：给了 -Dpan-precomp-dir 时 libpan 直接用预生成产物，不需要 panfrost_compile
+  prog_panfrost_compile = find_program('panfrost_compile', native : true,
+                                       required : get_option('pan-precomp-dir') == '')
 else
   prog_panfrost_compile = executable(
     'panfrost_compile',

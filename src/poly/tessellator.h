@@ -100,6 +100,13 @@ struct poly_tess_params {
     * dynamically in the TES.
     */
    uint32_t ccw;
+
+   /* 保留字：细分器内核不读它，降低后的域着色器也不再读它。域原点只影响绕向的
+    * 解释，不改域坐标（见 src/poly/nir/poly_nir_lower_tess.c 的
+    * load_tess_coord_xy），绕向由绘制期按 ccw 处理。保留这个字以保持结构体
+    * 的字节布局：预编译内核按这份布局编译，gallium 的 D3D 路径也按它填（写 0）。
+    * 它加在结构体末尾，前面字段的偏移不变。 */
+   uint32_t flip_v;
 } PACKED;
-static_assert(sizeof(struct poly_tess_params) == 34 * 4,
-              "struct poly_tess_params must be 34 words");
+static_assert(sizeof(struct poly_tess_params) == 35 * 4,
+              "struct poly_tess_params must be 35 words");

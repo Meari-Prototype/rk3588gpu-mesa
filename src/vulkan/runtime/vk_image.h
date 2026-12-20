@@ -75,8 +75,11 @@ struct vk_image {
    /* wsi_image_create_info::scanout */
    bool wsi_legacy_scanout;
 
-#if DETECT_OS_LINUX || DETECT_OS_BSD
+#if DETECT_OS_LINUX || DETECT_OS_BSD || defined(HAVE_LIBDRM)
    /* VK_EXT_drm_format_modifier
+    *
+    * rk3588gpu-win：Windows 上有 libdrm 替身（-Dpanthor-win）时也要这个字段：PanVK 的图像布局（AFBC、
+    * u-interleaved）全靠 drm_format_mod 表达，不只是给扩展用。
     *
     * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
     * the job of the driver to parse the VK_EXT_drm_format_modifier extension

@@ -5,7 +5,18 @@ files_vulkan_wsi = files('wsi_common.c')
 links_vulkan_wsi = []
 platform_deps = []
 
-if dep_libdrm.found()
+# rk3588gpu-win：Windows 上 DRM/dma-buf 的呈现路径在 Windows 没有意义（wsi_image 的 drm_modifier/dma_buf_fd 在
+# _WIN32 下根本不存在）：不编 wsi_common_drm.c，wsi_common.c 也按"没有 libdrm"编（-UHAVE_LIBDRM；头文件里没有
+# 随 HAVE_LIBDRM 变的结构布局）。dep_libdrm 在 Windows 落 null_dep，
+# HAVE_LIBDRM 由 pre_args 侧随 with_panthor_win 定义（vk_image 的 drm_format_mod 还要它），所以本目标无条件
+# -UHAVE_LIBDRM——条件从"dep_libdrm found 而 Windows"简化成 host = windows。
+_wsi_use_libdrm = dep_libdrm.found() and host_machine.system() != 'windows'
+_wsi_args = []
+if host_machine.system() == 'windows'
+  _wsi_args += '-UHAVE_LIBDRM'
+endif
+
+if _wsi_use_libdrm
   files_vulkan_wsi += files('wsi_common_drm.c')
 endif
 
@@ -58,11 +69,13 @@ libvulkan_wsi = static_library(
   [files_vulkan_wsi, wsi_entrypoints],
   include_directories : [inc_include, inc_src],
   dependencies : [
-    vulkan_wsi_deps, dep_libdrm, dep_libudev, idep_vulkan_util_headers,
+    vulkan_wsi_deps, _wsi_use_libdrm ? dep_libdrm : null_dep, dep_libudev, idep_vulkan_util_headers,
     idep_vulkan_runtime_headers, idep_xmlconfig, idep_mesautil, platform_deps,
     idep_blake3
   ],
   link_with: links_vulkan_wsi,
+  c_args : _wsi_args,
+  cpp_args : _wsi_args,
   gnu_symbol_visibility : 'hidden',
   build_by_default : false,
 )

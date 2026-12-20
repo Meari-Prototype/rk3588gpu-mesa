@@ -56,7 +56,10 @@ vk_queue_init(struct vk_queue *queue, struct vk_device *device,
    memset(queue, 0, sizeof(*queue));
    vk_object_base_init(device, &queue->base, VK_OBJECT_TYPE_QUEUE);
 
+   /* vk_device::queues 是共享链表，加节点时持住它（见 vk_device.h） */
+   simple_mtx_lock(&device->queues_mtx);
    list_addtail(&queue->link, &device->queues);
+   simple_mtx_unlock(&device->queues_mtx);
 
    queue->flags = pCreateInfo->flags;
    queue->queue_family_index = pCreateInfo->queueFamilyIndex;
@@ -1223,7 +1226,9 @@ vk_queue_finish(struct vk_queue *queue)
    util_dynarray_foreach (&queue->labels, VkDebugUtilsLabelEXT, label)
       vk_free(&queue->base.device->alloc, (void *)label->pLabelName);
    util_dynarray_fini(&queue->labels);
+   simple_mtx_lock(&queue->base.device->queues_mtx);
    list_del(&queue->link);
+   simple_mtx_unlock(&queue->base.device->queues_mtx);
    vk_object_base_finish(&queue->base);
 }
 

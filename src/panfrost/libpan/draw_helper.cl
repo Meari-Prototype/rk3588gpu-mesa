@@ -69,6 +69,39 @@ panlib_update_prims_generated_query_indirect(
       cmd = (constant uint32_t *) ((uintptr_t) cmd + cmd_stride);
    }
 }
+
+/* 属性描述符 32 字节（8 个 32 位字）Offset 是字 2、Stride 是字 4（v10 的
+ * ATTRIBUTE）。位置号 32 个。 */
+#define PANLIB_ISTAT_ATTRIB_DESC_WORDS 8
+#define PANLIB_ISTAT_ATTRIB_COUNT 32
+
+/*始实例的修正：本条命令的起始实例不为 0 时，被改写的槽上逐实例属性的偏移要加
+ * "起始实例 × 步长"。步长取驱动集里刚补进去的运行期值（常量步长的乘法在 Mali 的
+ * 命令流上做不了，所以放在这里），按 32 位取模。地址为 0 的槽步长已经写成 0，结
+ * 果是原来的偏移。
+ *
+ * 一个线程：最多 32 个属性，位置号掩码给出要改哪些。起始实例在
+ * VkDrawIndirectCommand 的字 3（偏移 12）、VkDrawIndexedIndirectCommand 的字 4
+ * （偏移 16），按 0算。 */
+KERNEL(1)
+panlib_istat_instance_offsets(global uint8_t *driver_set,
+                              global uint32_t *draw_params,
+                              uint32_t attrib_mask, uint32_t indexed)
+{
+   const uint32_t base_instance = draw_params[indexed ? 4 : 3];
+   global uint32_t *descs = (global uint32_t *) driver_set;
+
+   for (uint32_t i = 0; i < PANLIB_ISTAT_ATTRIB_COUNT; i++) {
+      if (!(attrib_mask & (1u << i)))
+         continue;
+
+      global uint32_t *attr = descs + i * PANLIB_ISTAT_ATTRIB_DESC_WORDS;
+      const uint32_t offset = attr[2];
+      const uint32_t stride = attr[4];
+
+      attr[2] = offset + base_instance * stride;
+   }
+}
 #endif
 
 #if (PAN_ARCH == 6 || PAN_ARCH == 7)

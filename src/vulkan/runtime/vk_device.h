@@ -192,7 +192,15 @@ struct vk_device {
    /* For VK_EXT_private_data */
    uint32_t private_data_next_index;
 
+   /** 本设备的队列，按建立次序。
+    *
+    * 由 queues_mtx 保护：驱动可以在 vkCreateDevice 之后建拆队列（D3D12 前端按 D3D12
+    * 命令队列建拆运行时队列），别的线程此时可能在遍历这张链表。遍历里要调进驱动或
+    * 调回应用（调试消息回调）的，须持锁时把要用的东西抄出来、调用放在锁外，因为那些
+    * 调用可能再进运行时。
+    */
    struct list_head queues;
+   simple_mtx_t queues_mtx;
 
    struct {
       int lost;

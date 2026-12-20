@@ -36,9 +36,21 @@
 #include "vk_physical_device.h"
 #include "vk_util.h"
 
+#ifdef _WIN32
+#include "util/log.h"
+
+/* Win32 句柄入口的拒绝行用 mesa_loge 写，同一原因只写第一次
+ * （vk_sync_win32_reject_first，说明见 vk_sync.h）。 */
+#endif
+
 static VkExternalFenceHandleTypeFlags
 vk_sync_fence_import_types(const struct vk_sync_type *type)
 {
+#ifdef _WIN32
+   /* Win32：句柄类型按类型自己的两个 Win32 回调算出（vk_fence.h 的纯函数，
+    * 与 GetPhysicalDeviceExternalFenceProperties 和主机单测同一份） */
+   return vk_win32_fence_import_types(type);
+#else
    VkExternalFenceHandleTypeFlags handle_types = 0;
 
    if (type->import_opaque_fd)
@@ -48,11 +60,15 @@ vk_sync_fence_import_types(const struct vk_sync_type *type)
       handle_types |= VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
 
    return handle_types;
+#endif
 }
 
 static VkExternalFenceHandleTypeFlags
 vk_sync_fence_export_types(const struct vk_sync_type *type)
 {
+#ifdef _WIN32
+   return vk_win32_fence_export_types(type);
+#else
    VkExternalFenceHandleTypeFlags handle_types = 0;
 
    if (type->export_opaque_fd)
@@ -62,19 +78,29 @@ vk_sync_fence_export_types(const struct vk_sync_type *type)
       handle_types |= VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT;
 
    return handle_types;
+#endif
 }
 
+#ifndef _WIN32
+/* Win32 档的入口改用 vk_fence.h 的判定函数（vk_win32_fence_handle_types），
+ * 这里只剩 fd 一段用 */
 static VkExternalFenceHandleTypeFlags
 vk_sync_fence_handle_types(const struct vk_sync_type *type)
 {
    return vk_sync_fence_export_types(type) &
           vk_sync_fence_import_types(type);
 }
+#endif
 
 static const struct vk_sync_type *
 get_fence_sync_type(struct vk_physical_device *pdevice,
                     VkExternalFenceHandleTypeFlags handle_types)
 {
+#ifdef _WIN32
+   /* Win32 档没有 fd 句柄：挑选规则在 vk_fence.h 的纯函数里（单测直接调用） */
+   return vk_win32_fence_select_type(pdevice->supported_sync_types,
+                                     handle_types);
+#else
    static const enum vk_sync_features req_features =
       VK_SYNC_FEATURE_BINARY |
       VK_SYNC_FEATURE_CPU_WAIT |
@@ -92,6 +118,7 @@ get_fence_sync_type(struct vk_physical_device *pdevice,
    }
 
    return NULL;
+#endif
 }
 
 VkResult
@@ -139,6 +166,43 @@ vk_fence_create(struct vk_device *device,
       vk_object_free(device, pAllocator, fence);
       return result;
    }
+
+#ifdef _WIN32
+   /* VkExportFenceWin32HandleInfoKHR 只带安全属性、access 与名字（句柄类型在
+    * VkExportFenceCreateInfo 里）。其中的安全属性与名字只保证到这次
+    * vkCreateFence 调用结束，因此当场导出并留存句柄，与时间线信号量的
+    * vkCreateSemaphore 同一口径。
+    *
+    * handleTypes 不含 OPAQUE_WIN32 时带这个结构是使用错误
+    * （VUID-VkExportFenceWin32HandleInfoKHR-handleTypes-01447），载荷不是按可共享
+    * 建的，导出参数无处可用：写一行原因，忽略这个结构，栅栏仍然建成。 */
+   const VkExportFenceWin32HandleInfoKHR *export_win32 =
+      vk_find_struct_const(pCreateInfo->pNext,
+                           EXPORT_FENCE_WIN32_HANDLE_INFO_KHR);
+   if (export_win32 != NULL &&
+       !(handle_types & VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_WIN32_BIT)) {
+      static const char reason[] =
+         "VkExportFenceWin32HandleInfoKHR is given but "
+         "VkExportFenceCreateInfo::handleTypes has no OPAQUE_WIN32";
+
+      if (vk_sync_win32_reject_first(reason))
+         mesa_loge("vkCreateFence: VkExportFenceWin32HandleInfoKHR ignored: "
+                   "handleTypes=0x%x, reason: %s (later cases with this reason "
+                   "are not logged)", handle_types, reason);
+      export_win32 = NULL;
+   }
+   if (export_win32 != NULL) {
+      result = vk_sync_set_win32_export_params(device, &fence->permanent,
+                                               export_win32->pAttributes,
+                                               export_win32->dwAccess,
+                                               export_win32->name);
+      if (result != VK_SUCCESS) {
+         vk_sync_finish(device, &fence->permanent);
+         vk_object_free(device, pAllocator, fence);
+         return result;
+      }
+   }
+#endif
 
    *fence_out = fence;
 
@@ -219,6 +283,13 @@ vk_common_ResetFences(VkDevice _device,
       vk_fence_reset_temporary(device, fence);
 
       VkResult result = vk_sync_reset(device, &fence->permanent);
+      /* rk3588gpu-win：vkResetFences 的返回码不含 VK_ERROR_DEVICE_LOST
+       * [规范: xml/vk.xml:15040]，设备丢失后返回码里没有它的命令仍须正常工作
+       * [规范: chapters/devsandqueues.adoc]。类型的 reset 回调在设备
+       * 丢失时返回 VK_SUCCESS（vk_wddm_sync 的栅栏类型），这里再挡一次：设备
+       * 丢失按复位完成处理，等待与查状态照旧报设备丢失 */
+      if (result == VK_ERROR_DEVICE_LOST)
+         continue;
       if (result != VK_SUCCESS)
          return result;
    }
@@ -489,3 +560,126 @@ vk_common_GetFenceFdKHR(VkDevice _device,
 }
 
 #endif /* !defined(_WIN32) */
+
+#ifdef _WIN32
+
+/* Windows 上的栅栏 Win32 句柄（VK_KHR_external_fence_win32）。句柄类型只支持
+ * OPAQUE_WIN32：KMT 句柄要的是不持引用的全局句柄，本驱动的同步对象给不出
+ * （vk_fence.h 的两个纯函数算出这个答案，查询侧报的也是它）。
+ *
+ * 永久导入可以落在任何栅栏上，不要求栅栏带导出信息建：驱动把能导入 Win32
+ * 句柄的栅栏类型排在最前，不带导出信息的栅栏也选到它（见 vk_fence.h 的
+ * vk_win32_fence_select_type）。
+ *
+ * 导入不转移句柄的所有权（与 fd 一段相反）：规范要求应用自己 CloseHandle，
+ * 驱动不关应用给的句柄。暂时导入照 fd 一段：先建临时载荷、导入成功后再换上；
+ * 导入失败时临时载荷销毁，应用给出的永久载荷不动。 */
+static VkResult
+fence_win32_reject(struct vk_fence *fence, const char *entry,
+                   VkExternalFenceHandleTypeFlagBits handle_type,
+                   uint32_t flags, const struct vk_sync *sync,
+                   const char *reason)
+{
+   if (vk_sync_win32_reject_first(reason))
+      mesa_loge("%s rejected: VkFence=%p handleType=0x%x flags=0x%x "
+                "sync type features=0x%x sync flags=0x%x, reason: %s "
+                "(later cases with this reason are not logged)",
+                entry, (void *)fence, (unsigned)handle_type, flags,
+                sync != NULL ? (unsigned)sync->type->features : 0u,
+                sync != NULL ? (unsigned)sync->flags : 0u, reason);
+   return vk_error(fence, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_ImportFenceWin32HandleKHR(
+   VkDevice _device,
+   const VkImportFenceWin32HandleInfoKHR *pImportFenceWin32HandleInfo)
+{
+   VK_FROM_HANDLE(vk_device, device, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pImportFenceWin32HandleInfo->fence);
+
+   assert(pImportFenceWin32HandleInfo->sType ==
+          VK_STRUCTURE_TYPE_IMPORT_FENCE_WIN32_HANDLE_INFO_KHR);
+
+   const HANDLE handle = pImportFenceWin32HandleInfo->handle;
+   const wchar_t *name = pImportFenceWin32HandleInfo->name;
+   const VkExternalFenceHandleTypeFlagBits handle_type =
+      pImportFenceWin32HandleInfo->handleType;
+   const uint32_t flags = pImportFenceWin32HandleInfo->flags;
+   const char *reason;
+
+   struct vk_sync *temporary = NULL, *sync;
+   if (flags & VK_FENCE_IMPORT_TEMPORARY_BIT) {
+      const struct vk_sync_type *sync_type =
+         get_fence_sync_type(device->physical, handle_type);
+
+      reason = vk_win32_fence_import_reject_reason(sync_type, handle_type);
+      if (reason != NULL)
+         return fence_win32_reject(fence, "vkImportFenceWin32HandleKHR",
+                                   handle_type, flags, NULL, reason);
+
+      /* 临时载荷不按可共享建：它的内部马上被打开的共享栅栏换掉 */
+      VkResult result = vk_sync_create(device, sync_type, 0 /* flags */,
+                                       0 /* initial_value */, &temporary);
+      if (result != VK_SUCCESS)
+         return result;
+
+      sync = temporary;
+   } else {
+      sync = &fence->permanent;
+
+      reason = vk_win32_fence_import_reject_reason(sync->type, handle_type);
+      if (reason != NULL)
+         return fence_win32_reject(fence, "vkImportFenceWin32HandleKHR",
+                                   handle_type, flags, sync, reason);
+   }
+
+   /* 打开失败的原因由类型的回调与 kmod 写出（句柄、名字、返回码） */
+   VkResult result = vk_sync_import_win32_handle(device, sync, handle, name);
+   if (result != VK_SUCCESS) {
+      if (temporary != NULL)
+         vk_sync_destroy(device, temporary);
+      return result;
+   }
+
+   if (temporary) {
+      vk_fence_reset_temporary(device, fence);
+      fence->temporary = temporary;
+   }
+
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_common_GetFenceWin32HandleKHR(
+   VkDevice _device,
+   const VkFenceGetWin32HandleInfoKHR *pGetWin32HandleInfo,
+   HANDLE *pHandle)
+{
+   VK_FROM_HANDLE(vk_device, device, _device);
+   VK_FROM_HANDLE(vk_fence, fence, pGetWin32HandleInfo->fence);
+
+   assert(pGetWin32HandleInfo->sType ==
+          VK_STRUCTURE_TYPE_FENCE_GET_WIN32_HANDLE_INFO_KHR);
+
+   struct vk_sync *sync = vk_fence_get_active_sync(fence);
+
+   const char *reason =
+      vk_win32_fence_export_reject_reason(sync,
+                                          pGetWin32HandleInfo->handleType);
+   if (reason != NULL)
+      return fence_win32_reject(fence, "vkGetFenceWin32HandleKHR",
+                                pGetWin32HandleInfo->handleType, 0, sync,
+                                reason);
+
+   VkResult result = vk_sync_export_win32_handle(device, sync, pHandle);
+   if (result != VK_SUCCESS)
+      return vk_sync_win32_export_result(result);
+
+   /* 导出后恢复永久载荷（与 fd 一段的最后一步相同） */
+   vk_fence_reset_temporary(device, fence);
+
+   return VK_SUCCESS;
+}
+
+#endif /* _WIN32 */

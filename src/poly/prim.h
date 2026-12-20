@@ -28,6 +28,30 @@ poly_map_vertex_in_tri_strip(uint32_t prim, uint32_t vert, bool flatshade_first)
    return (provoking || even) ? vert : ((3 - pv) - vert);
 }
 
+/* 拓扑 mode 的第 prim 个图元（带在一个重启段内从 0 计）的顶点是不是被
+ * poly_map_vertex_in_tri_strip 对调过：只有三角形带的奇数号三角形是。
+ *
+ * 带展开成列表以后，这一位从展开结果里看不出来（列表的图元号是跨重启段连续
+ * 计的，与段内的奇偶无关）。要按应用给出的顶点序处理图元的使用者（线框的线带
+ * 与方向有关）让展开一方按本函数另存一份标志。 */
+static inline bool
+poly_tri_strip_prim_swapped(enum mesa_prim mode, uint32_t prim)
+{
+   return mode == MESA_PRIM_TRIANGLE_STRIP && (prim & 1) != 0;
+}
+
+/* 展开内核另存对调标志时，展开后第 prim 个图元的标志字节的地址。index_buffer 是
+ * 展开后索引区的起点。
+ *
+ * 标志区紧贴在索引区之前，倒着放：读标志的一方（几何着色器）只知道索引区的
+ * 起点（struct poly_vertex_params 的 index_buffer），不知道标志区有多长。写的
+ * 一方为每个可能的输出图元留一个字节；读的一方要保证 prim 小于图元数。 */
+static inline uint64_t
+poly_unrolled_swapped_flag_address(uint64_t index_buffer, uint32_t prim)
+{
+   return index_buffer - 1 - prim;
+}
+
 static inline uint32_t
 poly_vertex_id_for_line_loop(uint32_t prim, uint32_t vert, uint32_t num_prims)
 {
@@ -145,3 +169,67 @@ poly_vertex_id_for_topology(enum mesa_prim mode, bool flatshade_first,
       return 0;
    }
 }
+
+#ifndef __OPENCL_VERSION__
+
+/*
+ * rk3588gpu-win：poly_unroll_restart()（poly/cl/restart.h）的 CPU 版。把条带拓扑的索引表
+ * 在重启索引处切开，再写列表拓扑的顶点表：每个输出图元取 mesa_vertices_per_prim(mode)
+ * 个连续项，逐顶点映射与 CL 内核（poly_vertex_id_for_topology）相同。没有图元跨过重启，
+ * 不足一个图元的段不产出。
+ *
+ * out 要有 mesa_vertices_per_prim(mode) × count 项的空间。返回写出的图元数。
+ *
+ * swapped 不为 NULL 时，另为每个输出图元写一个字节：该图元的顶点被
+ * poly_map_vertex_in_tri_strip 对调过时为 1，否则为 0（poly_tri_strip_prim_swapped，
+ * 段内的图元号在每个重启之后从 0 重新计）。swapped 要有 count 个字节。
+ */
+static inline unsigned
+poly_unroll_restart_swapped_cpu(enum mesa_prim mode, bool flatshade_first,
+                                const uint32_t *in, unsigned count,
+                                bool primitive_restart, uint32_t restart_index,
+                                uint32_t *out, uint8_t *swapped)
+{
+   const unsigned per_prim = mesa_vertices_per_prim(mode);
+   unsigned out_prims = 0;
+   unsigned needle = 0;
+
+   while (needle < count) {
+      unsigned end = needle;
+
+      while (end < count && !(primitive_restart && in[end] == restart_index))
+         end++;
+
+      unsigned subprims = u_decomposed_prims_for_vertices(mode, end - needle);
+
+      for (unsigned i = 0; i < subprims; i++) {
+         for (unsigned v = 0; v < per_prim; v++) {
+            unsigned id =
+               poly_vertex_id_for_topology(mode, flatshade_first, i, v, subprims);
+
+            out[(out_prims + i) * per_prim + v] = in[needle + id];
+         }
+
+         if (swapped)
+            swapped[out_prims + i] = poly_tri_strip_prim_swapped(mode, i);
+      }
+
+      out_prims += subprims;
+      needle = end + 1;
+   }
+
+   return out_prims;
+}
+
+static inline unsigned
+poly_unroll_restart_cpu(enum mesa_prim mode, bool flatshade_first,
+                        const uint32_t *in, unsigned count,
+                        bool primitive_restart, uint32_t restart_index,
+                        uint32_t *out)
+{
+   return poly_unroll_restart_swapped_cpu(mode, flatshade_first, in, count,
+                                          primitive_restart, restart_index,
+                                          out, NULL);
+}
+
+#endif /* __OPENCL_VERSION__ */
