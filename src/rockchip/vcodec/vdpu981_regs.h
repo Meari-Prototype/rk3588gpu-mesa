@@ -1,0 +1,966 @@
+/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+// 文档：VID-REG-COM
+
+/*
+ * VDPU981 的寄存器字段。
+ *
+ * 前半：公共与模式、序列与帧头标志、量化与量化矩阵、无损、分段、环路滤波。
+ * 后半：CDEF 与胶片颗粒、位深与超分辨率、参考帧的尺寸与缩放、参考的符号与复合
+ * 预测、运动矢量投影与全局运动方式、tile、后处理器的输出与滤波、超时，以及全部
+ * 64 位地址寄存器的低半与高半。
+ *
+ * 位与宽度照 MPP 的寄存器结构（hal_av1d_vdpu_reg.h）、主线 Linux 的
+ * rockchip_vpu981_regs.h 与 rockchip_vpu981_hw_av1_dec.c；三处逐项相同，只核
+ * 数值。字段名按本库的用途自定，不沿用两处的拼写。
+ *
+ * 写表里的一个值是若干个字段按这里的移位与宽度拼起来的；VDPU981_PACK 只取低位
+ * 与移位，不做范围检查。同一个头里的寄存器常量有两种形态：一个寄存器承载一组
+ * 同用途的字段时给出一个名字（例如 VDPU981_REG_TILE）；承载不同组的字段时给出
+ * 语义别名（例如 VDPU981_REG_CDEF_GRAIN 与前半的 VDPU981_REG_DELTA_Q 都是
+ * 寄存器 7），两者数值相同。
+ */
+
+#ifndef VDPU981_REGS_H
+#define VDPU981_REGS_H
+
+#include <stdint.h>
+
+/* 寄存器号换算成写表里的字节偏移。 */
+#define VDPU981_REG(nr)          ((uint32_t)(nr) * 4u)
+
+/* 取低 width 位后左移 shift 位。width 为 32 或更大时整字保留。 */
+#define VDPU981_PACK(value, shift, width) \
+   ((((width) >= 32u) ? (value) : ((value) & ((1u << (width)) - 1u))) << (shift))
+
+/* 寄存器 3 的 dec_mode：AV1 取 17，与格式号 VCODEC_WTAB_FMT_AV1 同号。 */
+#define VDPU981_CODEC_AV1        17u
+
+/*
+ * 公共与模式。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 2 | 0x008 | 时钟门控 |
+ * | 3 | 0x00C | 解码模式、输出压缩与运动矢量、滤波与输出开关 |
+ * | 50 | 0x0C8 | 最大输出宽度与 AV1 profile（库写 0，见 vcodec_av1_frame.c） |
+ * | 56 | 0x0E0 | 最大输出高度与总线位宽一组（库写 0，同上） |
+ * | 58 | 0x0E8 | AXI 的 burst、位宽与轮询 |
+ * | 60 | 0x0F0 | AXI 的读、写 ID |
+ * | 265 | 0x424 | AXI 的 QoS 与未完成事务阈值 |
+ * | 266 | 0x428 | 128 位模式、写整形旁路与错误隐藏 |
+ * | 314 | 0x4E8 | 解码对齐 |
+ */
+#define VDPU981_REG_CONFIG       VDPU981_REG(2)
+#define VDPU981_CFG_CLOCK_GATE_SHIFT 10u
+#define VDPU981_CFG_CLOCK_GATE_WIDTH 1u
+
+#define VDPU981_REG_MODE         VDPU981_REG(3)
+#define VDPU981_MODE_CODEC_SHIFT 27u
+#define VDPU981_MODE_CODEC_WIDTH 5u
+#define VDPU981_MODE_OUT_UNCOMPRESSED_SHIFT 8u
+#define VDPU981_MODE_OUT_UNCOMPRESSED_WIDTH 1u
+#define VDPU981_MODE_WRITE_MV_SHIFT 12u
+#define VDPU981_MODE_WRITE_MV_WIDTH 1u
+#define VDPU981_MODE_FILTER_OFF_SHIFT 14u
+#define VDPU981_MODE_FILTER_OFF_WIDTH 1u
+#define VDPU981_MODE_OUTPUT_OFF_SHIFT 15u
+#define VDPU981_MODE_OUTPUT_OFF_WIDTH 1u
+#define VDPU981_MODE_OUT_BYTE_WORD_SHIFT 16u
+#define VDPU981_MODE_OUT_BYTE_WORD_WIDTH 1u
+#define VDPU981_MODE_SKIP_MODE_SHIFT 26u
+#define VDPU981_MODE_SKIP_MODE_WIDTH 1u
+
+#define VDPU981_REG_MAX_WIDTH    VDPU981_REG(50)
+#define VDPU981_MAX_WIDTH_SHIFT  0u
+#define VDPU981_MAX_WIDTH_WIDTH  16u
+#define VDPU981_SEQ_PROFILE_SHIFT 16u
+#define VDPU981_SEQ_PROFILE_WIDTH 1u
+
+#define VDPU981_REG_MAX_HEIGHT   VDPU981_REG(56)
+#define VDPU981_MAX_HEIGHT_SHIFT 0u
+#define VDPU981_MAX_HEIGHT_WIDTH 15u
+
+#define VDPU981_REG_AXI          VDPU981_REG(58)
+#define VDPU981_AXI_MAX_BURST_SHIFT 0u
+#define VDPU981_AXI_MAX_BURST_WIDTH 8u
+#define VDPU981_AXI_BUS_WIDTH_SHIFT 8u
+#define VDPU981_AXI_BUS_WIDTH_WIDTH 3u
+#define VDPU981_AXI_MULTICORE_MODE_SHIFT 11u
+#define VDPU981_AXI_MULTICORE_MODE_WIDTH 2u
+#define VDPU981_AXI_WRITE_ID_ENABLE_SHIFT 13u
+#define VDPU981_AXI_WRITE_ID_ENABLE_WIDTH 1u
+#define VDPU981_AXI_READ_ID_ENABLE_SHIFT 14u
+#define VDPU981_AXI_READ_ID_ENABLE_WIDTH 1u
+#define VDPU981_AXI_MC_POLL_TIME_SHIFT 17u
+#define VDPU981_AXI_MC_POLL_TIME_WIDTH 10u
+#define VDPU981_AXI_MC_POLL_MODE_SHIFT 27u
+#define VDPU981_AXI_MC_POLL_MODE_WIDTH 2u
+
+#define VDPU981_REG_AXI_ID       VDPU981_REG(60)
+#define VDPU981_AXI_READ_ID_SHIFT 0u
+#define VDPU981_AXI_READ_ID_WIDTH 16u
+#define VDPU981_AXI_WRITE_ID_SHIFT 16u
+#define VDPU981_AXI_WRITE_ID_WIDTH 16u
+
+#define VDPU981_REG_AXI_QOS      VDPU981_REG(265)
+#define VDPU981_AXI_ARQOS_SHIFT  0u
+#define VDPU981_AXI_ARQOS_WIDTH  4u
+#define VDPU981_AXI_AWQOS_SHIFT  4u
+#define VDPU981_AXI_AWQOS_WIDTH  4u
+#define VDPU981_AXI_WRITE_OUTSTANDING_SHIFT 8u
+#define VDPU981_AXI_WRITE_OUTSTANDING_WIDTH 10u
+#define VDPU981_AXI_READ_OUTSTANDING_SHIFT 18u
+#define VDPU981_AXI_READ_OUTSTANDING_WIDTH 10u
+#define VDPU981_AXI_WRITE_4K_DISABLE_SHIFT 31u
+#define VDPU981_AXI_WRITE_4K_DISABLE_WIDTH 1u
+
+#define VDPU981_REG_BUS_MODE     VDPU981_REG(266)
+#define VDPU981_BUS_128BIT_MODE_SHIFT 5u
+#define VDPU981_BUS_128BIT_MODE_WIDTH 1u
+#define VDPU981_BUS_WRITE_SHAPER_BYPASS_SHIFT 10u
+#define VDPU981_BUS_WRITE_SHAPER_BYPASS_WIDTH 1u
+#define VDPU981_BUS_ERROR_CONCEAL_SHIFT 30u
+#define VDPU981_BUS_ERROR_CONCEAL_WIDTH 1u
+
+#define VDPU981_REG_ALIGNMENT    VDPU981_REG(314)
+#define VDPU981_ALIGNMENT_SHIFT  0u
+#define VDPU981_ALIGNMENT_WIDTH  16u
+
+/*
+ * 序列与帧头标志。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 4 | 0x010 | 参考帧数、宽高（以超块计） |
+ * | 5 | 0x014 | 序列头与帧头的开关位、码流起始位 |
+ * | 6 | 0x018 | 码流长度 |
+ * | 11 | 0x02C | 复合预测方式、高精度运动矢量、插值滤波与变换方式 |
+ * | 12 | 0x030 | 最大与最小块尺寸、固定参考、宽高补零 |
+ * | 31、32 | 0x07C、0x080 | skip 模式的两个参考 |
+ */
+#define VDPU981_REG_PIC_INFO     VDPU981_REG(4)
+#define VDPU981_PIC_REF_FRAMES_SHIFT 0u
+#define VDPU981_PIC_REF_FRAMES_WIDTH 4u
+#define VDPU981_PIC_HEIGHT_CB_SHIFT 6u
+#define VDPU981_PIC_HEIGHT_CB_WIDTH 13u
+#define VDPU981_PIC_WIDTH_CB_SHIFT 19u
+#define VDPU981_PIC_WIDTH_CB_WIDTH 13u
+
+#define VDPU981_REG_FRAME_FLAGS  VDPU981_REG(5)
+#define VDPU981_FLAG_REFERENCE_SCALING_SHIFT 0u
+#define VDPU981_FLAG_REFERENCE_SCALING_WIDTH 1u
+#define VDPU981_FLAG_LF_BASE_GT32_SHIFT 1u
+#define VDPU981_FLAG_LF_BASE_GT32_WIDTH 1u
+#define VDPU981_FLAG_ERROR_RESILIENT_SHIFT 2u
+#define VDPU981_FLAG_ERROR_RESILIENT_WIDTH 1u
+#define VDPU981_FLAG_FORCE_INTEGER_MV_SHIFT 3u
+#define VDPU981_FLAG_FORCE_INTEGER_MV_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_INTRABC_SHIFT 4u
+#define VDPU981_FLAG_ALLOW_INTRABC_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_SCREEN_CONTENT_SHIFT 5u
+#define VDPU981_FLAG_ALLOW_SCREEN_CONTENT_WIDTH 1u
+#define VDPU981_FLAG_REDUCED_TX_SET_SHIFT 6u
+#define VDPU981_FLAG_REDUCED_TX_SET_WIDTH 1u
+#define VDPU981_FLAG_DUAL_FILTER_SHIFT 7u
+#define VDPU981_FLAG_DUAL_FILTER_WIDTH 1u
+#define VDPU981_FLAG_JOINT_COMPOUND_SHIFT 8u
+#define VDPU981_FLAG_JOINT_COMPOUND_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_FILTER_INTRA_SHIFT 9u
+#define VDPU981_FLAG_ALLOW_FILTER_INTRA_WIDTH 1u
+#define VDPU981_FLAG_INTRA_EDGE_FILTER_SHIFT 10u
+#define VDPU981_FLAG_INTRA_EDGE_FILTER_WIDTH 1u
+#define VDPU981_FLAG_TEMPORAL_MVP_SHIFT 11u
+#define VDPU981_FLAG_TEMPORAL_MVP_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_INTERINTRA_SHIFT 12u
+#define VDPU981_FLAG_ALLOW_INTERINTRA_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_MASKED_COMPOUND_SHIFT 13u
+#define VDPU981_FLAG_ALLOW_MASKED_COMPOUND_WIDTH 1u
+#define VDPU981_FLAG_ENABLE_CDEF_SHIFT 14u
+#define VDPU981_FLAG_ENABLE_CDEF_WIDTH 1u
+#define VDPU981_FLAG_SWITCHABLE_MOTION_SHIFT 15u
+#define VDPU981_FLAG_SWITCHABLE_MOTION_WIDTH 1u
+#define VDPU981_FLAG_SHOW_FRAME_SHIFT 16u
+#define VDPU981_FLAG_SHOW_FRAME_WIDTH 1u
+#define VDPU981_FLAG_SUPERRES_SCALED_SHIFT 17u
+#define VDPU981_FLAG_SUPERRES_SCALED_WIDTH 1u
+#define VDPU981_FLAG_ALLOW_WARP_SHIFT 18u
+#define VDPU981_FLAG_ALLOW_WARP_WIDTH 1u
+#define VDPU981_FLAG_NO_CDF_UPDATE_SHIFT 19u
+#define VDPU981_FLAG_NO_CDF_UPDATE_WIDTH 1u
+#define VDPU981_FLAG_PRESKIP_SEGID_SHIFT 20u
+#define VDPU981_FLAG_PRESKIP_SEGID_WIDTH 1u
+#define VDPU981_FLAG_DELTA_LF_SHIFT 21u
+#define VDPU981_FLAG_DELTA_LF_WIDTH 1u
+#define VDPU981_FLAG_DELTA_LF_MULTI_SHIFT 22u
+#define VDPU981_FLAG_DELTA_LF_MULTI_WIDTH 1u
+#define VDPU981_DELTA_LF_RES_LOG_SHIFT 23u
+#define VDPU981_DELTA_LF_RES_LOG_WIDTH 2u
+#define VDPU981_STREAM_START_BIT_SHIFT 25u
+#define VDPU981_STREAM_START_BIT_WIDTH 7u
+
+#define VDPU981_REG_STREAM_LEN   VDPU981_REG(6)
+#define VDPU981_STREAM_LEN_SHIFT 0u
+#define VDPU981_STREAM_LEN_WIDTH 32u
+
+#define VDPU981_REG_CODING       VDPU981_REG(11)
+#define VDPU981_COMP_PRED_MODE_SHIFT 4u
+#define VDPU981_COMP_PRED_MODE_WIDTH 2u
+#define VDPU981_HIGH_PRECISION_MV_SHIFT 7u
+#define VDPU981_HIGH_PRECISION_MV_WIDTH 1u
+#define VDPU981_INTERP_FILTER_SHIFT 8u
+#define VDPU981_INTERP_FILTER_WIDTH 3u
+#define VDPU981_TRANSFORM_MODE_SHIFT 27u
+#define VDPU981_TRANSFORM_MODE_WIDTH 3u
+
+#define VDPU981_REG_CB_LAYOUT    VDPU981_REG(12)
+#define VDPU981_SEG_QUANT_SIGN_SHIFT 2u
+#define VDPU981_SEG_QUANT_SIGN_WIDTH 8u
+#define VDPU981_MAX_CB_SIZE_SHIFT 10u
+#define VDPU981_MAX_CB_SIZE_WIDTH 3u
+#define VDPU981_MIN_CB_SIZE_SHIFT 13u
+#define VDPU981_MIN_CB_SIZE_WIDTH 3u
+#define VDPU981_COMP_PRED_FIXED_REF_SHIFT 16u
+#define VDPU981_COMP_PRED_FIXED_REF_WIDTH 3u
+#define VDPU981_PIC_HEIGHT_PAD_SHIFT 26u
+#define VDPU981_PIC_HEIGHT_PAD_WIDTH 3u
+#define VDPU981_PIC_WIDTH_PAD_SHIFT 29u
+#define VDPU981_PIC_WIDTH_PAD_WIDTH 3u
+
+#define VDPU981_REG_SKIP_REF0    VDPU981_REG(31)
+#define VDPU981_SKIP_REF0_SHIFT  26u
+#define VDPU981_SKIP_REF0_WIDTH  4u
+
+#define VDPU981_REG_SKIP_REF1    VDPU981_REG(32)
+#define VDPU981_SKIP_REF1_SHIFT  26u
+#define VDPU981_SKIP_REF1_WIDTH  4u
+
+/*
+ * 量化与量化矩阵。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 7 | 0x01C | 差分量化的开关与步长 |
+ * | 8 | 0x020 | 亮度与色度的位深、基础量化指数、关键帧标志 |
+ * | 13 | 0x034 | 三个分量的差值 |
+ * | 28、29 | 0x070、0x074 | 色度直流量与交流量的差值 |
+ * | 47、48、49 | 0x0BC、0x0C0、0x0C4 | 三个分量的量化矩阵级 |
+ */
+#define VDPU981_REG_DELTA_Q      VDPU981_REG(7)
+#define VDPU981_DELTA_Q_PRESENT_SHIFT 0u
+#define VDPU981_DELTA_Q_PRESENT_WIDTH 1u
+#define VDPU981_DELTA_Q_RES_LOG_SHIFT 1u
+#define VDPU981_DELTA_Q_RES_LOG_WIDTH 2u
+
+#define VDPU981_REG_DEPTH_Q      VDPU981_REG(8)
+#define VDPU981_DEPTH_CHROMA_MINUS8_SHIFT 4u
+#define VDPU981_DEPTH_CHROMA_MINUS8_WIDTH 2u
+#define VDPU981_DEPTH_LUMA_MINUS8_SHIFT 6u
+#define VDPU981_DEPTH_LUMA_MINUS8_WIDTH 2u
+#define VDPU981_BASE_QINDEX_SHIFT 8u
+#define VDPU981_BASE_QINDEX_WIDTH 8u
+#define VDPU981_IDR_PIC_SHIFT    16u
+#define VDPU981_IDR_PIC_WIDTH    1u
+
+#define VDPU981_REG_SEG_FLAGS    VDPU981_REG(13)
+#define VDPU981_SEGMENT_ENABLE_SHIFT 0u
+#define VDPU981_SEGMENT_ENABLE_WIDTH 1u
+#define VDPU981_SEGMENT_UPDATE_SHIFT 1u
+#define VDPU981_SEGMENT_UPDATE_WIDTH 1u
+#define VDPU981_SEGMENT_TEMPORAL_UPDATE_SHIFT 2u
+#define VDPU981_SEGMENT_TEMPORAL_UPDATE_WIDTH 1u
+#define VDPU981_LOSSLESS_SHIFT   9u
+#define VDPU981_LOSSLESS_WIDTH   1u
+#define VDPU981_QP_DELTA_CHROMA_AC_SHIFT 11u
+#define VDPU981_QP_DELTA_CHROMA_AC_WIDTH 7u
+#define VDPU981_QP_DELTA_CHROMA_DC_SHIFT 18u
+#define VDPU981_QP_DELTA_CHROMA_DC_WIDTH 7u
+#define VDPU981_QP_DELTA_LUMA_DC_SHIFT 25u
+#define VDPU981_QP_DELTA_LUMA_DC_WIDTH 7u
+
+#define VDPU981_REG_QM_LEVEL_Y   VDPU981_REG(47)
+#define VDPU981_QM_LEVEL_Y_SHIFT 27u
+#define VDPU981_QM_LEVEL_Y_WIDTH 4u
+
+#define VDPU981_REG_QM_LEVEL_U   VDPU981_REG(48)
+#define VDPU981_QM_LEVEL_U_SHIFT 27u
+#define VDPU981_QM_LEVEL_U_WIDTH 4u
+
+#define VDPU981_REG_QM_LEVEL_V   VDPU981_REG(49)
+#define VDPU981_QM_LEVEL_V_SHIFT 14u
+#define VDPU981_QM_LEVEL_V_WIDTH 4u
+
+#define VDPU981_REG_QP_DELTA_V_DC VDPU981_REG(28)
+#define VDPU981_QP_DELTA_V_DC_SHIFT 25u
+#define VDPU981_QP_DELTA_V_DC_WIDTH 7u
+
+#define VDPU981_REG_QP_DELTA_V_AC VDPU981_REG(29)
+#define VDPU981_QP_DELTA_V_AC_SHIFT 25u
+#define VDPU981_QP_DELTA_V_AC_WIDTH 7u
+
+/*
+ * 分段：八个段的参数。段 0～3 在寄存器 14～17，段 4、5 在 18、19 的上半，
+ * 段 6、7 在 31、32 的上半；每段的滤波级差值 1～3 在寄存器 20～27。当前帧最后
+ * 使用的段号在寄存器 9 的 bit17～19。
+ *
+ * | 段 | 参数寄存器 | 偏移 | 差值寄存器 | 偏移 |
+ * |---|---|---|---|---|
+ * | 0 | 14 | 0x038 | 20 | 0x050 |
+ * | 1 | 15 | 0x03C | 21 | 0x054 |
+ * | 2 | 16 | 0x040 | 22 | 0x058 |
+ * | 3 | 17 | 0x044 | 23 | 0x05C |
+ * | 4 | 18 | 0x048 | 24 | 0x060 |
+ * | 5 | 19 | 0x04C | 25 | 0x064 |
+ * | 6 | 31 | 0x07C | 26 | 0x068 |
+ * | 7 | 32 | 0x080 | 27 | 0x06C |
+ */
+#define VDPU981_SEG_PARAM_REG(seg) \
+   (((seg) < 4u) ? VDPU981_REG(14u + (seg)) : \
+    ((seg) < 6u ? VDPU981_REG(18u + ((seg) - 4u)) : \
+     VDPU981_REG(31u + ((seg) - 6u))))
+
+#define VDPU981_SEG_DELTA_REG(seg) (VDPU981_REG(20) + (uint32_t)(seg) * 4u)
+
+#define VDPU981_SEG_QUANT_SHIFT  0u
+#define VDPU981_SEG_QUANT_WIDTH  8u
+#define VDPU981_SEG_LF_LEVEL_SHIFT 8u
+#define VDPU981_SEG_LF_LEVEL_WIDTH 6u
+#define VDPU981_SEG_SKIP_SHIFT   14u
+#define VDPU981_SEG_SKIP_WIDTH   1u
+#define VDPU981_SEG_REF_FRAME_SHIFT 15u
+#define VDPU981_SEG_REF_FRAME_WIDTH 4u
+#define VDPU981_SEG_LF_DELTA0_SHIFT 19u
+#define VDPU981_SEG_LF_DELTA0_WIDTH 7u
+#define VDPU981_SEG_LF_DELTA1_SHIFT 0u
+#define VDPU981_SEG_LF_DELTA1_WIDTH 7u
+#define VDPU981_SEG_LF_DELTA2_SHIFT 7u
+#define VDPU981_SEG_LF_DELTA2_WIDTH 7u
+#define VDPU981_SEG_LF_DELTA3_SHIFT 14u
+#define VDPU981_SEG_LF_DELTA3_WIDTH 7u
+#define VDPU981_SEG_GLOBAL_MV_SHIFT 21u
+#define VDPU981_SEG_GLOBAL_MV_WIDTH 1u
+
+#define VDPU981_REG_LAST_ACTIVE_SEG VDPU981_REG(9)
+#define VDPU981_LAST_ACTIVE_SEG_SHIFT 17u
+#define VDPU981_LAST_ACTIVE_SEG_WIDTH 3u
+
+/*
+ * 环路滤波。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 14～17 | 0x038～0x044 | 四个滤波的基准级：亮度竖直、亮度水平、U、V |
+ * | 30 | 0x078 | 参考 4、5 的调整、两个模式调整与锐度 |
+ * | 59 | 0x0EC | 参考 0～3 的调整 |
+ * | 49 | 0x0C4 | 参考 6、7 的调整，与量化矩阵级 V 同寄存器 |
+ */
+#define VDPU981_SEG14_LF_LEVEL_Y_VERT_SHIFT 26u
+#define VDPU981_SEG14_LF_LEVEL_Y_VERT_WIDTH 6u
+#define VDPU981_SEG15_LF_LEVEL_Y_HORZ_SHIFT 26u
+#define VDPU981_SEG15_LF_LEVEL_Y_HORZ_WIDTH 6u
+#define VDPU981_SEG16_LF_LEVEL_U_SHIFT 26u
+#define VDPU981_SEG16_LF_LEVEL_U_WIDTH 6u
+#define VDPU981_SEG17_LF_LEVEL_V_SHIFT 26u
+#define VDPU981_SEG17_LF_LEVEL_V_WIDTH 6u
+
+#define VDPU981_REG_LF_ADJ       VDPU981_REG(30)
+#define VDPU981_LF_REF_ADJ_5_SHIFT 0u
+#define VDPU981_LF_REF_ADJ_5_WIDTH 7u
+#define VDPU981_LF_REF_ADJ_4_SHIFT 7u
+#define VDPU981_LF_REF_ADJ_4_WIDTH 7u
+#define VDPU981_LF_MODE_ADJ_1_SHIFT 14u
+#define VDPU981_LF_MODE_ADJ_1_WIDTH 7u
+#define VDPU981_LF_MODE_ADJ_0_SHIFT 21u
+#define VDPU981_LF_MODE_ADJ_0_WIDTH 7u
+#define VDPU981_LF_SHARPNESS_SHIFT 28u
+#define VDPU981_LF_SHARPNESS_WIDTH 3u
+
+#define VDPU981_REG_LF_ADJ_REF0123 VDPU981_REG(59)
+#define VDPU981_LF_REF_ADJ_3_SHIFT 0u
+#define VDPU981_LF_REF_ADJ_3_WIDTH 7u
+#define VDPU981_LF_REF_ADJ_2_SHIFT 7u
+#define VDPU981_LF_REF_ADJ_2_WIDTH 7u
+#define VDPU981_LF_REF_ADJ_1_SHIFT 14u
+#define VDPU981_LF_REF_ADJ_1_WIDTH 7u
+#define VDPU981_LF_REF_ADJ_0_SHIFT 21u
+#define VDPU981_LF_REF_ADJ_0_WIDTH 7u
+
+#define VDPU981_LF_REF_ADJ_6_SHIFT 0u
+#define VDPU981_LF_REF_ADJ_6_WIDTH 7u
+#define VDPU981_LF_REF_ADJ_7_SHIFT 7u
+#define VDPU981_LF_REF_ADJ_7_WIDTH 7u
+
+/*
+ * CDEF 与胶片颗粒。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 7 | 0x01C | CDEF 的阻尼与强度组数、颗粒的开关与随机种子（差分量化的两位在
+ * 前半） |
+ * | 28、29 | 0x070、0x074 | 色度 Cb、Cr 的偏移与两个乘数（色度交流差值在上半） |
+ *
+ * 寄存器 7 的颗粒字段：三个平面的点数标志各一位，表示该平面的缩放点数为 0（标志
+ * 为 0）还是不为 0（标志为 1）；随机种子 16 位；黑白颗粒一位。
+ */
+#define VDPU981_REG_CDEF_GRAIN   VDPU981_REG(7)
+#define VDPU981_CDEF_DAMPING_SHIFT 3u
+#define VDPU981_CDEF_DAMPING_WIDTH 2u
+#define VDPU981_CDEF_BITS_SHIFT  5u
+#define VDPU981_CDEF_BITS_WIDTH  2u
+#define VDPU981_GRAIN_APPLY_SHIFT 7u
+#define VDPU981_GRAIN_APPLY_WIDTH 1u
+#define VDPU981_GRAIN_Y_POINTS_SHIFT 8u
+#define VDPU981_GRAIN_Y_POINTS_WIDTH 1u
+#define VDPU981_GRAIN_CB_POINTS_SHIFT 9u
+#define VDPU981_GRAIN_CB_POINTS_WIDTH 1u
+#define VDPU981_GRAIN_CR_POINTS_SHIFT 10u
+#define VDPU981_GRAIN_CR_POINTS_WIDTH 1u
+#define VDPU981_GRAIN_OVERLAP_SHIFT 11u
+#define VDPU981_GRAIN_OVERLAP_WIDTH 1u
+#define VDPU981_GRAIN_CLIP_SHIFT 12u
+#define VDPU981_GRAIN_CLIP_WIDTH 1u
+#define VDPU981_GRAIN_SCALING_FROM_LUMA_SHIFT 13u
+#define VDPU981_GRAIN_SCALING_FROM_LUMA_WIDTH 1u
+#define VDPU981_GRAIN_SEED_SHIFT 14u
+#define VDPU981_GRAIN_SEED_WIDTH 16u
+#define VDPU981_GRAIN_BLACK_WHITE_SHIFT 30u
+#define VDPU981_GRAIN_BLACK_WHITE_WIDTH 1u
+
+#define VDPU981_REG_GRAIN_CB    VDPU981_REG(28)
+#define VDPU981_GRAIN_CB_OFFSET_SHIFT 0u
+#define VDPU981_GRAIN_CB_OFFSET_WIDTH 9u
+#define VDPU981_GRAIN_CB_LUMA_MULT_SHIFT 9u
+#define VDPU981_GRAIN_CB_LUMA_MULT_WIDTH 8u
+#define VDPU981_GRAIN_CB_MULT_SHIFT 17u
+#define VDPU981_GRAIN_CB_MULT_WIDTH 8u
+
+#define VDPU981_REG_GRAIN_CR    VDPU981_REG(29)
+#define VDPU981_GRAIN_CR_OFFSET_SHIFT 0u
+#define VDPU981_GRAIN_CR_OFFSET_WIDTH 9u
+#define VDPU981_GRAIN_CR_LUMA_MULT_SHIFT 9u
+#define VDPU981_GRAIN_CR_LUMA_MULT_WIDTH 8u
+#define VDPU981_GRAIN_CR_MULT_SHIFT 17u
+#define VDPU981_GRAIN_CR_MULT_WIDTH 8u
+
+/*
+ * 位深、超分辨率与缩放。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 8 | 0x020 | 颗粒缩放时的移位数、超分辨率放大后的宽度（位深在前半） |
+ * | 9 | 0x024 | 参考 4～6 的符号、三组运动投影的参考类型、缩放分母、上下文更新
+ * 的 tile 号（最后使用的段号在前半） |
+ * | 51 | 0x0CC | 亮度的超分辨率步长、色度的超分辨率步长 |
+ * | 52 | 0x0D0 | 亮度与色度的初始子像素位置 |
+ * | 298 | 0x4A8 | 亮度与色度的反向步长（除法用） |
+ *
+ * 步长与初始位置各 14 位，单位是 1/16384 子像素（14 位的定点）；反向步长各 16
+ * 位。三个字段两两成对，低半是色度、高半是亮度。
+ */
+#define VDPU981_REG_SCALING      VDPU981_REG(8)
+#define VDPU981_SCALING_SHIFT_SHIFT 0u
+#define VDPU981_SCALING_SHIFT_WIDTH 4u
+#define VDPU981_SUPERRES_WIDTH_SHIFT 17u
+#define VDPU981_SUPERRES_WIDTH_WIDTH 15u
+
+#define VDPU981_REG_FRAME_REFS   VDPU981_REG(9)
+#define VDPU981_SIGN_BIAS_REF4_SHIFT 2u
+#define VDPU981_SIGN_BIAS_REF4_WIDTH 1u
+#define VDPU981_SIGN_BIAS_REF5_SHIFT 3u
+#define VDPU981_SIGN_BIAS_REF5_WIDTH 1u
+#define VDPU981_SIGN_BIAS_REF6_SHIFT 4u
+#define VDPU981_SIGN_BIAS_REF6_WIDTH 1u
+#define VDPU981_MF1_KIND_SHIFT   5u
+#define VDPU981_MF1_KIND_WIDTH   3u
+#define VDPU981_MF2_KIND_SHIFT   8u
+#define VDPU981_MF2_KIND_WIDTH   3u
+#define VDPU981_MF3_KIND_SHIFT   11u
+#define VDPU981_MF3_KIND_WIDTH   3u
+#define VDPU981_SCALE_DENOM_MINUS9_SHIFT 14u
+#define VDPU981_SCALE_DENOM_MINUS9_WIDTH 3u
+#define VDPU981_CONTEXT_TILE_SHIFT 20u
+#define VDPU981_CONTEXT_TILE_WIDTH 12u
+
+#define VDPU981_REG_SR_STEP      VDPU981_REG(51)
+#define VDPU981_SR_CHROMA_STEP_SHIFT 0u
+#define VDPU981_SR_CHROMA_STEP_WIDTH 14u
+#define VDPU981_SR_LUMA_STEP_SHIFT 14u
+#define VDPU981_SR_LUMA_STEP_WIDTH 14u
+
+#define VDPU981_REG_SR_INIT      VDPU981_REG(52)
+#define VDPU981_SR_CHROMA_INIT_SHIFT 0u
+#define VDPU981_SR_CHROMA_INIT_WIDTH 14u
+#define VDPU981_SR_LUMA_INIT_SHIFT 14u
+#define VDPU981_SR_LUMA_INIT_WIDTH 14u
+
+#define VDPU981_REG_SR_STEP_INV  VDPU981_REG(298)
+#define VDPU981_SR_CHROMA_STEP_INV_SHIFT 0u
+#define VDPU981_SR_CHROMA_STEP_INV_WIDTH 16u
+#define VDPU981_SR_LUMA_STEP_INV_SHIFT 16u
+#define VDPU981_SR_LUMA_STEP_INV_WIDTH 16u
+
+/*
+ * CDEF 的强度。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 53 | 0x0D4 | 亮度与色度的次级强度，每组 2 位，四组共 8 位 |
+ * | 263 | 0x41C | 亮度的主强度，每组 4 位，四组共 16 位 |
+ * | 264 | 0x420 | 色度的主强度，排法同亮度 |
+ *
+ * 主强度的寄存器是整个 32 位字：组 i 占 bit 4i～4i+3。次级强度每组 2 位，值 3
+ * 表示规范里的 4（次级强度最大到 4，两位放不下）。
+ */
+#define VDPU981_REG_CDEF_SEC     VDPU981_REG(53)
+#define VDPU981_CDEF_CHROMA_SEC_SHIFT 0u
+#define VDPU981_CDEF_CHROMA_SEC_WIDTH 16u
+#define VDPU981_CDEF_LUMA_SEC_SHIFT 16u
+#define VDPU981_CDEF_LUMA_SEC_WIDTH 16u
+
+#define VDPU981_REG_CDEF_LUMA_PRI VDPU981_REG(263)
+#define VDPU981_CDEF_LUMA_PRI_SHIFT 0u
+#define VDPU981_CDEF_LUMA_PRI_WIDTH 32u
+
+#define VDPU981_REG_CDEF_CHROMA_PRI VDPU981_REG(264)
+#define VDPU981_CDEF_CHROMA_PRI_SHIFT 0u
+#define VDPU981_CDEF_CHROMA_PRI_WIDTH 32u
+
+/*
+ * 环路恢复（LR）的方式与单位。
+ *
+ * 寄存器 18、19 的 bit26～31 与段 4、5 的参数同寄存器：三个平面各 2 位，按亮度、
+ * U、V 的次序。方式按规范的 FrameRestorationType：0 不用（NONE）、1 维纳
+ * （WIENER）、2 自导向（SGRPROJ）、3 可切换（SWITCHABLE）。单位是恢复单位边长的
+ * log2 减 5：0、1、2、3 对应 32、64、128、256 像素（主线亮度写 1 + lr_unit_shift、
+ * 色度写 1 + lr_unit_shift − lr_uv_shift，三个平面都不用恢复时都写 3）。
+ */
+#define VDPU981_REG_LR_KIND      VDPU981_REG(18)
+#define VDPU981_LR_KIND_SHIFT    26u
+#define VDPU981_LR_KIND_WIDTH    6u
+
+#define VDPU981_REG_LR_UNIT      VDPU981_REG(19)
+#define VDPU981_LR_UNIT_SHIFT    26u
+#define VDPU981_LR_UNIT_WIDTH    6u
+
+/*
+ * 参考帧的尺寸与缩放。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 33～35 | 0x084～0x08C | 参考 0～2 的高与宽 |
+ * | 43～46 | 0x0AC～0x0B8 | 参考 3～6 的高与宽 |
+ * | 36～42 | 0x090～0x0A8 | 参考 0～6 的竖直与水平缩放 |
+ *
+ * 一个寄存器装两个 16 位字段，高在低半、宽在高半；缩放同理，竖直在低半、水平在
+ * 高半。缩放值按 1/16384 为 1。
+ */
+#define VDPU981_REF_DIM_REG(ref) \
+   (((ref) < 3u) ? VDPU981_REG(33u + (uint32_t)(ref)) : \
+    VDPU981_REG(43u + (uint32_t)(ref) - 3u))
+#define VDPU981_REF_HEIGHT_SHIFT 0u
+#define VDPU981_REF_HEIGHT_WIDTH 16u
+#define VDPU981_REF_WIDTH_SHIFT  16u
+#define VDPU981_REF_WIDTH_WIDTH  16u
+
+#define VDPU981_REF_SCALE_REG(ref) VDPU981_REG(36u + (uint32_t)(ref))
+#define VDPU981_REF_VER_SCALE_SHIFT 0u
+#define VDPU981_REF_VER_SCALE_WIDTH 16u
+#define VDPU981_REF_HOR_SCALE_SHIFT 16u
+#define VDPU981_REF_HOR_SCALE_WIDTH 16u
+
+/*
+ * 参考的符号与复合预测。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 13 | 0x034 | 复合预测的两个可变参考（与分段同寄存器） |
+ * | 59 | 0x0EC | 参考 0～3 的符号（滤波调整在上半） |
+ *
+ * 参考 4～6 的符号在寄存器 9 的低半，见上。复合预测的方式由寄存器 11 的两位给出；
+ * 寄存器 13 的两个参考字段与寄存器 12 的固定参考字段在主线与 MPP 的 AV1 路径上都
+ * 写 0，本库按 0 写这两组。同用途的字段只在 VP9 上取非 0 值，那是 G2 的寄存器布局
+ * （主线 hantro_g2_regs.h 的 vp9_comp_pred_var_ref0/1，各 2 位），不适用于本格式。
+ */
+#define VDPU981_REG_COMP_VAR     VDPU981_REG(13)
+#define VDPU981_COMP_VAR_REF0_SHIFT 3u
+#define VDPU981_COMP_VAR_REF0_WIDTH 3u
+#define VDPU981_COMP_VAR_REF1_SHIFT 6u
+#define VDPU981_COMP_VAR_REF1_WIDTH 3u
+
+#define VDPU981_REG_SIGN_BIAS_LO VDPU981_REG(59)
+#define VDPU981_SIGN_BIAS_REF0_SHIFT 28u
+#define VDPU981_SIGN_BIAS_REF0_WIDTH 1u
+#define VDPU981_SIGN_BIAS_REF1_SHIFT 29u
+#define VDPU981_SIGN_BIAS_REF1_WIDTH 1u
+#define VDPU981_SIGN_BIAS_REF2_SHIFT 30u
+#define VDPU981_SIGN_BIAS_REF2_WIDTH 1u
+#define VDPU981_SIGN_BIAS_REF3_SHIFT 31u
+#define VDPU981_SIGN_BIAS_REF3_WIDTH 1u
+
+/*
+ * 运动矢量投影与全局运动的方式。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 11 | 0x02C | 四个参考的投影开关、tile 的多核字段（编码方式在前半） |
+ * | 20～26 | 0x050～0x068 | 投影 1 的七个偏移：last、last2、last3、golden、bwdref、
+ * 交替参考 2、交替参考（段差值在下半） |
+ * | 27 | 0x06C | 投影 2 的 last 偏移（段 7 的差值在下半） |
+ * | 47、48 | 0x0BC、0x0C0 | 投影 2 的其余六个偏移，寄存器 47 是 last2、last3、
+ * golden，48 是 bwdref、交替参考 2、交替参考（量化矩阵级在上半） |
+ * | 184～188 | 0x2E0～0x2F0 | 参考 0～4 的投影 3 偏移与全局运动方式 |
+ * | 257 | 0x404 | 参考 5 的投影 3 偏移与全局运动方式 |
+ * | 262 | 0x418 | 参考 6 的投影 3 偏移与全局运动方式 |
+ *
+ * 七个参考依次是 last、last2、last3、golden、bwdref、交替参考 2、交替参考，与
+ * 规范的同名参考对应。寄存器 184～188 与 257、262 的 bit0～8 是参考帧到当前帧的
+ * 反向距离（CUR_ROFFSET，主线写 av1_cur_*_roffset），bit9～17 是当前帧到参考帧的
+ * 距离（CUR_OFFSET，主线写 av1_cur_*_offset），两者都是 9 位；bit18～26 是投影 3
+ * 的偏移，bit27～28 是全局运动的方式（0 是恒等、1 是平移、2 是旋转缩放、3 是
+ * 仿射）。
+ */
+#define VDPU981_REG_MV_MODE      VDPU981_REG(11)
+#define VDPU981_TEMPORAL_REF0_SHIFT 3u
+#define VDPU981_TEMPORAL_REF0_WIDTH 1u
+#define VDPU981_TEMPORAL_REF1_SHIFT 2u
+#define VDPU981_TEMPORAL_REF1_WIDTH 1u
+#define VDPU981_TEMPORAL_REF2_SHIFT 1u
+#define VDPU981_TEMPORAL_REF2_WIDTH 1u
+#define VDPU981_TEMPORAL_REF3_SHIFT 0u
+#define VDPU981_TEMPORAL_REF3_WIDTH 1u
+
+/* 投影 1 的七个偏移在寄存器 20～26，按 last、last2、last3、golden、bwdref、
+ * 交替参考 2、交替参考的次序各占一个寄存器；投影 2 的 last 在 27，其余六个在
+ * 47、48。寄存器 20～27 的低 22 位是段 0～7 的滤波级差值，47、48 的高 4 位
+ * （bit27～30）是量化矩阵级。 */
+#define VDPU981_REG_MF1_LAST    VDPU981_REG(20)
+#define VDPU981_REG_MF2_LAST    VDPU981_REG(27)
+#define VDPU981_REG_MF2_LAST2   VDPU981_REG(47)
+#define VDPU981_REG_MF2_BWDREF  VDPU981_REG(48)
+
+#define VDPU981_MF1_OFFSET_SHIFT 22u
+#define VDPU981_MF1_OFFSET_WIDTH 9u
+
+#define VDPU981_MF2_LAST_SHIFT   22u
+#define VDPU981_MF2_LAST_WIDTH   9u
+#define VDPU981_MF2_LAST2_SHIFT  0u
+#define VDPU981_MF2_LAST2_WIDTH  9u
+#define VDPU981_MF2_LAST3_SHIFT  9u
+#define VDPU981_MF2_LAST3_WIDTH  9u
+#define VDPU981_MF2_GOLDEN_SHIFT 18u
+#define VDPU981_MF2_GOLDEN_WIDTH 9u
+#define VDPU981_MF2_BWDREF_SHIFT 0u
+#define VDPU981_MF2_BWDREF_WIDTH 9u
+#define VDPU981_MF2_ALTREF2_SHIFT 9u
+#define VDPU981_MF2_ALTREF2_WIDTH 9u
+#define VDPU981_MF2_ALTREF_SHIFT 18u
+#define VDPU981_MF2_ALTREF_WIDTH 9u
+
+#define VDPU981_REG_MV_LAST      VDPU981_REG(184)
+#define VDPU981_REG_MV_LAST2     VDPU981_REG(185)
+#define VDPU981_REG_MV_LAST3     VDPU981_REG(186)
+#define VDPU981_REG_MV_GOLDEN    VDPU981_REG(187)
+#define VDPU981_REG_MV_BWDREF    VDPU981_REG(188)
+#define VDPU981_REG_MV_ALTREF2   VDPU981_REG(257)
+#define VDPU981_REG_MV_ALTREF    VDPU981_REG(262)
+
+#define VDPU981_CUR_ROFFSET_SHIFT 0u
+#define VDPU981_CUR_ROFFSET_WIDTH 9u
+#define VDPU981_CUR_OFFSET_SHIFT 9u
+#define VDPU981_CUR_OFFSET_WIDTH 9u
+#define VDPU981_MF3_OFFSET_SHIFT 18u
+#define VDPU981_MF3_OFFSET_WIDTH 9u
+#define VDPU981_GM_MODE_SHIFT    27u
+#define VDPU981_GM_MODE_WIDTH    2u
+
+/*
+ * tile。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 10 | 0x028 | transpose、开关、full-width、行数、列数、起点 |
+ * | 11 | 0x02C | 上下文更新的期望、列号、超块偏移、tile 大小的位数 |
+ * | 12 | 0x030 | 单个 tile 的宽度（多核） |
+ * | 258 | 0x408 | 码流缓冲的长度 |
+ * | 259 | 0x40C | 码流起点在缓冲里的偏移 |
+ *
+ * 行数与列数是 tile 的个数，7 位，直接写 tile 控制项的项数、不减 1；单个 tile 的
+ * 宽度同样是 7 位，以超块计，多核用。上下文更新的 tile 号在寄存器 9，按转置后的
+ * 下标。码流长度与起点的两个寄存器是普通值，不是地址。
+ */
+#define VDPU981_REG_TILE         VDPU981_REG(10)
+#define VDPU981_TILE_TRANSPOSE_SHIFT 0u
+#define VDPU981_TILE_TRANSPOSE_WIDTH 1u
+#define VDPU981_TILE_ENABLE_SHIFT 1u
+#define VDPU981_TILE_ENABLE_WIDTH 1u
+#define VDPU981_TILE_FULL_WIDTH_SHIFT 2u
+#define VDPU981_TILE_FULL_WIDTH_WIDTH 8u
+#define VDPU981_TILE_ROWS_SHIFT  10u
+#define VDPU981_TILE_ROWS_WIDTH  7u
+#define VDPU981_TILE_COLS_SHIFT  17u
+#define VDPU981_TILE_COLS_WIDTH  7u
+#define VDPU981_TILE_START_X_SHIFT 24u
+#define VDPU981_TILE_START_X_WIDTH 8u
+
+#define VDPU981_TILE_WIDTH_SHIFT 19u
+#define VDPU981_TILE_WIDTH_WIDTH 7u
+
+#define VDPU981_CONTEXT_UPDATE_SHIFT 11u
+#define VDPU981_CONTEXT_UPDATE_WIDTH 1u
+#define VDPU981_TILE_SB_OFFSET_SHIFT 12u
+#define VDPU981_TILE_SB_OFFSET_WIDTH 7u
+#define VDPU981_TILE_COL_SHIFT   19u
+#define VDPU981_TILE_COL_WIDTH   7u
+#define VDPU981_TILE_SIZE_MAG_SHIFT 30u
+#define VDPU981_TILE_SIZE_MAG_WIDTH 2u
+
+#define VDPU981_REG_STREAM_BUF_LEN VDPU981_REG(258)
+#define VDPU981_STREAM_BUF_LEN_SHIFT 0u
+#define VDPU981_STREAM_BUF_LEN_WIDTH 32u
+
+#define VDPU981_REG_STREAM_START VDPU981_REG(259)
+#define VDPU981_STREAM_START_SHIFT 0u
+#define VDPU981_STREAM_START_WIDTH 32u
+
+/*
+ * 后处理器。
+ *
+ * | 寄存器 | 偏移 | 内容 |
+ * |---|---|---|
+ * | 260 | 0x410 | 后处理器的总开关、上下变换、裁剪与混合、P010 格式 |
+ * | 320 | 0x500 | 输出开关、场序、状态、输入块大小、P010 与 RGB 格式 |
+ * | 322 | 0x508 | 水平缩放比、输出与输入的格式、两个缩放方式 |
+ * | 329 | 0x524 | 输出行距（亮度与色度） |
+ * | 331 | 0x52C | 输入的高与宽 |
+ * | 332 | 0x530 | 输出的高与宽 |
+ * | 394 | 0x628 | 两个后处理器的横向与纵向重复次数 |
+ *
+ * 输出格式字段（寄存器 322 的 bit18～22）取 1 是 P010、3 是 NV12；输入的格式
+ * （bit27～31）对 4×4 分块的参考表面取 0。行距在寄存器 329，亮度在高半、色度在
+ * 低半，单位是字节。寄存器 331 与 332 的输入、输出尺寸与 394 的重复次数由后处理
+ * 器那一层给出：输入写宽高的一半（向上取整）、输出写输入的两倍，重复次数写 1。
+ */
+#define VDPU981_REG_PP_CTRL      VDPU981_REG(260)
+#define VDPU981_PP_ENABLE_SHIFT  31u
+#define VDPU981_PP_ENABLE_WIDTH  1u
+#define VDPU981_PP_DOWN_LEVEL_SHIFT 29u
+#define VDPU981_PP_DOWN_LEVEL_WIDTH 2u
+#define VDPU981_PP_UP_LEVEL_SHIFT 28u
+#define VDPU981_PP_UP_LEVEL_WIDTH 1u
+#define VDPU981_PP_CROP_SHIFT    27u
+#define VDPU981_PP_CROP_WIDTH    1u
+#define VDPU981_PP_FORMAT_CUSTOM1_SHIFT 26u
+#define VDPU981_PP_FORMAT_CUSTOM1_WIDTH 1u
+#define VDPU981_PP_FORMAT_P010_SHIFT 25u
+#define VDPU981_PP_FORMAT_P010_WIDTH 1u
+#define VDPU981_PP_ABLEND_CROP_SHIFT 24u
+#define VDPU981_PP_ABLEND_CROP_WIDTH 1u
+#define VDPU981_PP_DITHER_SHIFT  23u
+#define VDPU981_PP_DITHER_WIDTH  1u
+#define VDPU981_PP_BLEND_SHIFT   21u
+#define VDPU981_PP_BLEND_WIDTH   1u
+
+#define VDPU981_REG_PP_OUT       VDPU981_REG(320)
+#define VDPU981_PP_OUT_ENABLE_SHIFT 0u
+#define VDPU981_PP_OUT_ENABLE_WIDTH 1u
+#define VDPU981_PP_CR_FIRST_SHIFT 1u
+#define VDPU981_PP_CR_FIRST_WIDTH 1u
+#define VDPU981_PP_OUT_MODE_SHIFT 2u
+#define VDPU981_PP_OUT_MODE_WIDTH 1u
+#define VDPU981_PP_OUT_TILE_SHIFT 3u
+#define VDPU981_PP_OUT_TILE_WIDTH 1u
+#define VDPU981_PP_STATUS_SHIFT  4u
+#define VDPU981_PP_STATUS_WIDTH  4u
+#define VDPU981_PP_IN_BLK_SHIFT  8u
+#define VDPU981_PP_IN_BLK_WIDTH  3u
+#define VDPU981_PP_OUT_P010_SHIFT 11u
+#define VDPU981_PP_OUT_P010_WIDTH 2u
+#define VDPU981_PP_OUT_RGB_SHIFT 13u
+#define VDPU981_PP_OUT_RGB_WIDTH 5u
+#define VDPU981_PP_RGB_MAX_SHIFT 18u
+#define VDPU981_PP_RGB_MAX_WIDTH 12u
+#define VDPU981_PP_RGB_PLANAR_SHIFT 30u
+#define VDPU981_PP_RGB_PLANAR_WIDTH 1u
+
+#define VDPU981_REG_PP_FORMAT    VDPU981_REG(322)
+#define VDPU981_PP_HRATIO_SHIFT  0u
+#define VDPU981_PP_HRATIO_WIDTH  18u
+#define VDPU981_PP_OUT_FORMAT_SHIFT 18u
+#define VDPU981_PP_OUT_FORMAT_WIDTH 5u
+#define VDPU981_PP_VER_SCALE_MODE_SHIFT 23u
+#define VDPU981_PP_VER_SCALE_MODE_WIDTH 2u
+#define VDPU981_PP_HOR_SCALE_MODE_SHIFT 25u
+#define VDPU981_PP_HOR_SCALE_MODE_WIDTH 2u
+#define VDPU981_PP_IN_FORMAT_SHIFT 27u
+#define VDPU981_PP_IN_FORMAT_WIDTH 5u
+
+#define VDPU981_REG_PP_STRIDE    VDPU981_REG(329)
+#define VDPU981_PP_C_STRIDE_SHIFT 0u
+#define VDPU981_PP_C_STRIDE_WIDTH 16u
+#define VDPU981_PP_Y_STRIDE_SHIFT 16u
+#define VDPU981_PP_Y_STRIDE_WIDTH 16u
+
+#define VDPU981_REG_PP_IN_DIM    VDPU981_REG(331)
+#define VDPU981_PP_IN_HEIGHT_SHIFT 0u
+#define VDPU981_PP_IN_HEIGHT_WIDTH 16u
+#define VDPU981_PP_IN_WIDTH_SHIFT 16u
+#define VDPU981_PP_IN_WIDTH_WIDTH 16u
+
+#define VDPU981_REG_PP_OUT_DIM   VDPU981_REG(332)
+#define VDPU981_PP_OUT_HEIGHT_SHIFT 0u
+#define VDPU981_PP_OUT_HEIGHT_WIDTH 16u
+#define VDPU981_PP_OUT_WIDTH_SHIFT 16u
+#define VDPU981_PP_OUT_WIDTH_WIDTH 16u
+
+#define VDPU981_REG_PP_DUP       VDPU981_REG(394)
+#define VDPU981_PP1_DUP_VER_SHIFT 0u
+#define VDPU981_PP1_DUP_VER_WIDTH 8u
+#define VDPU981_PP1_DUP_HOR_SHIFT 8u
+#define VDPU981_PP1_DUP_HOR_WIDTH 8u
+#define VDPU981_PP0_DUP_VER_SHIFT 16u
+#define VDPU981_PP0_DUP_VER_WIDTH 8u
+#define VDPU981_PP0_DUP_HOR_SHIFT 24u
+#define VDPU981_PP0_DUP_HOR_WIDTH 8u
+
+/*
+ * 后处理器的自适应滤波（APF）。
+ *
+ * 寄存器 55（0x0DC）的阈值 16 位；bit30 是单 PU 方式，bit31 是关闭。主线与 MPP
+ * 在 AV1 上只写两个字段：关闭位写 0，阈值写 8；单 PU 位不写，保持复位值 0。
+ */
+#define VDPU981_REG_APF          VDPU981_REG(55)
+#define VDPU981_APF_THRESHOLD_SHIFT 0u
+#define VDPU981_APF_THRESHOLD_WIDTH 16u
+#define VDPU981_APF_SINGLE_SHIFT 30u
+#define VDPU981_APF_SINGLE_WIDTH 1u
+#define VDPU981_APF_OFF_SHIFT    31u
+#define VDPU981_APF_OFF_WIDTH    1u
+
+/*
+ * 硬件超时。
+ *
+ * 寄存器 318（0x4F8）是扩展超时、319（0x4FC）是普通超时；两者都是低 31 位周期数、
+ * bit31 表示覆盖硬件自算值。本库两个都写，并置两个覆盖位。
+ */
+#define VDPU981_REG_TIMEOUT_EXT  VDPU981_REG(318)
+#define VDPU981_TIMEOUT_EXT_CYCLES_SHIFT 0u
+#define VDPU981_TIMEOUT_EXT_CYCLES_WIDTH 31u
+#define VDPU981_TIMEOUT_EXT_OVERRIDE_SHIFT 31u
+#define VDPU981_TIMEOUT_EXT_OVERRIDE_WIDTH 1u
+
+#define VDPU981_REG_TIMEOUT      VDPU981_REG(319)
+#define VDPU981_TIMEOUT_CYCLES_SHIFT 0u
+#define VDPU981_TIMEOUT_CYCLES_WIDTH 31u
+#define VDPU981_TIMEOUT_OVERRIDE_SHIFT 31u
+#define VDPU981_TIMEOUT_OVERRIDE_WIDTH 1u
+
+/*
+ * 64 位地址寄存器：每组两个，一个放高 32 位、一个放低 32 位。
+ *
+ * 组 64～183 的偶数号放高半、奇数号放低半；后处理器的 325～328 相反，奇数号放高
+ * 半。内核在启动序列写全部高半为 0，本库只写低半，也只有低半在地址表里。
+ *
+ * | 内容 | 高半 | 低半 | 低半偏移 |
+ * |---|---|---|---|
+ * | 当前帧亮度 | 64 | 65 | 0x104 |
+ * | 参考 i 亮度（i 0～6） | 66 + 2i | 67 + 2i | 0x10C～0x13C |
+ * | 段图读 | 80 | 81 | 0x144 |
+ * | 全局运动 | 82 | 83 | 0x14C |
+ * | CDEF 列缓冲 | 84 | 85 | 0x154 |
+ * | CDEF 左列缓冲 | 86 | 87 | 0x15C |
+ * | 超分辨率列缓冲 | 88 | 89 | 0x164 |
+ * | 环路恢复列缓冲 | 90 | 91 | 0x16C |
+ * | 超分辨率左列缓冲 | 92 | 93 | 0x174 |
+ * | 颗粒缓冲 | 94 | 95 | 0x17C |
+ * | 环路恢复左列缓冲 | 96 | 97 | 0x184 |
+ * | 当前帧色度 | 98 | 99 | 0x18C |
+ * | 参考 i 色度（i 0～6） | 100 + 2i | 101 + 2i | 0x194～0x1C4 |
+ * | 左列竖直滤波 | 114 | 115 | 0x1CC |
+ * | 左列去块控制 | 116 | 117 | 0x1D4 |
+ * | 当前帧运动矢量 | 132 | 133 | 0x214 |
+ * | 参考 i 运动矢量（i 0～6） | 134 + 2i | 135 + 2i | 0x21C～0x24C |
+ * | tile 信息 | 166 | 167 | 0x29C |
+ * | 码流 | 168 | 169 | 0x2A4 |
+ * | CDF 输出表 | 170 | 171 | 0x2AC |
+ * | CDF 输入表 | 172 | 173 | 0x2B4 |
+ * | MC 同步（当前列） | 174 | 175 | 0x2BC |
+ * | MC 同步（左列） | 176 | 177 | 0x2C4 |
+ * | 去块数据列缓冲 | 178 | 179 | 0x2CC |
+ * | 去块控制列缓冲 | 182 | 183 | 0x2DC |
+ * | 后处理器输出亮度 | 325 | 326 | 0x518 |
+ * | 后处理器输出色度 | 327 | 328 | 0x520 |
+ */
+#define VDPU981_ADDR_CUR_LUMA_HI    VDPU981_REG(64)
+#define VDPU981_ADDR_CUR_LUMA_LO    VDPU981_REG(65)
+#define VDPU981_ADDR_REF_LUMA_HI(i) VDPU981_REG(66u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_REF_LUMA_LO(i) VDPU981_REG(67u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_SEG_MAP_HI     VDPU981_REG(80)
+#define VDPU981_ADDR_SEG_MAP_LO     VDPU981_REG(81)
+#define VDPU981_ADDR_GLOBAL_MODEL_HI VDPU981_REG(82)
+#define VDPU981_ADDR_GLOBAL_MODEL_LO VDPU981_REG(83)
+#define VDPU981_ADDR_CDEF_COL_HI    VDPU981_REG(84)
+#define VDPU981_ADDR_CDEF_COL_LO    VDPU981_REG(85)
+#define VDPU981_ADDR_CDEF_LEFT_HI   VDPU981_REG(86)
+#define VDPU981_ADDR_CDEF_LEFT_LO   VDPU981_REG(87)
+#define VDPU981_ADDR_SR_COL_HI      VDPU981_REG(88)
+#define VDPU981_ADDR_SR_COL_LO      VDPU981_REG(89)
+#define VDPU981_ADDR_LR_COL_HI      VDPU981_REG(90)
+#define VDPU981_ADDR_LR_COL_LO      VDPU981_REG(91)
+#define VDPU981_ADDR_SR_LEFT_HI     VDPU981_REG(92)
+#define VDPU981_ADDR_SR_LEFT_LO     VDPU981_REG(93)
+#define VDPU981_ADDR_GRAIN_HI       VDPU981_REG(94)
+#define VDPU981_ADDR_GRAIN_LO       VDPU981_REG(95)
+#define VDPU981_ADDR_LR_LEFT_HI     VDPU981_REG(96)
+#define VDPU981_ADDR_LR_LEFT_LO     VDPU981_REG(97)
+#define VDPU981_ADDR_CUR_CHROMA_HI  VDPU981_REG(98)
+#define VDPU981_ADDR_CUR_CHROMA_LO  VDPU981_REG(99)
+#define VDPU981_ADDR_REF_CHROMA_HI(i) VDPU981_REG(100u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_REF_CHROMA_LO(i) VDPU981_REG(101u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_LEFT_FILTER_HI VDPU981_REG(114)
+#define VDPU981_ADDR_LEFT_FILTER_LO VDPU981_REG(115)
+#define VDPU981_ADDR_LEFT_BSD_HI    VDPU981_REG(116)
+#define VDPU981_ADDR_LEFT_BSD_LO    VDPU981_REG(117)
+#define VDPU981_ADDR_CUR_MV_HI      VDPU981_REG(132)
+#define VDPU981_ADDR_CUR_MV_LO      VDPU981_REG(133)
+#define VDPU981_ADDR_REF_MV_HI(i)   VDPU981_REG(134u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_REF_MV_LO(i)   VDPU981_REG(135u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_TILE_INFO_HI   VDPU981_REG(166)
+#define VDPU981_ADDR_TILE_INFO_LO   VDPU981_REG(167)
+#define VDPU981_ADDR_STREAM_HI      VDPU981_REG(168)
+#define VDPU981_ADDR_STREAM_LO      VDPU981_REG(169)
+#define VDPU981_ADDR_CDF_OUT_HI     VDPU981_REG(170)
+#define VDPU981_ADDR_CDF_OUT_LO     VDPU981_REG(171)
+#define VDPU981_ADDR_CDF_IN_HI      VDPU981_REG(172)
+#define VDPU981_ADDR_CDF_IN_LO      VDPU981_REG(173)
+#define VDPU981_ADDR_MC_SYNC_CUR_HI VDPU981_REG(174)
+#define VDPU981_ADDR_MC_SYNC_CUR_LO VDPU981_REG(175)
+#define VDPU981_ADDR_MC_SYNC_LEFT_HI VDPU981_REG(176)
+#define VDPU981_ADDR_MC_SYNC_LEFT_LO VDPU981_REG(177)
+#define VDPU981_ADDR_DB_DATA_HI     VDPU981_REG(178)
+#define VDPU981_ADDR_DB_DATA_LO     VDPU981_REG(179)
+#define VDPU981_ADDR_DB_CTRL_HI     VDPU981_REG(182)
+#define VDPU981_ADDR_DB_CTRL_LO     VDPU981_REG(183)
+
+#define VDPU981_ADDR_PP_OUT_LUMA_HI VDPU981_REG(325)
+#define VDPU981_ADDR_PP_OUT_LUMA_LO VDPU981_REG(326)
+#define VDPU981_ADDR_PP_OUT_CHROMA_HI VDPU981_REG(327)
+#define VDPU981_ADDR_PP_OUT_CHROMA_LO VDPU981_REG(328)
+
+/*
+ * tile 输出的基址（组 189～204 与 223～238）。这两组是 tile 方式输出时每一列的
+ * 亮度、色度基址，各有当前帧与参考 0～6 共八对。本库不用 tile 方式输出：它们不在
+ * 内核的地址表里，条目写普通值 0，因此不按地址标志写。组 189～204 的奇数号是
+ * 高半，组 223～238 相同。
+ */
+#define VDPU981_ADDR_TILE_Y_HI      VDPU981_REG(189)
+#define VDPU981_ADDR_TILE_Y_LO      VDPU981_REG(190)
+#define VDPU981_ADDR_TILE_Y_REF_HI(i) VDPU981_REG(191u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_TILE_Y_REF_LO(i) VDPU981_REG(192u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_TILE_C_HI      VDPU981_REG(223)
+#define VDPU981_ADDR_TILE_C_LO      VDPU981_REG(224)
+#define VDPU981_ADDR_TILE_C_REF_HI(i) VDPU981_REG(225u + (uint32_t)(i) * 2u)
+#define VDPU981_ADDR_TILE_C_REF_LO(i) VDPU981_REG(226u + (uint32_t)(i) * 2u)
+
+#endif /* VDPU981_REGS_H */
