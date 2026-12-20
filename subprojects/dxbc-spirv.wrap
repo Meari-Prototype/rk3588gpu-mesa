@@ -1,0 +1,5 @@
+[wrap-git]
+directory = dxbc-spirv
+url = https://github.com/doitsujin/dxbc-spirv.git
+revision = 76236b827e95381aa1b37bccfb31642896c427f8
+depth = 1

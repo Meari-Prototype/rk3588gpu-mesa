@@ -446,23 +446,13 @@ static const char *remap_clc_opcode(enum OpenCLstd_Entrypoints opcode)
 }
 
 static struct vtn_type *
-get_vtn_type_for_glsl_type(struct vtn_builder *b, const struct glsl_type *type)
-{
-   struct vtn_type *ret = vtn_zalloc(b, struct vtn_type);
-   assert(glsl_type_is_vector_or_scalar(type));
-   ret->type = type;
-   ret->length = glsl_get_vector_elements(type);
-   ret->base_type = glsl_type_is_vector(type) ? vtn_base_type_vector : vtn_base_type_scalar;
-   return ret;
-}
-
-static struct vtn_type *
 get_pointer_type(struct vtn_builder *b, struct vtn_type *t, SpvStorageClass storage_class)
 {
    struct vtn_type *ret = vtn_zalloc(b, struct vtn_type);
    ret->type = nir_address_format_to_glsl_type(
             vtn_mode_to_address_format(
                b, vtn_storage_class_to_mode(b, storage_class, NULL, NULL)));
+   ret->length = glsl_get_vector_elements(ret->type);
    ret->base_type = vtn_base_type_pointer;
    ret->storage_class = storage_class;
    ret->pointed = t;
@@ -475,7 +465,7 @@ get_signed_type(struct vtn_builder *b, struct vtn_type *t)
    if (t->base_type == vtn_base_type_pointer) {
       return get_pointer_type(b, get_signed_type(b, t->pointed), t->storage_class);
    }
-   return get_vtn_type_for_glsl_type(
+   return vtn_type_from_glsl(
       b, glsl_vector_type(glsl_signed_base_type_of(glsl_get_base_type(t->type)),
                           glsl_get_vector_elements(t->type)));
 }
@@ -600,6 +590,276 @@ handle_clc_fn(struct vtn_builder *b, enum OpenCLstd_Entrypoints opcode,
    return ret_deref ? nir_load_deref(&b->nb, ret_deref) : NULL;
 }
 
+/*
+ * libclc（LLVM 20.1.8，spirv-mesa3d 目标）有几个函数不满足 OpenCL C 规范：
+ *
+ * - sinpi、cospi、tanpi 在结果为零时取错符号。规范第 7.5.1 节要求 sinpi(n)
+ *   取 x 的符号、cospi(n + 0.5) 为 +0、tanpi(n) 对偶数 n 取 x 的符号而对奇数
+ *   n 取反；libclc 按"整数部分的奇偶"翻转符号，整数（或半整数）输入的零号
+ *   正好相反。这里在 libclc 的结果为零时按规范重写符号。
+ * - erfc 在 x >= 1.25 用 exp(-z*z - 0.5625) * exp((z - x)(z + x) + R/S) / x，
+ *   z 只截掉低 12 位尾数（fdlibm 原式截 13 位），z*z - 0.5625 在 |x| 约 1.85
+ *   以上不能用 float 精确表示，舍入误差经 exp 放大：x 约 8 时达 60 多 ulp，
+ *   超过规范第 7.4 节的 16 ulp。这里对 32 位按 fdlibm 的截法重算这一段。
+ * - tgamma 用 exp(lgamma(|x|))：lgamma 在 |x| 较大时的绝对误差经 exp 放大成
+ *   几十 ulp；x = ±0 返回 +inf（规范要求 ±inf）；|x| 较大的负非整数在
+ *   Γ(|x|) 溢出后返回 +inf（规范要求带符号的 0）。这里对 16、32 位整个替换。
+ *
+ * 这些实现只在 OpenCL 内核里用到（OpenCL.std 扩展指令）。运算一律标
+ * nir_fp_exact：双 float 的余项（fma(a, b, -a*b) 或 Dekker 拆分）不能被
+ * 代数化简消掉。OpenCL 内核在 vtn 里按非结构化控制流生成，这里只能用
+ * bcsel 选值，不能插入 NIR 的 if 与循环。
+ */
+
+/* 以 32 位 float 调用 libclc 的单参数函数，分量数与 x 相同 */
+static nir_def *
+vtn_cl_libclc_f32(struct vtn_builder *b, const char *name, nir_def *x)
+{
+   assert(x->bit_size == 32);
+   struct vtn_type *type = vtn_type_from_glsl(
+      b, glsl_vector_type(GLSL_TYPE_FLOAT, x->num_components));
+   struct vtn_type *src_types[1] = { type };
+   nir_deref_instr *ret_deref = NULL;
+
+   if (!call_mangled_function(b, name, 0, 0, 1, src_types, type, &x,
+                              &ret_deref))
+      vtn_fail("Can't find clc function %s", name);
+   return nir_load_deref(&b->nb, ret_deref);
+}
+
+/* Horner 求值，c[0] 是最高次项系数 */
+static nir_def *
+vtn_cl_horner(nir_builder *nb, nir_def *x, const float *c, unsigned n)
+{
+   nir_def *acc = nir_imm_floatN_t(nb, c[0], x->bit_size);
+   for (unsigned i = 1; i < n; i++)
+      acc = nir_ffma(nb, acc, x, nir_imm_floatN_t(nb, c[i], x->bit_size));
+   return acc;
+}
+
+/* a / d：倒数乘法后用 fma 求残差修正一次，商的误差约 0.5 ulp。
+ * 后端的 fdiv 只是 a * rcp(d)，误差 1.5～2 ulp，这里的误差预算不够用。
+ * 调用方保证 d 是有限的规格化数。 */
+static nir_def *
+vtn_cl_div(nir_builder *nb, nir_def *a, nir_def *d)
+{
+   nir_def *r = nir_frcp(nb, d);
+   nir_def *q = nir_fmul(nb, a, r);
+   nir_def *e = nir_ffma(nb, nir_fneg(nb, q), d, a);
+   return nir_ffma(nb, e, r, q);
+}
+
+/* a*b 的舍入误差 a*b - p（p 是 a*b 的 float 舍入值），结果精确。后端有融合
+ * fma 时用一条 ffma；后端把 ffma 拆成乘加时（llvmpipe 等）改用 Dekker 拆分，
+ * 只用精确的乘法与加减。a 可以接近 FLT_MAX，乘拆分常数 4097 会溢出，所以
+ * 先缩小 2^16 再拆、拆完放回（乘 2 的幂是精确的）。调用方保证 |b| < 2^20、
+ * |a| >= 2^-100。 */
+static nir_def *
+vtn_cl_mul_err(nir_builder *nb, nir_def *a, nir_def *b, nir_def *p)
+{
+   if (!nb->shader->options->lower_ffma32)
+      return nir_ffma(nb, a, b, nir_fneg(nb, p));
+
+   nir_def *as = nir_fmul_imm(nb, a, 0x1p-16);
+   nir_def *ca = nir_fmul_imm(nb, as, 4097.0);
+   nir_def *ah =
+      nir_fmul_imm(nb, nir_fsub(nb, ca, nir_fsub(nb, ca, as)), 0x1p16);
+   nir_def *al = nir_fsub(nb, a, ah);
+   nir_def *cb = nir_fmul_imm(nb, b, 4097.0);
+   nir_def *bh = nir_fsub(nb, cb, nir_fsub(nb, cb, b));
+   nir_def *bl = nir_fsub(nb, b, bh);
+   nir_def *e = nir_fsub(nb, nir_fmul(nb, ah, bh), p);
+   e = nir_fadd(nb, e, nir_fmul(nb, ah, bl));
+   e = nir_fadd(nb, e, nir_fmul(nb, al, bh));
+   return nir_fadd(nb, e, nir_fmul(nb, al, bl));
+}
+
+/* sinpi、cospi、tanpi 的零号修正（任意位宽） */
+static nir_def *
+vtn_cl_fix_pi_zero(nir_builder *nb, enum OpenCLstd_Entrypoints opcode,
+                   nir_def *x, nir_def *ret)
+{
+   nir_def *zero = nir_imm_floatN_t(nb, 0.0, x->bit_size);
+   nir_def *signed_zero = nir_copysign(nb, zero, x);
+   nir_def *fixed;
+
+   switch (opcode) {
+   case OpenCLstd_Sinpi:
+      /* 结果为零只在 x 为整数（或下溢）时出现，取 x 的符号 */
+      fixed = signed_zero;
+      break;
+   case OpenCLstd_Cospi:
+      /* 结果为零只在 x 为 n + 0.5 时出现，一律 +0 */
+      fixed = zero;
+      break;
+   case OpenCLstd_Tanpi: {
+      /* 结果为零只在 x 为整数（或下溢）时出现：偶数取 x 的符号，奇数取反。
+       * x 为整数时 fract(x / 2) 只有 0 与 0.5 两种取值；x 很小时它不等于
+       * 0.5，按偶数处理 */
+      nir_def *odd =
+         nir_feq_imm(nb, nir_ffract(nb, nir_fmul_imm(nb, x, 0.5)), 0.5);
+      fixed = nir_bcsel(nb, odd, nir_fneg(nb, signed_zero), signed_zero);
+      break;
+   }
+   default:
+      UNREACHABLE("not a pi function");
+   }
+
+   return nir_bcsel(nb, nir_feq(nb, ret, zero), fixed, ret);
+}
+
+/* erfc 在 [1.25, 28) 上的 32 位实现（fdlibm 的有理逼近，系数与 libclc 相同）。
+ * erfc(x) = exp(-z*z - 0.5625) * exp((z - x)(z + x) + R(t)/S(t)) / x，
+ * t = 1/(x*x)，z 是 x 截掉低 13 位尾数（只留 11 位有效位）：z*z 与
+ * -z*z - 0.5625 在 x < 28 时都能用 float 精确表示，不依赖融合 fma
+ * （llvmpipe 等后端把 ffma 拆成乘加）。libclc 只截低 12 位，这一步不精确。
+ * 除法用 vtn_cl_div。在 PC 上按同一运算顺序做 float32 仿真（按 libclc 的 exp
+ * 写法），[1.25, 10.1) 上最大误差约 3.2 ulp，ffma 拆成乘加时约 3.8 ulp。
+ * x 约 9.3 以上时 exp(-z*z - 0.5625) 低于最小规格化数，libclc 的 exp 返回
+ * 0，结果也是 0，与原实现相同；不支持 float 次正规数的设备上规范允许这样。 */
+static nir_def *
+vtn_cl_erfc_tail(struct vtn_builder *b, nir_def *x)
+{
+   /* [1.25, 1/0.35) 的系数，最高次在前 */
+   static const float ra[] = {
+      -9.8143291473e+00f, -8.1287437439e+01f, -1.8460508728e+02f,
+      -1.6239666748e+02f, -6.2375331879e+01f, -1.0558626175e+01f,
+      -6.9385856390e-01f, -9.8649440333e-03f,
+   };
+   static const float sa[] = {
+      -6.0424413532e-02f, 6.5702495575e+00f, 1.0863500214e+02f,
+      4.2900814819e+02f,  6.4538726807e+02f, 4.3456588745e+02f,
+      1.3765776062e+02f,  1.9651271820e+01f,
+   };
+   /* [1/0.35, 28) 的系数，最高次在前 */
+   static const float rb[] = {
+      -4.8351919556e+02f, -1.0250950928e+03f, -6.3756646729e+02f,
+      -1.6063638306e+02f, -1.7757955551e+01f, -7.9928326607e-01f,
+      -9.8649431020e-03f,
+   };
+   static const float sb[] = {
+      -2.2440952301e+01f, 4.7452853394e+02f, 2.5530502930e+03f,
+      3.1998581543e+03f,  1.5367296143e+03f, 3.2579251099e+02f,
+      3.0338060379e+01f,
+   };
+   nir_builder *nb = &b->nb;
+
+   nir_def *ax = nir_fabs(nb, x);
+   nir_def *t = vtn_cl_div(nb, nir_imm_float(nb, 1.0f), nir_fmul(nb, ax, ax));
+
+   nir_def *near = nir_flt_imm(nb, ax, 0x1.6db6dap+1);
+   nir_def *u = nir_bcsel(nb, near, vtn_cl_horner(nb, t, ra, ARRAY_SIZE(ra)),
+                          vtn_cl_horner(nb, t, rb, ARRAY_SIZE(rb)));
+   nir_def *v = nir_bcsel(nb, near, vtn_cl_horner(nb, t, sa, ARRAY_SIZE(sa)),
+                          vtn_cl_horner(nb, t, sb, ARRAY_SIZE(sb)));
+   v = nir_ffma(nb, t, v, nir_imm_float(nb, 1.0f));
+   nir_def *q = vtn_cl_div(nb, u, v);
+
+   nir_def *z = nir_iand_imm(nb, ax, 0xffffe000);
+   nir_def *e1 = vtn_cl_libclc_f32(
+      b, "exp", nir_ffma(nb, nir_fneg(nb, z), z, nir_imm_float(nb, -0.5625f)));
+   nir_def *e2 = vtn_cl_libclc_f32(
+      b, "exp", nir_ffma(nb, nir_fsub(nb, z, ax), nir_fadd(nb, z, ax), q));
+   return vtn_cl_div(nb, nir_fmul(nb, e1, e2), ax);
+}
+
+/* tgamma 的 32 位实现。
+ *
+ * g(t) = Γ(1 + t)，t ∈ [0, 1)，用 s = 2t - 1 的 12 次多项式逼近（最小二乘
+ * 拟合，float 系数下求值误差约 1.2 ulp）。y = |x|，n = floor(y)，t = y - n
+ * （精确），则 Γ(y) = g(t) * (y-1)(y-2)…(y-n+1)（y >= 1），Γ(y) = g(y) / y
+ * （y < 1）。连乘用双 float（hi + lo，每步的舍入误差由 vtn_cl_mul_err
+ * 精确求出），每个因子 y - k 都是精确值，几十个因子累积的舍入可以忽略。
+ *
+ * x < 0 用反射公式 Γ(x) = π / (sinpi(x) * y * Γ(y))，sinpi 取 libclc 的实现
+ * （x 不是整数时误差约 2 ulp）。y > 30 时 Γ(y) 可能溢出而结果仍是规格化数，
+ * 连乘的初值先乘 2^-64、最后乘回；y < 1 时分母可能小到次正规，先乘 2^24。
+ * y >= 43 时结果小于最小次正规数，直接给带符号的 0。
+ *
+ * 在 PC 上按同一运算顺序做 float32 仿真（按 libclc 的 exp 与 sinpi 写法），
+ * 与 double 的 Γ 比较：x > 0 最大 1.5 ulp，x < 0 最大 4.3 ulp，规范上限
+ * 16 ulp。 */
+static nir_def *
+vtn_cl_tgamma_f32(struct vtn_builder *b, nir_def *x)
+{
+   /* g(t) 的系数，自变量 s = 2t - 1，最高次在前 */
+   static const float gc[] = {
+      0x1.f8e6ep-20f,   -0x1.6f46aep-18f, 0x1.5a452p-17f,   -0x1.06dd76p-15f,
+      0x1.aa179ep-14f,  -0x1.38ce0cp-12f, 0x1.e00306p-11f,  -0x1.3d7aaep-9f,
+      0x1.283c2ap-7f,   -0x1.b77b34p-7f,  0x1.a8c4dap-4f,   0x1.08ea8ap-6f,
+      0x1.c5bf8ap-1f,
+   };
+   /* Γ(x) 舍入后仍有限的最大 x */
+   const float max_arg = 0x1.18521ep+5f;
+   /* π 的双 float 表示 */
+   const float pi_hi = 0x1.921fb6p+1f;
+   const float pi_lo = -0x1.777a5cp-24f;
+   nir_builder *nb = &b->nb;
+   const unsigned nc = x->num_components;
+
+   nir_def *one = nir_imm_float(nb, 1.0f);
+   nir_def *ax = nir_fabs(nb, x);
+   nir_def *y = nir_fmin(nb, ax, nir_imm_float(nb, 43.0f));
+   nir_def *n = nir_ffloor(nb, y);
+   nir_def *t = nir_fsub(nb, y, n);
+   nir_def *g = vtn_cl_horner(nb, nir_ffma_imm12(nb, t, 2.0, -1.0), gc,
+                              ARRAY_SIZE(gc));
+
+   nir_def *neg = nir_flt_imm(nb, x, 0.0);
+   nir_def *ge1 = nir_fge_imm(nb, y, 1.0);
+   nir_def *big = nir_iand(nb, neg, nir_fgt_imm(nb, y, 30.0));
+
+   /* 连乘 g(t) * (y-1)(y-2)…(y-n+1)。OpenCL 内核在 vtn 里按非结构化控制流
+    * 生成（goto），这里不能插入 NIR 循环，按 y 的上限 43 展开成 42 步：
+    * k >= n 的分量乘 1（精确，不改变结果） */
+   nir_def *hi = nir_fmul(nb, g, nir_bcsel(nb, big, nir_imm_float(nb, 0x1p-64f), one));
+   nir_def *lo = nir_imm_zero(nb, nc, 32);
+   for (unsigned k = 1; k < 43; k++) {
+      nir_def *f = nir_bcsel(nb, nir_fgt_imm(nb, n, k), nir_fadd_imm(nb, y, -(double)k), one);
+      nir_def *p = nir_fmul(nb, hi, f);
+      lo = nir_ffma(nb, lo, f, vtn_cl_mul_err(nb, hi, f, p));
+      hi = p;
+   }
+   nir_def *prod = nir_fadd(nb, hi, lo);
+
+   /* x > 0：y < 1 时 Γ(y) = g / y，分母先乘 2^24 避免 rcp 溢出 */
+   nir_def *pos_small =
+      nir_fmul_imm(nb, vtn_cl_div(nb, g, nir_fmul_imm(nb, y, 0x1p24)), 0x1p24);
+   nir_def *pos = nir_bcsel(nb, ge1, prod, pos_small);
+
+   /* x < 0：分母 D = sinpi(x) * y * Γ(y)。y >= 1 时 y * Γ(y) 用双 float 乘、
+    * 只舍入一次；y < 1 时 y * Γ(y) = g */
+   nir_def *sp = vtn_cl_libclc_f32(b, "sinpi", x);
+   nir_def *yp = nir_fmul(nb, y, hi);
+   nir_def *yp_lo = nir_ffma(nb, y, lo, vtn_cl_mul_err(nb, hi, y, yp));
+   nir_def *yg = nir_bcsel(nb, ge1, nir_fadd(nb, yp, yp_lo), prod);
+   nir_def *small_scale = nir_bcsel(nb, ge1, one, nir_imm_float(nb, 0x1p24f));
+   nir_def *d = nir_fmul(nb, yg, nir_fmul(nb, sp, small_scale));
+   nir_def *r = nir_frcp(nb, d);
+   nir_def *q = nir_fmul_imm(nb, r, pi_hi);
+   nir_def *qe = nir_fadd_imm(nb, nir_ffma(nb, nir_fneg(nb, q), d,
+                                           nir_imm_float(nb, pi_hi)), pi_lo);
+   q = nir_ffma(nb, qe, r, q);
+   nir_def *neg_res =
+      nir_fmul(nb, q, nir_bcsel(nb, big, nir_imm_float(nb, 0x1p-64f), small_scale));
+
+   nir_def *res = nir_bcsel(nb, neg, neg_res, pos);
+
+   /* 特殊值，后写的优先 */
+   nir_def *zero = nir_imm_float(nb, 0.0f);
+   res = nir_bcsel(nb, nir_iand(nb, neg, nir_fge_imm(nb, ax, 43.0)),
+                   nir_copysign(nb, zero, sp), res);
+   res = nir_bcsel(nb, nir_fgt_imm(nb, x, max_arg),
+                   nir_imm_float(nb, INFINITY), res);
+   /* 负整数（含 -inf）是极点 */
+   res = nir_bcsel(nb, nir_iand(nb, neg, nir_feq(nb, nir_ffloor(nb, x), x)),
+                   nir_imm_float(nb, NAN), res);
+   /* ±0：不支持次正规数的设备上次正规输入乘 2^24 后也是 0，一并按 ±0 处理 */
+   res = nir_bcsel(nb, nir_feq_imm(nb, nir_fmul_imm(nb, ax, 0x1p24), 0.0),
+                   nir_copysign(nb, nir_imm_float(nb, INFINITY), x), res);
+   return nir_bcsel(nb, nir_fneu(nb, x, x), x, res);
+}
+
 static nir_def *
 handle_special(struct vtn_builder *b, uint32_t opcode,
                unsigned num_srcs, nir_def **srcs, struct vtn_type **src_types,
@@ -717,6 +977,20 @@ handle_special(struct vtn_builder *b, uint32_t opcode,
    }
    case OpenCLstd_Rotate:
       return nir_urol(nb, srcs[0], nir_u2u32(nb, srcs[1]));
+   case OpenCLstd_Tgamma: {
+      /* 16、32 位改由本文件实现（16 位按 32 位算完再转回）；64 位仍用
+       * libclc，本文件的实现只按 float 精度设计 */
+      const unsigned bit_size = srcs[0]->bit_size;
+      if (bit_size != 16 && bit_size != 32)
+         break;
+
+      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+      nb->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+      nir_def *res = vtn_cl_tgamma_f32(b, nir_f2fN(nb, srcs[0], 32));
+      res = nir_f2fN(nb, res, bit_size);
+      nb->fp_math_ctrl = save_math_ctrl;
+      return res;
+   }
    default:
       break;
    }
@@ -724,6 +998,33 @@ handle_special(struct vtn_builder *b, uint32_t opcode,
    nir_def *ret = handle_clc_fn(b, opcode, num_srcs, srcs, src_types, dest_type);
    if (!ret)
       vtn_fail("No NIR equivalent");
+
+   switch (cl_opcode) {
+   case OpenCLstd_Sinpi:
+   case OpenCLstd_Cospi:
+   case OpenCLstd_Tanpi: {
+      const unsigned save_math_ctrl = nb->fp_math_ctrl;
+      nb->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+      ret = vtn_cl_fix_pi_zero(nb, cl_opcode, srcs[0], ret);
+      nb->fp_math_ctrl = save_math_ctrl;
+      break;
+   }
+   case OpenCLstd_Erfc:
+      /* 本文件只实现 32 位的 [1.25, 28)：其余区间 libclc 的误差在规范之内；16 位
+       * 由 32 位结果转回，误差远小于 half 的 1 ulp；x >= 28 两者都给 0 */
+      if (srcs[0]->bit_size == 32) {
+         const unsigned save_math_ctrl = nb->fp_math_ctrl;
+         nb->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
+         nir_def *x = srcs[0];
+         nir_def *in_tail = nir_iand(nb, nir_fge_imm(nb, x, 1.25),
+                                     nir_flt_imm(nb, x, 28.0));
+         ret = nir_bcsel(nb, in_tail, vtn_cl_erfc_tail(b, x), ret);
+         nb->fp_math_ctrl = save_math_ctrl;
+      }
+      break;
+   default:
+      break;
+   }
 
    /* libclc's cbrt() implementation fails to flush subnormal numbers to zero
     * even when flush-to-zero is required. Manually flush its output.
@@ -756,7 +1057,7 @@ handle_core(struct vtn_builder *b, uint32_t opcode,
              src_types[i]->pointed->length == 3) {
             src_types[i] =
                get_pointer_type(b,
-                                get_vtn_type_for_glsl_type(b, glsl_replace_vector_type(src_types[i]->pointed->type, 4)),
+                                vtn_type_from_glsl(b, glsl_replace_vector_type(src_types[i]->pointed->type, 4)),
                                 src_types[i]->storage_class);
          }
       }
@@ -833,7 +1134,8 @@ _handle_v_load_store(struct vtn_builder *b, enum OpenCLstd_Entrypoints opcode,
       nir_deref_instr *arr_deref = nir_build_deref_ptr_as_array(&b->nb, deref, coffset);
 
       if (load) {
-         comps[i] = vtn_local_load(b, arr_deref, p->type->access);
+         comps[i] = vtn_local_load(b, arr_deref, p->type->access,
+                                   p->pointer->type->pointed);
          ncomps[i] = comps[i]->def;
          if (base_type != ptr_base_type) {
             assert(ptr_base_type == GLSL_TYPE_FLOAT16 &&
@@ -843,7 +1145,7 @@ _handle_v_load_store(struct vtn_builder *b, enum OpenCLstd_Entrypoints opcode,
                                  glsl_base_type_get_bit_size(base_type));
          }
       } else {
-         struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, glsl_scalar_type(base_type));
+         struct vtn_ssa_value *ssa = vtn_create_ssa_value(b, vtn_type_from_glsl(b, glsl_scalar_type(base_type)));
          struct vtn_ssa_value *val = vtn_ssa_value(b, w[5]);
          ssa->def = nir_channel(&b->nb, val->def, i);
          if (base_type != ptr_base_type) {

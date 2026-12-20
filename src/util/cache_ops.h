@@ -40,8 +40,15 @@ util_has_cache_ops(void)
 {
    /* TODO: Port to MSVC if and when we have Windows hardware drivers that
     * need cache flushing ops.
+    *
+    * Windows 的用户态不能执行 `mrs ctr_el0` 与 `dc cvac`/`dc civac`，进程会以
+    * STATUS_ILLEGAL_INSTRUCTION（0xC000001D）退出，所以 `_WIN32` 一律按"没有用户态
+    * 缓存操作"回答，与 meson 在 Windows 上选
+    * cache_ops_windows.c（粒度固定 64 字节、维护为空）是同一份结论。写 _WIN32
+    * 而不是只写 _MSC_VER：不走 clang-cl 的 Windows 档（如来宾档）同样不能落到
+    * 那几条指令上。
     */
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) || defined(_WIN32)
    return false;
 #endif
 

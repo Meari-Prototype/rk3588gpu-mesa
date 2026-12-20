@@ -22,9 +22,12 @@
  */
 #if defined(__sun)
 #define PIPE_ATOMIC_OS_SOLARIS
-#elif defined(_MSC_VER)
+#elif defined(_MSC_VER) && !defined(__clang__)
 #define PIPE_ATOMIC_MSVC_INTRINSIC
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
+/* rk3588gpu-win：clang-cl 也定义 _MSC_VER，但它的 <intrin.h> 没有 MSVC 专有的小写内建（_interlockedexchange64、
+ * _interlockedadd64 …），MSVC 分支无法编译；clang 支持 GCC 的 __atomic 内建（meson 已探测到 USE_GCC_ATOMIC_BUILTINS），
+ * 因此采用这一分支，p_atomic_read 另带 acquire 语义。 */
 #define PIPE_ATOMIC_GCC_INTRINSIC
 #else
 #error "Unsupported platform"

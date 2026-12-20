@@ -1,0 +1,3 @@
+# 补丁文件以 LF 保存、以 LF 检出（不随 core.autocrlf 换成 CRLF）。d3d12-subprojects.ps1
+# 打补丁前把补丁涉及的文件规范成 LF，因此补丁不必与翻译库原件的行尾一致。
+*.patch text eol=lf

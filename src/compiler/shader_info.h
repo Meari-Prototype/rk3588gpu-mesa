@@ -384,8 +384,11 @@ typedef struct shader_info {
          /** 1 .. MAX_GEOMETRY_SHADER_INVOCATIONS */
          uint8_t invocations;
 
-         /** The number of vertices received per input primitive (max. 6) */
-         uint8_t vertices_in:3;
+         /** The number of vertices received per input primitive (max. 6;
+          * rk3588gpu-win：未细分的补丁作几何段输入时是补丁的控制点数，最多 32，
+          * 因此占 6 位）
+          */
+         uint8_t vertices_in:6;
 
          /** Whether or not this shader uses EndPrimitive */
          bool uses_end_primitive:1;

@@ -144,6 +144,55 @@ u_printf_plain(FILE *out, const char* format)
    u_printf_plain_sized(out, format, strlen(format));
 }
 
+/* OpenCL C 的长度修饰 l 表示 64 位整数，主机 C 库的 l 却是 long：Windows
+ * （LLP64）上 long 只有 32 位，按 "%lx" 打印 uint64_t 只取到低 32 位。打印
+ * 64 位整数之前把转换说明里的长度修饰换成 ll（各平台都是 64 位）。fmt 是
+ * 一个完整的转换说明，以 '%' 开头、以转换字符结尾；返回新串，由调用方释放，
+ * 分配失败时返回 NULL。 */
+static char *
+u_printf_int64_format(const char *fmt)
+{
+   size_t len = strlen(fmt);
+   size_t end = len - 1;
+
+   assert(len >= 2 && fmt[0] == '%');
+   while (end > 1 && strchr("hlLjzt", fmt[end - 1]))
+      end--;
+
+   char *out = malloc(end + 4);
+   if (out == NULL)
+      return NULL;
+   memcpy(out, fmt, end);
+   out[end] = 'l';
+   out[end + 1] = 'l';
+   out[end + 2] = fmt[len - 1];
+   out[end + 3] = '\0';
+   return out;
+}
+
+/* 设备指针在 printf 缓冲区里占 8 字节。主机是 32 位时 %p 只取 4 字节，只打印出
+ * 地址的低 32 位，因此改用 64 位整数的转换，输出形状与 64 位主机的 %p 相同：
+ * MSVC 为 16 位大写十六进制、不带 0x（精度 .16 补零）；其余 C 库为 0x 加小写
+ * 十六进制、不补零。fmt 以 '%' 开头、以 'p' 结尾，其中的标志与宽度保留；返回
+ * 新串，由调用方释放，分配失败时返回 NULL。 */
+static char *
+u_printf_ptr64_format(const char *fmt)
+{
+   size_t len = strlen(fmt);
+
+   assert(len >= 2 && fmt[0] == '%' && fmt[len - 1] == 'p');
+   char *out = malloc(len + 8);
+   if (out == NULL)
+      return NULL;
+#ifdef _WIN32
+   snprintf(out, len + 8, "%.*s%sllX", (int)(len - 1), fmt,
+            strchr(fmt, '.') ? "" : ".16");
+#else
+   snprintf(out, len + 8, "%%#%.*sllx", (int)(len - 2), fmt + 1);
+#endif
+   return out;
+}
+
 static void
 u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
               const u_printf_info *info,
@@ -270,7 +319,22 @@ u_printf_impl(FILE *out, const char *buffer, size_t buffer_size,
                   } else {
                      uint64_t v;
                      memcpy(&v, &buffer[elmt_buf_pos], elmt_size);
-                     fprintf(out, print_str, v);
+                     /* 整数转换换成 ll；%p 在 32 位主机上换成 64 位整数的
+                      * 转换，在 64 位主机上按指针传给主机的 %p */
+                     char conv = print_str[strlen(print_str) - 1];
+                     char *fmt64 = NULL;
+                     if (strchr("diouxX", conv))
+                        fmt64 = u_printf_int64_format(print_str);
+                     else if (conv == 'p' && sizeof(void *) < sizeof(v))
+                        fmt64 = u_printf_ptr64_format(print_str);
+
+                     if (fmt64 != NULL)
+                        fprintf(out, fmt64, v);
+                     else if (conv == 'p')
+                        fprintf(out, print_str, (void *)(uintptr_t)v);
+                     else
+                        fprintf(out, print_str, v);
+                     free(fmt64);
                   }
                   break;
                }

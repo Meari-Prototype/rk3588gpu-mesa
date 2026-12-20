@@ -532,7 +532,13 @@ __roundAndPackFloat64(uint zSign,
          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
       zExp = 0;
       if (roundNearestEven) {
-         increment = zFrac2 < 0u;
+         /* Same test as for normal results: round up when the top bit of
+          * zFrac2 is set.  SoftFloat compares (sbits32) zSig2 < 0; the
+          * unsigned form zFrac2 < 0u is always false and truncated every
+          * subnormal result.  (Comments here stay ASCII: this file is
+          * embedded into a C++ char array by xxd.)
+          */
+         increment = int(zFrac2) < 0;
       } else {
          if (zSign != 0u) {
             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
@@ -546,7 +552,14 @@ __roundAndPackFloat64(uint zSign,
 
    if (increment) {
       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
+      /* Round to nearest, ties to even: clear the low bit only when the
+       * discarded part is exactly one half (zFrac2 == 0x80000000).
+       * SoftFloat writes `zSig1 &= ~((zSig2 + zSig2 == 0) & roundNearestEven)`,
+       * which C parses as (zSig2 + zSig2) == 0.  Reading it as
+       * zSig2 + (zSig2 == 0) cleared the low bit of every rounded-up result
+       * whose discarded part was odd, one ulp below the correct result.
+       */
+      zFrac1 &= ~(uint(zFrac2 == 0x80000000u) & uint(roundNearestEven));
    } else {
       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
    }
@@ -557,7 +570,10 @@ uint64_t
 __roundAndPackUInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
 {
    bool roundNearestEven;
-   bool increment;
+   /* GLSL double-to-integer conversion truncates, so the default is no
+    * increment; reading it uninitialized is undefined behavior.
+    */
+   bool increment = false;
    uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
 
    roundNearestEven = FLOAT_ROUNDING_MODE == FLOAT_ROUND_NEAREST_EVEN;
@@ -589,7 +605,10 @@ int64_t
 __roundAndPackInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
 {
    bool roundNearestEven;
-   bool increment;
+   /* Same as __roundAndPackUInt64: truncate unless a directed rounding mode
+    * below sets it.
+    */
+   bool increment = false;
    int64_t default_NegNaN = -0x7FFFFFFFFFFFFFFEL;
    int64_t default_PosNaN = 0xFFFFFFFFFFFFFFFFL;
 

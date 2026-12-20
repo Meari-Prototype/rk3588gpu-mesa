@@ -1,0 +1,101 @@
+几何段收未细分的补丁作输入（InputPatch<T, N>，N 为 1～32）。
+
+D3D11.3 功能规范 11.8.1.1：没有外壳与域段时，补丁可以送几何段，几何着色器每个
+补丁调用一次，按数组看到补丁的全部控制点。SPIR-V 与 Vulkan 的几何段没有补丁
+输入的执行模式，原库对 DXIL 的 ControlPointPatchN（8～39）报 "Unexpected input
+primitive" 拒绝，DXBC 前端把 dxbc-spirv 的 ePatch + N 换成 Undefined。
+
+本补丁：
+  - dxil_spirv_c.h：定义 DXIL_SPV_GPU_WIN_GS_INPUT_PATCH 1，调用方以它认出打过
+    本补丁的拷贝（没打补丁时编译报错，而不是运行时拒绝）；
+  - dxil.hpp：InputPrimitive 加 ControlPointPatch1（8）与 ControlPointPatch32（39）；
+  - dxil_converter.cpp：几何段的输入图元是补丁时不写输入图元的执行模式，
+    stage_input_num_vertex 取控制点数（输入数组按它声明，
+    dxil_spv_converter_get_patch_vertex_count 交出它）；
+  - bc/module_dxbc_ir.cpp：DXBC 几何段的 ePatch + N 换成 ControlPointPatchN。
+
+调用方按"几何段没有输入图元执行模式"认出补丁输入，从
+dxil_spv_converter_get_patch_vertex_count 取控制点数，自己告诉编译器每个图元
+取几个顶点（本驱动经 PanVK 的 D3D12 编译入口设 MESA_PRIM_PATCHES 与 vertices_in）。
+
+补丁内的代码注释只用 ASCII 英文（MSVC 按本地代码页读源文件，非 ASCII 字符报
+C4819）。本文件以 LF 保存；d3d12-subprojects.ps1 打补丁前把补丁涉及的文件规范成
+LF，原件是 CRLF 还是 LF 都能打上。
+
+diff --git a/bc/module_dxbc_ir.cpp b/bc/module_dxbc_ir.cpp
+index 4b7b160..d54a3d2 100644
+--- a/bc/module_dxbc_ir.cpp
++++ b/bc/module_dxbc_ir.cpp
+@@ -110,6 +110,14 @@ static DXIL::InputPrimitive convert_input_primitive_type(ir::PrimitiveType type)
+ 	case ir::PrimitiveType::eTrianglesAdj:
+ 		return DXIL::InputPrimitive::TriangleWithAdjaceny;
+ 	default:
++		// Geometry shader with a patch input: dxbc-spirv encodes N control
++		// points as ePatch + N (N = 1..32). Map it to DXIL ControlPointPatchN.
++		if (uint32_t(type) > uint32_t(ir::PrimitiveType::ePatch) &&
++		    uint32_t(type) <= uint32_t(ir::PrimitiveType::ePatch) + 32u)
++		{
++			return DXIL::InputPrimitive(uint32_t(DXIL::InputPrimitive::ControlPointPatch1) +
++			                            uint32_t(type) - uint32_t(ir::PrimitiveType::ePatch) - 1u);
++		}
+ 		return DXIL::InputPrimitive::Undefined;
+ 	}
+ }
+diff --git a/dxil.hpp b/dxil.hpp
+index e346119..c6d58ac 100644
+--- a/dxil.hpp
++++ b/dxil.hpp
+@@ -650,7 +650,11 @@ enum class InputPrimitive : uint8_t
+ 	Line = 2,
+ 	Triangle = 3,
+ 	LineWithAdjacency = 6,
+-	TriangleWithAdjaceny = 7
++	TriangleWithAdjaceny = 7,
++	// Untessellated patch as geometry shader input (InputPatch<T, N>):
++	// values 8..39 are 1..32 control points, as in DXC DxilConstants.h.
++	ControlPointPatch1 = 8,
++	ControlPointPatch32 = 39
+ };
+ 
+ enum class PrimitiveTopology : uint8_t
+diff --git a/dxil_converter.cpp b/dxil_converter.cpp
+index 27458b9..c6adebf 100644
+--- a/dxil_converter.cpp
++++ b/dxil_converter.cpp
+@@ -7238,6 +7238,20 @@ bool Converter::Impl::emit_execution_modes_geometry()
+ 			break;
+ 
+ 		default:
++			// Untessellated patch as geometry shader input (D3D11.3 functional
++			// spec 11.8.1.1). SPIR-V has no geometry execution mode for a patch
++			// input, so no input primitive execution mode is emitted and the input
++			// arrays are sized by the control point count. The caller reads the
++			// count with dxil_spv_converter_get_patch_vertex_count and tells its
++			// compiler how many vertices each primitive takes. A geometry shader
++			// without an input primitive execution mode marks a patch input.
++			if (input_primitive >= DXIL::InputPrimitive::ControlPointPatch1 &&
++			    input_primitive <= DXIL::InputPrimitive::ControlPointPatch32)
++			{
++				execution_mode_meta.stage_input_num_vertex =
++				    unsigned(input_primitive) - unsigned(DXIL::InputPrimitive::ControlPointPatch1) + 1;
++				break;
++			}
+ 			LOGE("Unexpected input primitive (%u).\n", unsigned(input_primitive));
+ 			return false;
+ 		}
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index da93ba0..fdde477 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -40,6 +40,11 @@ extern "C" {
+ #define DXIL_SPV_DESCRIPTOR_QA_INTERFACE_VERSION 2
+ #define DXIL_SPV_INSTRUCTION_INSTRUMENTATION_INTERFACE_VERSION 2
+ 
++/* Set by the gpu-win packagefiles patch that accepts an untessellated patch
++ * (InputPatch<T, N>, N = 1..32) as geometry shader input. Callers that rely on
++ * it check this macro so that an unpatched copy fails at compile time. */
++#define DXIL_SPV_GPU_WIN_GS_INPUT_PATCH 1
++
+ #if !defined(DXIL_SPV_PUBLIC_API)
+ #if defined(DXIL_SPV_EXPORT_SYMBOLS)
+ #if defined(__GNUC__)

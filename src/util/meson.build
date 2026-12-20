@@ -26,6 +26,7 @@ files_mesa_util = files(
   'build_id.c',
   'build_id.h',
   'cache_ops.h',
+  'cache_ops_windows.h',
   'cnd_monotonic.c',
   'cnd_monotonic.h',
   'compiler.h',
@@ -81,6 +82,8 @@ files_mesa_util = files(
   'os_memory_fd.c',
   'os_misc.c',
   'os_misc.h',
+  'u_rk_user_dir.c',
+  'u_rk_user_dir.h',
   'os_socket.c',
   'os_socket.h',
   'pb_slab.c',
@@ -185,10 +188,23 @@ files_mesa_util = files(
   'mesa_cache_db_multipart.h',
 )
 
+if host_machine.system() == 'windows'
+  files_mesa_util += files(
+    'mesa_cache_db_win32.c',
+    'mesa_cache_db_win32.h',
+  )
+endif
+
 libmesa_util_links = []
 
-if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc'
+# Windows 的 aarch64 构建不能链 cache_ops_aarch64.c：那个文件在用户态执行
+# `mrs ctr_el0` 与 `dc cvac`/`dc civac`，Windows 不放行，进程以 0xC000001D 退出。
+# 缓存维护在 Windows 上归内核，粒度取固定 64 字节；
+# 见 cache_ops_windows.h 与 cache_ops_windows.c。
+if host_machine.cpu_family() == 'aarch64' and cc.get_id() != 'msvc' and host_machine.system() != 'windows'
   files_mesa_util += files('cache_ops_aarch64.c')
+elif host_machine.cpu_family() == 'aarch64' and host_machine.system() == 'windows'
+  files_mesa_util += files('cache_ops_windows.c')
 elif host_machine.cpu_family() in ['x86', 'x86_64'] and cc.get_id() != 'msvc'
   libmesa_util_clflush = static_library(
     'mesa_util_clflush',
@@ -362,6 +378,79 @@ idep_mesautil = declare_dependency(
   dependencies : deps_for_libmesa_util,
 )
 
+# 驱动 DLL 私有 CRT 实例的错误输出设置（u_win32_crt.h 写明用途）。单独成一个小库：
+# 判定结果只作为这一个库的编译宏，不进 pre_args，改动不让整棵树重编。
+#
+# 判定"本模块的 UCRT 静态链接、为 DLL 私有"（MESA_WIN32_PRIVATE_UCRT=1）须同时满足：
+#   - 编译用静态 CRT：b_vscrt 为 mt、mtd 或 static_from_buildtype（三者都编 /MT 或 /MTd）；
+#   - 链接参数没有把静态 UCRT 换掉：c_link_args 与 cpp_link_args（C 链接器与 C++ 链接器
+#     各用一份）里都没有 /NODEFAULTLIB:libucrt*.lib，也没有不带冒号、去掉全部缺省库的
+#     /NODEFAULTLIB。混合 CRT（/MT 编译，链接时 /NODEFAULTLIB:libucrt.lib 加 ucrt.lib）
+#     的 UCRT 来自系统共享的 ucrtbase.dll；它与纯静态 CRT 一样没有 _DLL，只能按链接
+#     参数区分。
+# 本项目的交叉文件：win-x64-clangcl.ini 只设 b_vscrt=mt（x64 为私有 UCRT）；
+# aarch64-clangcl.txt 与 i686-clangcl.txt 带上面的混合 CRT 链接参数（共享 ucrtbase）。
+# 拿不准时（b_vscrt 为 none、md 一类或去掉全部缺省库）判为共享，不改进程级设置。
+# with_win32_crt 为 true 时 idep_mesa_win32_crt 可用，驱动 DLL 据此编进自己的 DllMain。
+with_win32_crt = host_machine.system() == 'windows' and cc.get_argument_syntax() == 'msvc'
+if with_win32_crt
+  _win32_private_ucrt = get_option('b_vscrt') in ['mt', 'mtd', 'static_from_buildtype']
+  foreach _arg : get_option('c_link_args') + get_option('cpp_link_args')
+    _arg_l = _arg.to_lower()
+    if _arg_l.startswith('/nodefaultlib') or _arg_l.startswith('-nodefaultlib')
+      if not _arg_l.contains(':') or _arg_l.contains('libucrt')
+        _win32_private_ucrt = false
+      endif
+    endif
+  endforeach
+  message('u_win32_crt: MESA_WIN32_PRIVATE_UCRT=@0@'.format(_win32_private_ucrt ? 1 : 0))
+
+  libmesa_win32_crt = static_library(
+    'mesa_win32_crt',
+    files('u_win32_crt.c'),
+    include_directories : [inc_include, inc_util],
+    c_args : [c_msvc_compat_args,
+              '-DMESA_WIN32_PRIVATE_UCRT=@0@'.format(_win32_private_ucrt ? 1 : 0)],
+    gnu_symbol_visibility : 'hidden',
+    build_by_default : false,
+  )
+  idep_mesa_win32_crt = declare_dependency(
+    link_with : libmesa_win32_crt,
+    include_directories : [inc_util],
+  )
+
+  if with_tests
+    # 读回设置的结果：私有 UCRT 的构建核对错误模式为 _OUT_TO_STDERR、
+    # _WRITE_ABORT_MSG 已清、_CALL_REPORTFAULT 仍在；共享 UCRT 的构建核对什么都没改。
+    test(
+      'u_win32_crt',
+      executable(
+        'u_win32_crt_test',
+        files('tests/u_win32_crt_test.c'),
+        c_args : ['-DMESA_WIN32_PRIVATE_UCRT=@0@'.format(_win32_private_ucrt ? 1 : 0)],
+        dependencies : [idep_mesa_win32_crt],
+      ),
+      suite : ['util', 'util-win32-crt'],
+    )
+  endif
+endif
+
+if with_tests
+  # 用户态驱动日志目录的拼接与取系统临时目录：拼接是纯函数，Windows 上另核一次
+  # 系统接口给出的根目录末尾是 \RK3588。
+  test(
+    'u_rk_user_dir',
+    executable(
+      'u_rk_user_dir_test',
+      files('u_rk_user_dir_test.c'),
+      include_directories : [inc_include, inc_util],
+      dependencies : [idep_mesautil],
+      c_args : [c_msvc_compat_args],
+    ),
+    suite : ['util'],
+  )
+endif
+
 # Only install the drirc file if we build with support for parsing drirc files
 if use_xmlconfig
    install_data(files_drirc, install_dir : join_paths(get_option('datadir'), 'drirc.d'), install_tag : 'runtime')
@@ -447,6 +536,7 @@ if with_tests
     'tests/linear_test.cpp',
     'tests/list_test.cpp',
     'tests/lut_test.cpp',
+    'tests/mesa_cache_db_test.cpp',
     'tests/mesa-sha1_test.cpp',
     'tests/os_mman_test.cpp',
     'tests/perf/u_trace_test.cpp',

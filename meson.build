@@ -238,7 +238,9 @@ if with_gallium_swrast
 endif
 
 with_gallium = gallium_drivers.length() != 0
-with_gallium_kmsro = system_has_kms_drm and [
+# Linux 来宾档没有 DRM，kmsro 的 winsys 要 xf86drm.h；这里早于下面来宾档把
+# system_has_kms_drm 置 false 的地方，所以直接按选项排除。
+with_gallium_kmsro =system_has_kms_drm and not get_option('panthor-linux-guest').allowed() and [
   with_gallium_asahi,
   with_gallium_etnaviv,
   with_gallium_freedreno,
@@ -299,6 +301,14 @@ with_gfxstream_vk = _vulkan_drivers.contains('gfxstream')
 with_kosmickrisp_vk = _vulkan_drivers.contains('kosmickrisp')
 with_any_vk = _vulkan_drivers.length() != 0
 
+# Linux 来宾档没有 DRM 设备节点，DRM 后端与 libdrm 都不进构建：把系统按非 KMS/DRM
+# 处理。这与上游对"不需要 DRM 支持"的构型的做法相同（下面 Turnip 的分支采用同一做法）。
+# 影响 DRM 平台（with_dri_platform）、WSI 的 DRM 呈现路径（wsi_common_display.c 要
+# xf86drm.h）与 dep_libdrm 的选取；Vulkan 驱动仍由 -Dvulkan-drivers 显式给出。
+if get_option('panthor-linux-guest').allowed()
+  system_has_kms_drm = false
+endif
+
 with_llvm = with_llvm \
   .enable_if(with_swrast_vk, error_message : 'Lavapipe Vulkan driver requires LLVM') \
   .enable_if(with_amd_vk and with_aco_tests, error_message : 'RadV ACO tests require LLVM')
@@ -333,8 +343,17 @@ with_vdrm = [
   with_asahi_vk,
 ].contains(true)
 
+# Linux 来宾档：PanVK 连宿主内核的 WDDM 一侧（pan_wddm_kmod.c 经 libdxcore 调
+# D3DKMT*）。来宾里没有 DRM 设备节点，也不需要 libdrm。
+with_panthor_linux_guest = get_option('panthor-linux-guest') \
+  .require(host_machine.system() == 'linux', error_message : 'panthor-linux-guest 只用于 Linux') \
+  .require(with_panfrost_vk, error_message : 'panthor-linux-guest 需要 -Dvulkan-drivers=panfrost') \
+  .allowed()
+
 with_dri = false
-if with_gallium and system_has_kms_drm
+# 来宾档没有 DRM（system_has_kms_drm 在上面置 false），但 EGL 的 surfaceless 平台
+# 要 DRI 驱动框架（egl_dri2 与 gallium 的 dri 目标），所以来宾档也放开 with_dri。
+if with_gallium and (system_has_kms_drm or with_panthor_linux_guest)
   _glx = get_option('glx')
   _egl = get_option('egl')
   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
@@ -668,7 +687,7 @@ if with_gallium_d3d12 and not _with_gallium_d3d12_video.disabled()
   pre_args += '-DHAVE_GALLIUM_D3D12_VIDEO'
 endif
 
-with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or with_freedreno_vk
+with_bvh = with_amd_vk or with_intel_vk or with_swrast_vk or with_freedreno_vk or with_panfrost_vk
 _glslang_preamble_version = '12.2'
 
 # GLSL has interesting version output and Meson doesn't parse it correctly as of
@@ -889,8 +908,10 @@ with_driver_using_cl = [
 ].contains(true)
 
 if get_option('mesa-clc') == 'system'
-  prog_mesa_clc = find_program('mesa_clc', native : true)
-  prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true)
+  # rk3588gpu-win：指定 -Dpan-precomp-dir（libpan 预生成产物）时不强求 mesa_clc/vtn_bindgen2
+  _need_clc_progs = get_option('pan-precomp-dir') == ''
+  prog_mesa_clc = find_program('mesa_clc', native : true, required : _need_clc_progs)
+  prog_vtn_bindgen2 = find_program('vtn_bindgen2', native : true, required : _need_clc_progs)
   # Even with mesa-clc already built, rusticl still needs clc.
   with_clc = with_gallium_rusticl
 else
@@ -904,6 +925,11 @@ with_llvm = with_llvm \
 
 with_poly = [
   with_gallium_asahi, with_asahi_vk, with_tools.contains('asahi'),
+  # rk3588gpu-win：gallium panfrost 的几何着色器也用 poly 在 GPU 上模拟
+  with_gallium_panfrost,
+  # rk3588gpu-win：PanVK 由 src/poly 的 NIR 改写做几何着色器与软件 VS。PanVK 档可以不建
+  # gallium（-Dgallium-drivers=），所以与 Asahi 一样按 vulkan 驱动打开
+  with_panfrost_vk,
 ].contains(true)
 
 dep_clc = null_dep
@@ -1064,9 +1090,7 @@ if with_split_debug.allowed() and get_option('debug')
   add_project_link_arguments('-Wl,--gdb-index', language : ['c', 'cpp'])
 endif
 
-with_shader_cache = get_option('shader-cache') \
-  .require(host_machine.system() != 'windows', error_message : 'Shader Cache does not currently work on Windows') \
-  .allowed()
+with_shader_cache = get_option('shader-cache').allowed()
 
 if with_shader_cache
   pre_args += '-DENABLE_SHADER_CACHE'
@@ -1101,9 +1125,51 @@ _attributes = [
   'weak', 'format', 'packed', 'returns_nonnull', 'alias', 'noreturn',
   'optimize', 'cold',
 ]
-foreach a : cc.get_supported_function_attributes(_attributes)
-  pre_args += '-DHAVE_FUNC_ATTRIBUTE_@0@'.format(a.to_upper())
-endforeach
+if cc.get_id() == 'clang-cl'
+  # rk3588gpu-win：meson 把 clang-cl 归为 MSVC 一类，has_function_attribute 不编译、一律回答"不支持"
+  # （mesonbuild/compilers/mixins/visualstudio.py 的 has_func_attribute 只认 dllimport、dllexport），
+  # HAVE_FUNC_ATTRIBUTE_* 因此全空：src/util/macros.h 的 UNUSED 落到 MSVC 分支
+  # __pragma(warning(suppress:4100 4101 4189))，clang 不认这些 MSVC 告警号，NIR_PASS 的进度变量 _ 仍会报
+  # set but not used；紧跟在 if 之后的 UNUSED 声明还使 clang 报 misleading indentation；PACKED 为空时
+  # GPU 共享结构（libpan 预生成头、poly）的布局也不对。clang-cl 就是 clang，GNU 属性的支持与 clang 相同，
+  # 所以按 meson 对 clang 的检测逐个编译：样例取自 mesonbuild/compilers/c_function_attributes.py，
+  # -Werror=attributes 与 meson 的 clang 一支相同（mixins/clang.py 的 get_has_func_attribute_extra_args），
+  # 未知或被忽略的属性（例如 optimize）编译失败。packed 另核结构确实压紧（预生成头里有 static_assert 尺寸）。
+  _clang_cl_attribute_code = {
+    'const' : 'int foo(void) __attribute__((const));',
+    'flatten' : 'int foo(void) __attribute__((flatten));',
+    'malloc' : 'int *foo(void) __attribute__((malloc));',
+    'pure' : 'int foo(void) __attribute__((pure));',
+    'unused' : 'int foo(void) __attribute__((unused));',
+    'warn_unused_result' : 'int foo(void) __attribute__((warn_unused_result));',
+    'weak' : 'int foo(void) __attribute__((weak));',
+    'format' : 'int foo(const char * p, ...) __attribute__((format(printf, 1, 2)));',
+    'packed' : 'struct __attribute__((__packed__)) s { char a; int b; }; _Static_assert(sizeof(struct s) == 5, "");',
+    'returns_nonnull' : 'int *foo(void) __attribute__((returns_nonnull));',
+    'alias' : 'int foo(void) { return 0; } int bar(void) __attribute__((alias("foo")));',
+    'noreturn' : 'int foo(void) __attribute__((noreturn));',
+    'optimize' : '__attribute__((optimize(3))) int foo(void) { return 0; }',
+    'cold' : 'int foo(void) __attribute__((cold));',
+  }
+  # 两张表必须一一对应：_attributes 是上游的属性清单（其余编译器经 meson 检测同一份），
+  # 这里只给它配样例，不另列属性；上游增删属性时配置在这里停下，提示补改样例表。
+  foreach a : _attributes
+    assert(_clang_cl_attribute_code.has_key(a),
+           'clang-cl: _clang_cl_attribute_code has no test code for the attribute ' + a)
+  endforeach
+  assert(_clang_cl_attribute_code.keys().length() == _attributes.length(),
+         'clang-cl: _clang_cl_attribute_code lists an attribute that is not in _attributes')
+  foreach a : _attributes
+    if cc.compiles(_clang_cl_attribute_code[a], args : '-Werror=attributes',
+                   name : 'clang-cl function attribute ' + a)
+      pre_args += '-DHAVE_FUNC_ATTRIBUTE_@0@'.format(a.to_upper())
+    endif
+  endforeach
+else
+  foreach a : cc.get_supported_function_attributes(_attributes)
+    pre_args += '-DHAVE_FUNC_ATTRIBUTE_@0@'.format(a.to_upper())
+  endforeach
+endif
 if cc.has_function_attribute('visibility:hidden')
   pre_args += '-DHAVE_FUNC_ATTRIBUTE_VISIBILITY'
 endif
@@ -1638,8 +1704,10 @@ else
 endif
 
 # IMPORTANT: We can't upgrade Zlib beyond 1.2.5 because it would break Viewperf.
+# Windows 上磁盘缓存依赖 zlib，包里不能出现 z.dll，回落的子项目按静态库编译。
 dep_zlib = dependency('zlib', version : '>= 1.2.3',
                       allow_fallback: true,
+                      default_options : host_machine.system() == 'windows' ? ['default_library=static'] : [],
                       required : get_option('zlib'))
 if dep_zlib.found()
   pre_args += '-DHAVE_ZLIB'
@@ -1767,8 +1835,43 @@ endif
 
 allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
 
+# rk3588gpu-win：Windows 上 panthor-win 只剩头替身（rk3588gpu-win/mesa/winshim：xf86drm.h、unistd.h、poll.h、sched.h、
+# sys/{ioccom,ioctl,mman}.h）作为编译期 include 的最后处理。W1（rk3588gpu-win/mesa/w1，libdrm 子集 + Escape 隧道）
+# 已退役——PanVK 的传输层是原生 WDDM kmod 后端（pan_wddm_kmod.c）与 vk_wddm_sync，W1 不再参与
+# 编译与链接，dep_libdrm 在 Windows 上落 null_dep（vk_drm_syncobj.c / u_sync_provider.c 由 found() 条件自动不编）；
+# HAVE_LIBDRM 仍定义（见下面 pre_args 处的说明）。
+with_panthor_win = get_option('panthor-win')   .require(host_machine.system() == 'windows', error_message : 'panthor-win 只用于 Windows')   .require(with_panfrost_vk, error_message : 'panthor-win 需要 -Dvulkan-drivers=panfrost')   .allowed()
+# Linux 来宾档（with_panthor_linux_guest，判定在 with_dri 之前）与 Windows 档共用
+# WDDM 代码，但操作系统不是 Windows，所以共用文件的条件用 PAN_WDDM 而不是 _WIN32；
+# Windows 档由 pan_wddm_abi.h 在 _WIN32 下定义该宏，这一档由下面加。
+if with_panthor_linux_guest
+  pre_args += '-DPAN_WDDM'
+endif
+# shim_dir 在 with_panthor_win 之外也取值——x64 档不开 panthor-win，但 rusticl 的 bindgen 也要这条
+# 替身头的 -I（见本文件后面给 c/cpp 加 -I 的那段的说明）。只是取值；存在性检查仍只在 panthor-win 时做。
+shim_dir = get_option('panthor-win-shim-dir')
+if shim_dir == ''
+  shim_dir = meson.project_source_root() / '..' / '..' / 'winshim'
+endif
+if with_panthor_win
+  if not import('fs').is_file(shim_dir / 'include' / 'xf86drm.h')
+    error('panthor-win：在 @0@ 找不到头替身（include/xf86drm.h）；用 -Dpanthor-win-shim-dir 指定'.format(shim_dir))
+  endif
+endif
+
+# 主仓库 driver/ 目录：共享契约头 rk3588gpu_wddm.h、rk3588gpu_uapi.h 在这里。kmod 后端、d3d10umd、D3D12
+# 与 rockchip 两个写表库的 meson.build 都取这一个值，保证同一次构建只用一份契约头。缺省是源码树根的上三级
+# （mesa 工作树在 rk3588gpu-win\mesa\src\ 下时即主仓库根）；要按另一棵工作树的内核头编译时用
+# -Drk3588gpu-driver-dir 指定。头是否存在由用到它的各处检查。
+rk3588gpu_drv_dir = get_option('rk3588gpu-driver-dir')
+if rk3588gpu_drv_dir == ''
+  rk3588gpu_drv_dir = meson.project_source_root() / '..' / '..' / '..' / 'driver'
+endif
+
 with_gallium_drisw_kms = false
-if system_has_kms_drm
+# Linux 来宾档（with_panthor_linux_guest）不编 DRM 后端，libdrm 落 null_dep：系统里
+# 没有 xf86drm.h，探到 libdrm 也只会把用不上的依赖带进链接。
+if system_has_kms_drm and not with_panthor_linux_guest
   dep_libdrm = dependency(
     'libdrm', version : '>=' + _drm_ver,
     required : with_dri2 or with_dri or with_gbm,
@@ -1777,9 +1880,16 @@ if system_has_kms_drm
 else
   # We should prevent libdrm from being available when the target doesn't have it to avoid transitive
   # dependencies (such as vk-runtime) linking to it
+  # Windows（with_panthor_win）也走这里——W1 静态库退役后没有 libdrm 符号可链，panfrost 侧的
+  # dep_libdrm 全部是 null_dep（不进 dependencies 列表等于没有）；Linux 来宾档（with_panthor_linux_guest）
+  # 同理，见表首的条件。
   dep_libdrm = null_dep
 endif
-if dep_libdrm.found()
+# HAVE_LIBDRM 在 Windows 上仍要定义：vk_image 的 drm_format_mod 字段（PanVK 的 AFBC/u-interleaved 布局
+# 全靠 drm_format_mod 表达，vk_image.h 的条件）与 util/libdrm.h 的替身都靠它。它不再等价于
+# "dep_libdrm found"——W1 退役后 found() 恒假，vk_drm_syncobj.c / u_sync_provider.c 不再编（它们的 drm*
+# 符号本来只有 W1 提供），wsi 在 Windows 有自己的 -UHAVE_LIBDRM 口径，行为不变。
+if dep_libdrm.found() or with_panthor_win
   pre_args += '-DHAVE_LIBDRM'
   if with_dri_platform == 'drm' and with_dri
     with_gallium_drisw_kms = true
@@ -2289,6 +2399,18 @@ endif
 
 add_project_arguments(c_args,   language : ['c'])
 add_project_arguments(cpp_args, language : ['cpp'])
+
+if with_panthor_win or (host_machine.system() == 'windows' and with_gallium_rusticl)
+  # 头替身（xf86drm.h、unistd.h、poll.h、sched.h、sys/{ioccom,ioctl,mman}.h）对所有目标可见（
+  # drm_fourcc.h 经 pan_afbc.h 进到很多不依赖 dep_libdrm 的目标）。meson 的 has_header 探测不受 add_project_arguments 影响。
+  # 只留替身头，不再有 W1 静态库（libw1 / dep_libdrm 的 link_with 段已删）——替换它的符号的是
+  # pan_wddm_kmod.c（D3DKMT 提交层）与 vk_wddm_sync.c（D3DKMT monitored fence 的 vk_sync）；cfgmgr32 只被 W1
+  # 用过（CM_Get_Device_Interface_List），随之退场，vulkan_panfrost.dll 的 dependents 不再有 cfgmgr32.dll。
+  # 后半个条件只为 Windows 上的 rusticl 放行——x64 档不开 panthor-win，而 rusticl 的
+  # rusticl_libc_bindings.h 要 POSIX 的 <dlfcn.h>，替身在 winshim/include/dlfcn.h；rust.bindgen 只从前面的
+  # 这几条 -I（不含 include_directories）里取 clang 参数，所以这条要在这里加，bindgen 才找得到。
+  add_project_arguments('-I' + (shim_dir / 'include'), language : ['c', 'cpp'])
+endif
 
 gl_priv_reqs = []
 

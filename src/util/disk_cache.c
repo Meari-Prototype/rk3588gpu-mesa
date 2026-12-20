@@ -24,10 +24,15 @@
 #ifdef ENABLE_SHADER_CACHE
 
 #include <ctype.h>
-#include <ftw.h>
-#include <string.h>
-#include <stdlib.h>
+#include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "util/detect_os.h"
+
+#if !DETECT_OS_WINDOWS
+#include <ftw.h>
 #include <sys/file.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -35,7 +40,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <dirent.h>
-#include <inttypes.h>
+#endif
 
 #include "util/compress.h"
 #include "util/crc32.h"
@@ -87,7 +92,18 @@ disk_cache_init_queue(struct disk_cache *cache)
     * The queue will resize automatically when it's full, so adding new jobs
     * doesn't stall.
     */
-   return util_queue_init(&cache->cache_queue, "disk$", 32, 4,
+#if DETECT_OS_WINDOWS
+   /*
+    * Windows 上只用一个工作线程。c11 线程在 Windows 上的回退屏障对每个等待的
+    * 线程都返回真，util_queue_finish 因此让每个线程各自销毁同一个屏障；多于
+    * 一个线程时，先销毁的线程与仍在等待、重新获取互斥量的线程冲突，进程崩溃。
+    * 一个线程时屏障只销毁一次。代价是缓存项的压缩与写盘不并行。
+    */
+   const unsigned num_threads = 1;
+#else
+   const unsigned num_threads = 4;
+#endif
+   return util_queue_init(&cache->cache_queue, "disk$", 32, num_threads,
                           UTIL_QUEUE_INIT_RESIZE_IF_FULL |
                           UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY |
                           UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY, NULL);
@@ -223,6 +239,27 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
    uint64_t max_size = 0;
    const char *max_size_str;
 
+#if DETECT_OS_WINDOWS
+   /*
+    * Windows 上只有数据库一种类型。显式选了另外两种时写一行原因，仍用数据库
+    * 类型：多文件与单文件类型依赖 flock、面向目录的遍历与符号链接，Windows
+    * 上不实现。
+    */
+   cache_type = DISK_CACHE_DATABASE;
+
+   if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false) &&
+       disk_cache_win32_first_reason(DISK_CACHE_WIN32_REASON_TYPE_SINGLE_FILE))
+      mesa_logw("disk shader cache: MESA_DISK_CACHE_SINGLE_FILE is set, "
+                "the single-file cache is not implemented on Windows, "
+                "using the database cache");
+
+   if (os_get_option("MESA_DISK_CACHE_MULTI_FILE") &&
+       debug_get_bool_option("MESA_DISK_CACHE_MULTI_FILE", false) &&
+       disk_cache_win32_first_reason(DISK_CACHE_WIN32_REASON_TYPE_MULTI_FILE))
+      mesa_logw("disk shader cache: MESA_DISK_CACHE_MULTI_FILE is set, "
+                "the multi-file cache is not implemented on Windows, "
+                "using the database cache");
+#else
    if (debug_get_bool_option("MESA_DISK_CACHE_SINGLE_FILE", false)) {
       cache_type = DISK_CACHE_SINGLE_FILE;
    } else if (debug_get_bool_option("MESA_DISK_CACHE_DATABASE", false)) {
@@ -238,6 +275,7 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
    } else {
       return NULL;
    }
+#endif
 
    max_size_str = os_get_option("MESA_SHADER_CACHE_MAX_SIZE");
 
@@ -291,6 +329,14 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
    if (!cache)
       return NULL;
 
+#if DETECT_OS_WINDOWS
+   /* 只有单文件类型能作为只读 FOZ 缓存，Windows 上没有这种类型。 */
+   if (debug_get_bool_option("MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ", false) &&
+       disk_cache_win32_first_reason(DISK_CACHE_WIN32_REASON_COMBINE_FOZ))
+      mesa_logw("disk shader cache: MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ "
+                "is set, the read-only Fossilize cache is not implemented "
+                "on Windows, ignoring it");
+#else
    /* If MESA_DISK_CACHE_SINGLE_FILE is unset and MESA_DISK_CACHE_COMBINE_RW_WITH_RO_FOZ
     * is set, then enable additional Fossilize RO caches together with the RW
     * cache.  At first we will check cache entry presence in the RO caches and
@@ -308,6 +354,7 @@ disk_cache_create(const char *gpu_name, const char *driver_id,
                                                    DISK_CACHE_SINGLE_FILE,
                                                    max_size);
    }
+#endif
 
    return cache;
 }
@@ -352,7 +399,9 @@ disk_cache_destroy(struct disk_cache *cache)
 void
 disk_cache_wait_for_idle(struct disk_cache *cache)
 {
-   util_queue_finish(&cache->cache_queue);
+   /* 缓存被禁用或建目录、映射失败时没有初始化队列，此时也没有任务可等。 */
+   if (util_queue_is_initialized(&cache->cache_queue))
+      util_queue_finish(&cache->cache_queue);
 }
 
 void

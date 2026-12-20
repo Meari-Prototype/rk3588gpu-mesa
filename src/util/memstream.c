@@ -49,7 +49,8 @@ u_memstream_open(struct u_memstream *mem, char **bufp, size_t *sizep)
       char *temp = mem->temp;
       UINT uResult = GetTempFileName(path, "MEMSTREAM", 0, temp);
       if (uResult != 0) {
-         FILE *f = fopen(temp, "w+b");
+         /* T：尽量不写盘；D：最后一个句柄关闭时删除，进程中途结束也由系统删除。 */
+         FILE *f = fopen(temp, "w+bTD");
          success = f != NULL;
          if (success)
          {
@@ -96,7 +97,6 @@ u_memstream_close(struct u_memstream *mem)
 
 #ifdef _WIN32
    u_memstream_update_buffer(mem);
-   remove(mem->temp);
 #endif
 
    fclose(f);

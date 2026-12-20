@@ -219,3 +219,49 @@ TEST_F(u_printf_test, util_printf_mixed_multiple)
 
    EXPECT_EQ(parse(), "ABCED\n-5 6\n%%mesa 10 3.000000 1.0,2.0,3.0,4.0 ");
 }
+
+/* OpenCL C 的长度修饰 l 是 64 位；Windows（LLP64）上主机 printf 的 l 只有
+ * 32 位，原先只打印出低 32 位（CTS printf 的 long 与 length_specifier） */
+TEST_F(u_printf_test, util_printf_int64)
+{
+   add_format("%ld %lx %lo %lu|%5ld|%-4lX|", { 8, 8, 8, 8, 8, 8 });
+   add_format("%v2ld\n", { 16 });
+
+   use_format(0);
+   add_arg<int64_t>(-9223372036854775807ll);
+   add_arg<uint64_t>(0x8000000000000001ull);
+   add_arg<uint64_t>(0x8000000000000001ull);
+   add_arg<uint64_t>(18446744073709551615ull);
+   add_arg<int64_t>(-42);
+   add_arg<uint64_t>(0xabc00000000ull);
+
+   int64_t longs[2] = { -1, 0x100000000ll };
+   use_format(1);
+   add_arg<int64_t, 2>(longs);
+
+   EXPECT_EQ(parse(), "-9223372036854775807 8000000000000001 "
+                      "1000000000000000000001 18446744073709551615|  -42|"
+                      "ABC00000000|-1,4294967296\n");
+}
+
+/* 设备指针是 64 位，在 printf 缓冲区里占 8 字节；32 位进程里主机 printf 的
+ * %p 只取 4 字节，原先只打印出低 32 位（CTS printf 的 address_space）。
+ * 取值是开发板实测的 GPU 地址：0x1ffff4000 是 PanVK 函数表的映射地址，
+ * 0x800000000040 是硬件队列进度栅栏的 GPU 地址，高 32 位都不为 0。
+ * 期望的形状与 64 位主机 C 库的 %p 相同：MSVC 为 16 位大写十六进制、不带 0x；
+ * 其余 C 库为 0x 加小写十六进制、不补零。 */
+TEST_F(u_printf_test, util_printf_ptr64)
+{
+   add_format("%p|%-20p|%p\n", { 8, 8, 8 });
+
+   use_format(0);
+   add_arg<uint64_t>(0x1ffff4000ull);
+   add_arg<uint64_t>(0x800000000040ull);
+   add_arg<uint64_t>(0x10ull);
+
+#ifdef _WIN32
+   EXPECT_EQ(parse(), "00000001FFFF4000|0000800000000040    |0000000000000010\n");
+#else
+   EXPECT_EQ(parse(), "0x1ffff4000|0x800000000040      |0x10\n");
+#endif
+}

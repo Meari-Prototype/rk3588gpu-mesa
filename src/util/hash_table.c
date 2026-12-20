@@ -897,24 +897,22 @@ _mesa_hash_table_u64_create(void *mem_ctx)
       _mesa_hash_table_init(&ht->table, ht, _mesa_hash_pointer,
                             _mesa_key_pointer_equal);
    } else {
-      _mesa_hash_table_init(&ht->table, ht, key_u64_hash, key_u64_equals);
-
-      /* Allocate a ralloc sub-context which takes the u64 hash table
-       * as a parent and attach a destructor to it so we can free the
-       * hash_key_u64 objects that were allocated by
-       * _mesa_hash_table_u64_insert().
-       *
-       * The order of creation of this sub-context is crucial: it needs
-       * to happen after the _mesa_hash_table_init() call to guarantee
-       * that the destructor is called before ht->table and its children
-       * are freed, otherwise the _mesa_hash_table_u64_clear() call in the
-       * destructor leads to a use-after-free situation.
+      /* rk3588gpu-win：32 位下键是 _mesa_hash_table_u64_insert() 另分配的 hash_key_u64，
+       * 释放表时由 dummy_ctx 的析构回调遍历条目数组逐个 FREE，所以条目数组必须比
+       * dummy_ctx 后释放。ralloc 释放子块的次序是后建先放。条目数组起初是内嵌的
+       * _initial_storage，扩容时才由 _mesa_hash_table_rehash() 在 ht->table.mem_ctx
+       * 下新分配；mem_ctx 若是 ht 本身，新数组比 dummy_ctx 后建、先被释放，析构回调
+       * 就读写已释放的内存，堆把那一页收回时访问违例。因此条目数组挂在比 dummy_ctx
+       * 先建的 table_ctx 下。
        */
+      void *table_ctx = ralloc_context(ht);
+      if (!table_ctx) {
+         ralloc_free(ht);
+         return NULL;
+      }
+      _mesa_hash_table_init(&ht->table, table_ctx, key_u64_hash, key_u64_equals);
+
       void *dummy_ctx = ralloc_context(ht);
-
-      /* If we can't allocate a sub-context, free the hash table
-       * immediately and return NULL to avoid future leaks.
-       */
       if (!dummy_ctx) {
          ralloc_free(ht);
          return NULL;

@@ -27,12 +27,6 @@
 #include "util/u_queue.h"
 #include "util/disk_cache.h"
 
-#if DETECT_OS_WINDOWS
-
-/* TODO: implement disk cache support on windows */
-
-#else
-
 #include "util/fossilize_db.h"
 #include "util/mesa_cache_db.h"
 #include "util/mesa_cache_db_multipart.h"
@@ -186,10 +180,69 @@ disk_cache_db_load_cache_index(void *mem_ctx, struct disk_cache *cache);
 void
 disk_cache_delete_old_cache(void);
 
+#if DETECT_OS_WINDOWS
+
+/*
+ * 缓存目录的根，按 Windows 上的取法区分。
+ *
+ * 自定义根来自 MESA_SHADER_CACHE_DIR；其余三个按每用户目录的取法依次尝试：
+ * 环境变量 LOCALAPPDATA、FOLDERID_LocalAppData、FOLDERID_LocalAppDataLow。
+ */
+enum disk_cache_win32_root {
+   DISK_CACHE_WIN32_ROOT_CUSTOM,
+   DISK_CACHE_WIN32_ROOT_LOCALAPPDATA,
+   DISK_CACHE_WIN32_ROOT_KNOWN_FOLDER,
+   DISK_CACHE_WIN32_ROOT_KNOWN_FOLDER_LOW,
+};
+
+/* 根不可用时的处置。 */
+enum disk_cache_win32_root_action {
+   DISK_CACHE_WIN32_ROOT_OK,
+   DISK_CACHE_WIN32_ROOT_USE_LOW,
+   DISK_CACHE_WIN32_ROOT_DISABLE,
+};
+
+/*
+ * 根在建目录或试开 index 时失败，按根的来源与 Win32 错误码决定下一步：
+ * 只有环境变量与已知文件夹两种根遇到 ERROR_ACCESS_DENIED 才换到
+ * LocalAppDataLow；自定义根与其他错误都没有第二个可用的根，即不缓存。
+ */
+enum disk_cache_win32_root_action
+disk_cache_win32_root_error_action(enum disk_cache_win32_root root,
+                                   unsigned long win_error);
+
+/*
+ * Windows 上会失败的原因。同一原因只写第一次，之后只计数：开发板上的日志被
+ * 重复行占满后难以找到第一条。
+ */
+enum disk_cache_win32_reason {
+   DISK_CACHE_WIN32_REASON_PATH_UTF8,
+   DISK_CACHE_WIN32_REASON_DIR_CREATE,
+   DISK_CACHE_WIN32_REASON_KNOWN_FOLDER,
+   DISK_CACHE_WIN32_REASON_INDEX_OPEN,
+   DISK_CACHE_WIN32_REASON_INDEX_SIZE,
+   DISK_CACHE_WIN32_REASON_INDEX_MAP,
+   DISK_CACHE_WIN32_REASON_TYPE_SINGLE_FILE,
+   DISK_CACHE_WIN32_REASON_TYPE_MULTI_FILE,
+   DISK_CACHE_WIN32_REASON_COMBINE_FOZ,
+   DISK_CACHE_WIN32_REASON_COUNT,
+};
+
+/*
+ * 该原因第一次出现时返回真，供调用处写出这一行；之后再出现返回假。每次出现
+ * 都计数，只有第一次写出行。
+ */
+bool
+disk_cache_win32_first_reason(enum disk_cache_win32_reason reason);
+
+/* 该原因写出的行数（只可能是 0 或 1），供单测核对"原因行一次"的约定。 */
+unsigned
+disk_cache_win32_reason_count(enum disk_cache_win32_reason reason);
+
+#endif /* DETECT_OS_WINDOWS */
+
 #ifdef __cplusplus
 }
-#endif
-
 #endif
 
 #endif /* DISK_CACHE_OS_H */

@@ -1,0 +1,55 @@
+DXIL 的 UDiv 运算（dx.op.binaryWithTwoOuts.i32，操作码 43）按操作数的类型生成
+除法与取余的辅助函数。
+
+UDiv 只出现在由 SM 5 DXBC 转出的 DXIL 里：D3D12 运行时把应用交来的 SM 5 DXBC
+经 dxilconv 转成 DXIL 再交驱动，DXBC 的 udiv 指令（商与余数两个结果）转成这个
+运算，返回 dx.types.twoi32（{ i32, i32 }，第 0 项是商，第 1 项是余数）。dxc
+编出的 DXIL 用 LLVM 的 udiv 与 urem，不用这个运算。
+
+原库 emit_dxbc_udiv_instruction 把调用的返回类型（结构体）交给
+build_udiv_umod，后者取标量位宽时 glslang 的 getScalarTypeWidth 断言
+"getTypeClass(scalarTypeId) == OpTypeInt || getTypeClass(scalarTypeId) ==
+OpTypeFloat"（SpvBuilder.h），带断言的构建中止进程（0xC0000409），关掉断言时
+按结构体的第一个成员 ID 当位宽，生成的 SPIR-V 无效。
+
+本补丁：
+  - opcodes/dxil/dxil_arithmetic.cpp：辅助函数的类型取第 1 个操作数（被除数）
+    的类型；结果仍按两个 32 位无符号整数拼成二维向量（与 IMul、UMul 的写法
+    相同），extractvalue 按分量取商与余数；
+  - dxil_spirv_c.h：定义 DXIL_SPV_GPU_WIN_DXIL_UDIV 1，调用方以它认出打过
+    本补丁的拷贝（没打补丁时编译报错，而不是运行时中止）。
+
+补丁内的代码注释只用 ASCII 英文（MSVC 按本地代码页读源文件，非 ASCII 字符报
+C4819）。本文件以 LF 保存。
+
+diff --git a/dxil_spirv_c.h b/dxil_spirv_c.h
+index da93ba0..18e5f30 100644
+--- a/dxil_spirv_c.h
++++ b/dxil_spirv_c.h
+@@ -37,6 +37,11 @@ extern "C" {
+ #define DXIL_SPV_API_VERSION_MINOR 77
+ #define DXIL_SPV_API_VERSION_PATCH 0
+ 
++/* Set by the gpu-win packagefiles patch that fixes the operand type of the
++ * UDiv DXIL operation (dx.op.binaryWithTwoOuts, opcode 43). Callers that rely
++ * on it check this macro so that an unpatched copy fails at compile time. */
++#define DXIL_SPV_GPU_WIN_DXIL_UDIV 1
++
+ #define DXIL_SPV_DESCRIPTOR_QA_INTERFACE_VERSION 2
+ #define DXIL_SPV_INSTRUCTION_INSTRUMENTATION_INTERFACE_VERSION 2
+ 
+diff --git a/opcodes/dxil/dxil_arithmetic.cpp b/opcodes/dxil/dxil_arithmetic.cpp
+index d8ab71a..e5dda28 100644
+--- a/opcodes/dxil/dxil_arithmetic.cpp
++++ b/opcodes/dxil/dxil_arithmetic.cpp
+@@ -637,7 +637,9 @@ bool emit_dxbc_udiv_instruction(Converter::Impl &impl, const llvm::CallInst *ins
+ 	spv::Id id0 = impl.get_id_for_value(instruction->getOperand(1));
+ 	spv::Id id1 = impl.get_id_for_value(instruction->getOperand(2));
+ 
+-	spv::Id type_id = impl.get_type_id(instruction->getType());
++	// The call returns dx.types.twoi32 (a struct). The helpers divide the
++	// operands, so they take the operand type, not the struct type.
++	spv::Id type_id = impl.get_type_id(instruction->getOperand(1)->getType());
+ 	spv::Id quot_id = impl.spirv_module.get_helper_call_id(HelperCall::UDiv, type_id);
+ 	spv::Id rem_id = impl.spirv_module.get_helper_call_id(HelperCall::UMod, type_id);
+ 

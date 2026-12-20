@@ -588,6 +588,10 @@ intrinsic("shuffle_xor", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUB
 intrinsic("shuffle_up", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 intrinsic("shuffle_down", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
 
+# SPV_INTEL_subgroups shuffles.
+intrinsic("shuffle_up_intel", src_comp=[0, 0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
+intrinsic("shuffle_down_intel", src_comp=[0, 0, 1], dest_comp=0, bit_sizes=src0, flags=SUBGROUP_FLAGS)
+
 # Quad operations from SPIR-V.
 intrinsic("quad_broadcast", src_comp=[0, 1], dest_comp=0, bit_sizes=src0, flags=QUADGROUP_FLAGS)
 intrinsic("quad_swap_horizontal", src_comp=[0], dest_comp=0, bit_sizes=src0, flags=QUADGROUP_FLAGS)
@@ -716,6 +720,72 @@ intrinsic("rq_generate_intersection", src_comp=[-1, 1])
 intrinsic("rq_confirm_intersection", src_comp=[-1])
 # src[] = { query }
 intrinsic("rq_load", src_comp=[-1], dest_comp=0, indices=[RAY_QUERY_VALUE,COMMITTED,COLUMN])
+
+# Hit objects (SPV_EXT_shader_invocation_reorder)
+#
+# The first source of every hit object intrinsic is the deref of the hit
+# object variable.  The remaining sources are in the same order as the
+# SPIR-V operands.  How a hit object is stored in NIR is up to the driver;
+# the SPIR-V front-end only guarantees that all accesses go through these
+# intrinsics (the front-end never loads or stores the variable itself).
+#
+# src[] = { hit object, accel, flags, cull mask, sbt offsets, miss index,
+#           origin, tmin, direction, tmax, payload }
+#
+# 'sbt offsets' is a uvec2 with the SBT record offset in component 0 and the
+# SBT record stride in component 1.  They are merged because a NIR intrinsic
+# can have at most NIR_INTRINSIC_MAX_INPUTS (11) sources and this instruction
+# needs one more source than 'trace_ray' for the hit object.
+intrinsic("hit_object_trace_ray", src_comp=[-1, -1, 1, 1, 2, 1, 3, 1, 3, 1, -1])
+# src[] = { hit object, query, sbt index, attributes, hit kind }
+#
+# 'hit kind' is only present in the SPIR-V instruction for the variant that
+# encodes it; when it is missing the front-end passes an undef.  The
+# specification only requires it for AABB intersections, where the value is
+# used; for triangle intersections the value is ignored by the client API.
+intrinsic("hit_object_record_from_query", src_comp=[-1, -1, 1, -1, 1])
+# src[] = { hit object, flags, miss index, origin, tmin, direction, tmax }
+intrinsic("hit_object_record_miss", src_comp=[-1, 1, 1, 3, 1, 3, 1])
+# src[] = { hit object }
+intrinsic("hit_object_record_empty", src_comp=[-1])
+# src[] = { hit object, payload }
+intrinsic("hit_object_execute_shader", src_comp=[-1, -1])
+# Thread reordering.  Reordering is a hint and drivers that cannot do it
+# simply drop this intrinsic.
+intrinsic("hit_object_reorder")
+# src[] = { hit object, attributes }
+intrinsic("hit_object_get_attributes", src_comp=[-1, -1])
+# src[] = { hit object, sbt index }
+intrinsic("hit_object_set_shader_binding_table_record_index", src_comp=[-1, 1])
+
+# src[] = { hit object }
+intrinsic("hit_object_is_empty", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_is_hit", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_is_miss", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_ray_tmin", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_ray_tmax", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_current_time", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_ray_flags", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_object_ray_origin", src_comp=[-1], dest_comp=3)
+intrinsic("hit_object_get_object_ray_direction", src_comp=[-1], dest_comp=3)
+intrinsic("hit_object_get_world_ray_origin", src_comp=[-1], dest_comp=3)
+intrinsic("hit_object_get_world_ray_direction", src_comp=[-1], dest_comp=3)
+# src[] = { hit object }; COLUMN selects the matrix column or array element.
+intrinsic("hit_object_get_object_to_world", src_comp=[-1], dest_comp=0,
+          indices=[COLUMN])
+intrinsic("hit_object_get_world_to_object", src_comp=[-1], dest_comp=0,
+          indices=[COLUMN])
+intrinsic("hit_object_get_intersection_triangle_vertex_positions",
+          src_comp=[-1], dest_comp=0, indices=[COLUMN])
+intrinsic("hit_object_get_instance_custom_index", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_instance_id", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_geometry_index", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_primitive_index", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_hit_kind", src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_shader_binding_table_record_index",
+          src_comp=[-1], dest_comp=1)
+intrinsic("hit_object_get_shader_record_buffer_handle", src_comp=[-1],
+          dest_comp=2)
 
 # Driver independent raytracing helpers
 
@@ -1640,6 +1710,13 @@ intrinsic("load_shader_output_pan", dest_comp=1, src_comp=[], bit_sizes=[32],
 # covered by the draw
 system_value("raw_vertex_id_pan", 1)
 system_value("raw_vertex_offset_pan", 1)
+
+# 4x4 协作矩阵乘加（MMUL）：矩阵按子组铺开，每个线程持一个元素（或打包的一
+# 组元素），因此每个源都是每线程一个 32 位寄存器：src0 = A、src1 = B、
+# src2 = C，结果是 A * B + C。src_type 是乘法操作数（A、B）的类型，决定用哪条
+# MMUL：float32 用 f32，float16 用 v2f16，int8 用 v4s8，uint8 用 v4u8。
+intrinsic("cmat_muladd_pan", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[32],
+          indices=[SRC_TYPE], flags=SUBGROUP_FLAGS)
 
 # Intrinsics used by the Midgard/Bifrost blend pipeline. These are defined
 # within a blend shader to read/write the raw value from the tile buffer,

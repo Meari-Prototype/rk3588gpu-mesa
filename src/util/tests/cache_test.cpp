@@ -25,20 +25,30 @@
 
 #include <gtest/gtest.h>
 
-#include <stdio.h>
-#include <stdlib.h>
-#include <stdbool.h>
-#include <string.h>
-#include <ftw.h>
-#include <errno.h>
-#include <stdarg.h>
+#include <filesystem>
+
 #include <inttypes.h>
 #include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <time.h>
-#include <unistd.h>
-#include <utime.h>
 
 #include "util/detect_os.h"
+
+#if DETECT_OS_WINDOWS
+#include <windows.h>
+#include <wchar.h>
+#else
+#include <errno.h>
+#include <ftw.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utime.h>
+#endif
+
 #include "util/disk_cache_os.h"
 #include "util/disk_cache.h"
 #include "util/mesa-sha1.h"
@@ -50,6 +60,29 @@
 #endif
 
 #ifdef ENABLE_SHADER_CACHE
+
+#if DETECT_OS_WINDOWS
+
+/*
+ * 递归删除一个目录。
+ *
+ * 与下面的 POSIX 版本相同，只删除名字以 "." 开头的目录，以免删到别处。
+ * std::filesystem::remove_all 逐项删除，不跟随符号链接。
+ *
+ * 返回 0 成功，-1 失败。
+ */
+static int
+rmrf_local(const char *path)
+{
+   if (path == NULL || *path == '\0' || *path != '.')
+      return -1;
+
+   std::error_code error;
+   std::filesystem::remove_all(std::filesystem::path(path), error);
+   return error ? -1 : 0;
+}
+
+#else
 
 /* Callback for nftw used in rmrf_local below.
  */
@@ -84,9 +117,16 @@ rmrf_local(const char *path)
    return nftw(path, remove_entry, 64, FTW_DEPTH | FTW_PHYS);
 }
 
+#endif
+
 static void
 check_directories_created(void *mem_ctx, const char *cache_dir)
 {
+#if DETECT_OS_WINDOWS
+   /* 缓存路径相对测试的工作目录，std::filesystem 直接判定。 */
+   (void) mem_ctx;
+   EXPECT_TRUE(std::filesystem::is_directory(cache_dir)) << "create sub dirs";
+#else
    bool sub_dirs_created = false;
 
    char buf[PATH_MAX];
@@ -98,6 +138,7 @@ check_directories_created(void *mem_ctx, const char *cache_dir)
    }
 
    EXPECT_TRUE(sub_dirs_created) << "create sub dirs";
+#endif
 }
 
 static bool
@@ -184,6 +225,11 @@ test_disk_cache_create(void *mem_ctx, const char *cache_dir_name,
    struct disk_cache *cache;
    int err;
 
+#if DETECT_OS_WINDOWS
+   /* Windows 上只有数据库类型，缓存目录名固定为数据库类型的名字。 */
+   cache_dir_name = CACHE_DIR_NAME_DB;
+#endif
+
    /* Before doing anything else, ensure that with
     * MESA_SHADER_CACHE_DISABLE set to true, that disk_cache_create returns NO-OP cache.
     */
@@ -210,10 +256,12 @@ test_disk_cache_create(void *mem_ctx, const char *cache_dir_name,
 #endif /* SHADER_CACHE_DISABLE_BY_DEFAULT */
 
    /* For the first real disk_cache_create() clear these environment
-    * variables to test creation of cache in home directory.
+    * variables to test creation of cache in the default per-user directory.
     */
    os_unset_option("MESA_SHADER_CACHE_DIR");
+#if !DETECT_OS_WINDOWS
    os_unset_option("XDG_CACHE_HOME");
+#endif
 
    cache = disk_cache_create("test", driver_id, 0);
    EXPECT_NE(cache, nullptr) << "disk_cache_create with no environment variables";
@@ -227,6 +275,16 @@ test_disk_cache_create(void *mem_ctx, const char *cache_dir_name,
    return;
 #endif
 
+#if DETECT_OS_WINDOWS
+   /* Test with LOCALAPPDATA set, the Windows counterpart of XDG_CACHE_HOME. */
+   os_set_option("LOCALAPPDATA", CACHE_TEST_TMP "/localappdata", true);
+   cache = disk_cache_create("test", driver_id, 0);
+   EXPECT_TRUE(cache_exists(cache))
+      << "disk_cache_create with LOCALAPPDATA set with a non-existing parent directory";
+
+   char *path = ralloc_asprintf(
+      mem_ctx, "%s%s", CACHE_TEST_TMP "/localappdata/", cache_dir_name);
+#else
    /* Test with XDG_CACHE_HOME set */
    os_set_option("XDG_CACHE_HOME", CACHE_TEST_TMP "/xdg-cache-home", true);
    cache = disk_cache_create("test", driver_id, 0);
@@ -235,6 +293,7 @@ test_disk_cache_create(void *mem_ctx, const char *cache_dir_name,
 
    char *path = ralloc_asprintf(
       mem_ctx, "%s%s", CACHE_TEST_TMP "/xdg-cache-home/", cache_dir_name);
+#endif
    check_directories_created(mem_ctx, path);
 
    disk_cache_destroy(cache);
@@ -252,11 +311,22 @@ test_disk_cache_create(void *mem_ctx, const char *cache_dir_name,
    rmrf_local(CACHE_TEST_TMP);
    EXPECT_EQ(err, 0) << "Removing " CACHE_TEST_TMP;
 
+#if DETECT_OS_WINDOWS
+   std::error_code create_error;
+   std::filesystem::create_directory(CACHE_TEST_TMP, create_error);
+   err = create_error ? -1 : 0;
+   if (err != 0) {
+      fprintf(stderr, "Error creating %s: %s\n", CACHE_TEST_TMP,
+              create_error.message().c_str());
+      GTEST_FAIL();
+   }
+#else
    err = mkdir(CACHE_TEST_TMP, 0755);
    if (err != 0) {
       fprintf(stderr, "Error creating %s: %s\n", CACHE_TEST_TMP, strerror(errno));
       GTEST_FAIL();
    }
+#endif
 
    cache = disk_cache_create("test", driver_id, 0);
    EXPECT_TRUE(cache_exists(cache)) << "disk_cache_create with MESA_SHADER_CACHE_DIR set with existing parent directory";
@@ -740,6 +810,9 @@ protected:
 
 TEST_F(Cache, MultiFile)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "multi-file cache type is not implemented on Windows";
+#else
    const char *driver_id;
 
 #ifndef ENABLE_SHADER_CACHE
@@ -771,10 +844,14 @@ run_tests:
       goto run_tests;
    }
 #endif
+#endif
 }
 
 TEST_F(Cache, SingleFile)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "single-file cache type is not implemented on Windows";
+#else
    const char *driver_id;
 
 #ifndef ENABLE_SHADER_CACHE
@@ -810,6 +887,7 @@ run_tests:
       compress = false;
       goto run_tests;
    }
+#endif
 #endif
 }
 
@@ -858,6 +936,9 @@ TEST_F(Cache, Database)
 
 TEST_F(Cache, Combined)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "combined Fossilize cache types are not implemented on Windows";
+#else
    const char *driver_id = "make_check";
    char blob[] = "This is a RO blob";
    char blob2[] = "This is a RW blob";
@@ -1082,10 +1163,14 @@ TEST_F(Cache, Combined)
    int err = rmrf_local(CACHE_TEST_TMP);
    EXPECT_EQ(err, 0) << "Removing " CACHE_TEST_TMP " again";
 #endif
+#endif
 }
 
 TEST_F(Cache, List)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "the single-file cache type is not implemented on Windows";
+#else
    const char *driver_id = "make_check";
    char blob[] = "This is a RO blob";
    uint8_t blob_key[SHA1_DIGEST_LENGTH];
@@ -1245,6 +1330,7 @@ TEST_F(Cache, List)
    os_unset_option("MESA_DISK_CACHE_READ_ONLY_FOZ_DBS_DYNAMIC_LIST");
 #endif /* FOZ_DB_UTIL_DYNAMIC_LIST */
 #endif /* ENABLE_SHADER_CACHE */
+#endif
 }
 
 static void
@@ -1294,8 +1380,13 @@ test_multipart_eviction(const char *driver_id)
       /* Ensure that cache entries will have distinct last_access_time
        * during testing.
        */
-      if (i % 2 == 0)
+      if (i % 2 == 0) {
+#if DETECT_OS_WINDOWS
+         Sleep(100);
+#else
          usleep(100000);
+#endif
+      }
    }
 
    /* Touch entries of the first part. Second part becomes outdated */
@@ -1388,6 +1479,10 @@ TEST_F(Cache, Disabled)
 #ifndef ENABLE_SHADER_CACHE
    GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
 #else
+#if DETECT_OS_WINDOWS
+   /* Windows 上只有数据库类型：这里显式选单文件类型时，驱动会写一行原因并改用
+    * 数据库类型，因此期望目录名是 CACHE_DIR_NAME_DB；下面的断言不变。 */
+#endif
    os_set_option("MESA_DISK_CACHE_SINGLE_FILE", "true", true);
 
 #ifdef SHADER_CACHE_DISABLE_BY_DEFAULT
@@ -1412,6 +1507,9 @@ TEST_F(Cache, Disabled)
 
 TEST_F(Cache, DoNotDeleteNewCache)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "the multi-file cache type is not implemented on Windows";
+#else
 #ifndef ENABLE_SHADER_CACHE
    GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
 #else
@@ -1439,10 +1537,14 @@ TEST_F(Cache, DoNotDeleteNewCache)
    rmdir(cache_dir_name);
    rmdir(dir_name);
 #endif
+#endif
 }
 
 TEST_F(Cache, DoNotDeleteCacheWithNewMarker)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "the multi-file cache type is not implemented on Windows";
+#else
 #ifndef ENABLE_SHADER_CACHE
    GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
 #else
@@ -1477,10 +1579,14 @@ TEST_F(Cache, DoNotDeleteCacheWithNewMarker)
    rmdir(cache_dir_name);
    rmdir(dir_name);
 #endif
+#endif
 }
 
 TEST_F(Cache, DeleteOldCache)
 {
+#if DETECT_OS_WINDOWS
+   GTEST_SKIP() << "the multi-file cache type is not implemented on Windows";
+#else
 #ifndef ENABLE_SHADER_CACHE
    GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
 #else
@@ -1520,4 +1626,228 @@ TEST_F(Cache, DeleteOldCache)
    rmdir(cache_dir_name);
    rmdir(dir_name);
 #endif
+#endif
 }
+
+#if DETECT_OS_WINDOWS
+
+/* 已知文件夹的 GUID 固定不变，测试直接写出，与实现核对的是同一个系统接口。 */
+static const GUID local_app_data_folder_id = {
+   0xF1B32785, 0x6FBA, 0x4FCF,
+   { 0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91 }
+};
+
+/* 取已知文件夹的路径并换成 UTF-8。 */
+static bool
+test_known_folder_path(const GUID *folder, char *path, size_t path_size)
+{
+   typedef HRESULT (WINAPI *known_folder_path_fn)(const GUID *, DWORD, HANDLE,
+                                                  PWSTR *);
+   typedef void (WINAPI *task_mem_free_fn)(void *);
+
+   HMODULE shell32 = LoadLibraryExW(L"shell32.dll", NULL,
+                                    LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (!shell32)
+      return false;
+
+   known_folder_path_fn get_path = (known_folder_path_fn)
+      (void (*)(void)) GetProcAddress(shell32, "SHGetKnownFolderPath");
+
+   HMODULE ole32 = LoadLibraryExW(L"ole32.dll", NULL,
+                                  LOAD_LIBRARY_SEARCH_SYSTEM32);
+   if (!ole32)
+      return false;
+
+   task_mem_free_fn free_task_mem = (task_mem_free_fn)
+      (void (*)(void)) GetProcAddress(ole32, "CoTaskMemFree");
+
+   if (!get_path || !free_task_mem)
+      return false;
+
+   PWSTR wide_path = NULL;
+   bool success = false;
+
+   if (SUCCEEDED(get_path(folder, 0, NULL, &wide_path)) && wide_path) {
+      int length = WideCharToMultiByte(CP_UTF8, 0, wide_path, -1, path,
+                                       (int) path_size, NULL, NULL);
+      success = length > 0 && (size_t) length <= path_size;
+   }
+
+   if (wide_path)
+      free_task_mem(wide_path);
+
+   return success;
+}
+
+/* 存一个项再取回，核对数据库类型的缓存可读可写。 */
+static bool
+cache_round_trip(struct disk_cache *cache)
+{
+   char blob[] = "windows directory cache entry";
+   uint8_t key[SHA1_DIGEST_LENGTH];
+   size_t size = 0;
+
+   if (!cache)
+      return false;
+
+   disk_cache_compute_key(cache, blob, sizeof(blob), key);
+   disk_cache_put(cache, key, blob, sizeof(blob), NULL);
+   disk_cache_wait_for_idle(cache);
+
+   void *result = disk_cache_get(cache, key, &size);
+   bool found = result != NULL && size == sizeof(blob) &&
+                memcmp(result, blob, sizeof(blob)) == 0;
+   free(result);
+
+   disk_cache_remove(cache, key);
+
+   return found;
+}
+
+/*
+ * Windows 的目录取法与索引文件。
+ *
+ * 中间一步直接取开发电脑上的已知文件夹路径，不把路径写进源文件；这一层是
+ * 系统提供的真实输入。
+ */
+TEST_F(Cache, WindowsDirectory)
+{
+#ifndef ENABLE_SHADER_CACHE
+   GTEST_SKIP() << "ENABLE_SHADER_CACHE not defined.";
+#else
+   const char *driver_id = "make_check";
+
+   /* 备份 LOCALAPPDATA，用例结束时恢复。 */
+   wchar_t saved_local_appdata[512];
+   DWORD saved_length = GetEnvironmentVariableW(
+      L"LOCALAPPDATA", saved_local_appdata,
+      ARRAY_SIZE(saved_local_appdata));
+
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+   os_unset_option("MESA_DISK_CACHE_SINGLE_FILE");
+   os_set_option("MESA_DISK_CACHE_DATABASE", "true", true);
+   os_set_option("MESA_DISK_CACHE_MULTI_FILE", "false", true);
+#ifdef SHADER_CACHE_DISABLE_BY_DEFAULT
+   os_set_option("MESA_SHADER_CACHE_DISABLE", "false", true);
+#endif /* SHADER_CACHE_DISABLE_BY_DEFAULT */
+
+   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0) << "Removing " CACHE_TEST_TMP;
+
+   /* 1. LOCALAPPDATA 给出的根，上级目录不存在时逐级建出。 */
+   os_set_option("LOCALAPPDATA", CACHE_TEST_TMP "/localappdata", true);
+   struct disk_cache *cache = disk_cache_create("windows_directory",
+                                                driver_id, 0);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_FALSE(cache->path_init_failed);
+   EXPECT_TRUE(cache_round_trip(cache));
+
+   const char *database_dir = CACHE_TEST_TMP
+      "/localappdata/" CACHE_DIR_NAME_DB;
+   EXPECT_TRUE(std::filesystem::is_directory(database_dir));
+   EXPECT_EQ(std::filesystem::file_size(
+                std::filesystem::path(database_dir) / "index"),
+             (uintmax_t) (sizeof(uint64_t) +
+                          CACHE_INDEX_MAX_KEYS * CACHE_KEY_SIZE));
+
+   disk_cache_destroy(cache);
+
+   /* 2. 两个变量都不设：路径等于已知文件夹 LocalAppData 接目录名。 */
+   os_unset_option("LOCALAPPDATA");
+   cache = disk_cache_create("windows_directory", driver_id, 0);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_FALSE(cache->path_init_failed);
+
+   char known_folder[1024];
+   ASSERT_TRUE(test_known_folder_path(&local_app_data_folder_id, known_folder,
+                                      ARRAY_SIZE(known_folder)))
+      << "SHGetKnownFolderPath(FOLDERID_LocalAppData)";
+   char expected_path[1200];
+   snprintf(expected_path, sizeof(expected_path), "%s\\" CACHE_DIR_NAME_DB,
+            known_folder);
+   EXPECT_STREQ(cache->path, expected_path);
+
+   disk_cache_destroy(cache);
+
+   /* 3. MESA_SHADER_CACHE_DIR 是含非 ASCII 字符的宽字符路径。 */
+   SetEnvironmentVariableW(L"MESA_SHADER_CACHE_DIR",
+                           L".\\cache-test-tmp\\\u7f13\u5b58");
+   cache = disk_cache_create("windows_directory", driver_id, 0);
+   ASSERT_NE(cache, nullptr);
+   EXPECT_FALSE(cache->path_init_failed);
+   EXPECT_TRUE(cache_round_trip(cache));
+
+   DWORD attributes = GetFileAttributesW(
+      L".\\cache-test-tmp\\\u7f13\u5b58\\" L"mesa_shader_cache_db");
+   EXPECT_NE(attributes, INVALID_FILE_ATTRIBUTES);
+   EXPECT_TRUE((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+
+   disk_cache_destroy(cache);
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+
+   /* 4. 同一目录的两个缓存对象看到同一份索引。 */
+   os_set_option("MESA_SHADER_CACHE_DIR",
+                 CACHE_TEST_TMP "/two-instances", true);
+   struct disk_cache *cache_x = disk_cache_create("windows_directory_x",
+                                                  driver_id, 0);
+   struct disk_cache *cache_y = disk_cache_create("windows_directory_y",
+                                                  driver_id, 0);
+   ASSERT_NE(cache_x, nullptr);
+   ASSERT_NE(cache_y, nullptr);
+
+   cache_key shared_key;
+   memset(shared_key, 0x42, sizeof(shared_key));
+   disk_cache_put_key(cache_x, shared_key);
+   EXPECT_TRUE(disk_cache_has_key(cache_y, shared_key));
+
+   disk_cache_destroy(cache_x);
+   disk_cache_destroy(cache_y);
+
+   /* 5. 换根判定：按根的来源与 Win32 错误码。 */
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_LOCALAPPDATA, ERROR_ACCESS_DENIED),
+             DISK_CACHE_WIN32_ROOT_USE_LOW);
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_KNOWN_FOLDER, ERROR_ACCESS_DENIED),
+             DISK_CACHE_WIN32_ROOT_USE_LOW);
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_CUSTOM, ERROR_ACCESS_DENIED),
+             DISK_CACHE_WIN32_ROOT_DISABLE);
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_LOCALAPPDATA, ERROR_PATH_NOT_FOUND),
+             DISK_CACHE_WIN32_ROOT_DISABLE);
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_LOCALAPPDATA, ERROR_DISK_FULL),
+             DISK_CACHE_WIN32_ROOT_DISABLE);
+   EXPECT_EQ(disk_cache_win32_root_error_action(
+                DISK_CACHE_WIN32_ROOT_KNOWN_FOLDER_LOW, ERROR_ACCESS_DENIED),
+             DISK_CACHE_WIN32_ROOT_DISABLE);
+
+   /* 6. 显式选多文件类型时仍用数据库类型，原因行只写一次。 */
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+   os_set_option("MESA_DISK_CACHE_MULTI_FILE", "true", true);
+
+   for (unsigned i = 0; i < 2; i++) {
+      cache = disk_cache_create("windows_directory", driver_id, 0);
+      ASSERT_NE(cache, nullptr);
+      EXPECT_EQ(cache->type, DISK_CACHE_DATABASE);
+      disk_cache_destroy(cache);
+   }
+
+   EXPECT_EQ(disk_cache_win32_reason_count(
+                DISK_CACHE_WIN32_REASON_TYPE_MULTI_FILE), 1u);
+
+   os_unset_option("MESA_DISK_CACHE_DATABASE");
+   os_unset_option("MESA_DISK_CACHE_MULTI_FILE");
+   os_unset_option("MESA_SHADER_CACHE_DIR");
+
+   if (saved_length > 0 && saved_length < ARRAY_SIZE(saved_local_appdata))
+      SetEnvironmentVariableW(L"LOCALAPPDATA", saved_local_appdata);
+   else
+      SetEnvironmentVariableW(L"LOCALAPPDATA", NULL);
+
+   EXPECT_EQ(rmrf_local(CACHE_TEST_TMP), 0) << "Removing " CACHE_TEST_TMP;
+#endif /* ENABLE_SHADER_CACHE */
+}
+
+#endif /* DETECT_OS_WINDOWS */
+

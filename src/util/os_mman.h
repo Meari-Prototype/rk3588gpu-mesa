@@ -42,6 +42,8 @@
 
 #if DETECT_OS_POSIX
 #  include <sys/mman.h>
+#elif DETECT_OS_WINDOWS
+#  include <stdint.h>
 #else
 #  error Unsupported OS
 #endif
@@ -51,7 +53,32 @@ extern "C" {
 #endif
 
 
-#if DETECT_OS_ANDROID && !defined(__LP64__)
+#if DETECT_OS_WINDOWS
+/* rk3588gpu-win：Windows 上没有 mmap。这里只声明 os_mmap/os_munmap 与常量：kmod 的
+ * mmap-offset 老路在 Windows 上不编（libdrm 子集已退役），winshim 的 <sys/mman.h> 替身
+ * 只给同一组常量与声明。offset 是 64 位（UCRT 的 off_t 只有 32 位；panthor 的
+ * USER_MMIO 偏移在 LLP64 下是 1 << 43）。BO 映射走内核驱动的 Lock2/Unlock2，
+ * PanVK 在映射指针上的 os_munmap 是空操作（见 pan_wddm_kmod.c）。 */
+#  ifndef PROT_READ
+#    define PROT_NONE   0x0
+#    define PROT_READ   0x1
+#    define PROT_WRITE  0x2
+#    define PROT_EXEC   0x4
+#  endif
+#  ifndef MAP_SHARED
+#    define MAP_SHARED  0x01
+#    define MAP_PRIVATE 0x02
+#    define MAP_FIXED   0x10
+#  endif
+#  ifndef MAP_FAILED
+#    define MAP_FAILED  ((void *)-1)
+#  endif
+
+void *os_mmap(void *addr, size_t length, int prot, int flags, int fd,
+              int64_t offset);
+int os_munmap(void *addr, size_t length);
+
+#elif DETECT_OS_ANDROID && !defined(__LP64__)
 /* 32-bit needs mmap64 for 64-bit offsets */
 #  define os_mmap(addr, length, prot, flags, fd, offset) \
              mmap64(addr, length, prot, flags, fd, offset)

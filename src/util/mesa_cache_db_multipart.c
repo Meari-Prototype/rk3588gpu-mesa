@@ -11,13 +11,17 @@
 #include "mesa_cache_db_multipart.h"
 #include "u_debug.h"
 
+#if DETECT_OS_WINDOWS
+#include <windows.h>
+
+#include "mesa_cache_db_win32.h"
+#include "u_string.h"
+#endif
+
 bool
 mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
                              const char *cache_path)
 {
-#if DETECT_OS_WINDOWS
-   return false;
-#else
    db->num_parts = debug_get_num_option("MESA_DISK_CACHE_DATABASE_NUM_PARTS", 50);
    db->cache_path = cache_path;
    db->parts = calloc(db->num_parts, sizeof(*db->parts));
@@ -27,16 +31,12 @@ mesa_cache_db_multipart_open(struct mesa_cache_db_multipart *db,
    simple_mtx_init(&db->lock, mtx_plain);
 
    return true;
-#endif
 }
 
 static bool
 mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
                                          unsigned int part)
 {
-#if DETECT_OS_WINDOWS
-   return false;
-#else
    struct mesa_cache_db *db_part;
    bool db_opened = false;
    char *part_path = NULL;
@@ -47,8 +47,13 @@ mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
    if (asprintf(&part_path, "%s/part%u", db->cache_path, part) == -1)
       return false;
 
+#if DETECT_OS_WINDOWS
+   if (!mesa_cache_db_win32_mkdir(part_path))
+      goto free_path;
+#else
    if (mkdir(part_path, 0755) == -1 && errno != EEXIST)
       goto free_path;
+#endif
 
    db_part = calloc(1, sizeof(*db_part));
    if (!db_part)
@@ -69,7 +74,11 @@ mesa_cache_db_multipart_init_part_locked(struct mesa_cache_db_multipart *db,
    /* remove old pre multi-part cache */
    mesa_db_wipe_path(db->cache_path);
 
+#if DETECT_OS_WINDOWS
+   MemoryBarrier();
+#else
    __sync_synchronize();
+#endif
 
    db->parts[part] = db_part;
 
@@ -77,7 +86,6 @@ free_path:
    free(part_path);
 
    return db_opened;
-#endif
 }
 
 static bool

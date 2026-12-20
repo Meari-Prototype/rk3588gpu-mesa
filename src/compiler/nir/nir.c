@@ -2926,6 +2926,11 @@ nir_get_shader_call_payload_src(nir_intrinsic_instr *call)
    case nir_intrinsic_execute_callable:
    case nir_intrinsic_rt_execute_callable:
       return &call->src[1];
+   /* SPV_EXT_shader_invocation_reorder：命中对象的这两条调用指令同样写光线载荷。 */
+   case nir_intrinsic_hit_object_trace_ray:
+      return &call->src[10];
+   case nir_intrinsic_hit_object_execute_shader:
+      return &call->src[1];
    default:
       UNREACHABLE("Not a call intrinsic");
       return NULL;

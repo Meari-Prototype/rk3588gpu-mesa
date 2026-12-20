@@ -705,6 +705,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_shuffle_xor:
    case nir_intrinsic_shuffle_up:
    case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_shuffle_up_intel:
+   case nir_intrinsic_shuffle_down_intel:
    case nir_intrinsic_shuffle_xor_uniform_ir3:
    case nir_intrinsic_shuffle_up_uniform_ir3:
    case nir_intrinsic_shuffle_down_uniform_ir3:
@@ -974,6 +976,27 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_report_ray_intersection:
    case nir_intrinsic_rq_proceed:
    case nir_intrinsic_rq_load:
+   case nir_intrinsic_hit_object_is_empty:
+   case nir_intrinsic_hit_object_is_hit:
+   case nir_intrinsic_hit_object_is_miss:
+   case nir_intrinsic_hit_object_get_ray_tmin:
+   case nir_intrinsic_hit_object_get_ray_tmax:
+   case nir_intrinsic_hit_object_get_current_time:
+   case nir_intrinsic_hit_object_get_ray_flags:
+   case nir_intrinsic_hit_object_get_object_ray_origin:
+   case nir_intrinsic_hit_object_get_object_ray_direction:
+   case nir_intrinsic_hit_object_get_world_ray_origin:
+   case nir_intrinsic_hit_object_get_world_ray_direction:
+   case nir_intrinsic_hit_object_get_object_to_world:
+   case nir_intrinsic_hit_object_get_world_to_object:
+   case nir_intrinsic_hit_object_get_intersection_triangle_vertex_positions:
+   case nir_intrinsic_hit_object_get_instance_custom_index:
+   case nir_intrinsic_hit_object_get_instance_id:
+   case nir_intrinsic_hit_object_get_geometry_index:
+   case nir_intrinsic_hit_object_get_primitive_index:
+   case nir_intrinsic_hit_object_get_hit_kind:
+   case nir_intrinsic_hit_object_get_shader_binding_table_record_index:
+   case nir_intrinsic_hit_object_get_shader_record_buffer_handle:
    case nir_intrinsic_load_ray_triangle_vertex_positions:
    case nir_intrinsic_cmat_extract:
    case nir_intrinsic_cmat_muladd_amd:

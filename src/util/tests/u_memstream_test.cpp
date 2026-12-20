@@ -4,6 +4,37 @@
 #include <gtest/gtest.h>
 #include "memstream.h"
 
+#include <string.h>
+
+#ifdef _WIN32
+#include <windows.h>
+
+/* 数出临时目录里由 GetTempFileName 生成的 MEM????.tmp 文件个数。 */
+static size_t
+count_memstream_temp_files()
+{
+    char path[MAX_PATH];
+    DWORD len = GetTempPathA(MAX_PATH, path);
+    if (len == 0 || len >= MAX_PATH)
+        return 0;
+
+    strcat_s(path, MAX_PATH, "MEM????.tmp");
+
+    size_t count = 0;
+    WIN32_FIND_DATAA data;
+    HANDLE find = FindFirstFileA(path, &data);
+    if (find == INVALID_HANDLE_VALUE)
+        return 0;
+
+    do {
+        count++;
+    } while (FindNextFileA(find, &data));
+
+    FindClose(find);
+    return count;
+}
+#endif
+
 class MemStreamTest : public ::testing::Test {
 protected:
     struct u_memstream mem;
@@ -96,4 +127,35 @@ TEST_F(MemStreamTest, MultipleFlushes) {
 
     EXPECT_STREQ(buffer, data);
     EXPECT_EQ(size, data_len);
+}
+
+/* Windows 上 u_memstream 用临时文件实现。一次打开、写入、关闭之后，临时目录里
+ * 不应多出 MEM????.tmp 文件；进程中途被结束时，该文件同样由系统删除。 */
+TEST(MemStreamTempFileTest, NoTempFileLeftAfterClose)
+{
+#ifndef _WIN32
+    GTEST_SKIP() << "非 Windows 平台使用 open_memstream，不创建临时文件";
+#else
+    const size_t before = count_memstream_temp_files();
+
+    struct u_memstream mem;
+    char *buffer = nullptr;
+    size_t size = 0;
+
+    ASSERT_TRUE(u_memstream_open(&mem, &buffer, &size));
+
+    const char *data = "Hello, world!";
+    const size_t data_len = strlen(data);
+    ASSERT_EQ(fwrite(data, 1, data_len, mem.f), data_len);
+
+    u_memstream_close(&mem);
+
+    /* 关闭时仍须把内容读到调用者的缓冲区。 */
+    ASSERT_NE(buffer, nullptr);
+    EXPECT_STREQ(buffer, data);
+    EXPECT_EQ(size, data_len);
+    free(buffer);
+
+    EXPECT_LE(count_memstream_temp_files(), before);
+#endif
 }

@@ -148,7 +148,7 @@ option(
   'gallium-rusticl-enable-drivers',
   type : 'array',
   value : ['auto'],
-  choices : ['auto', 'asahi', 'freedreno', 'radeonsi'],
+  choices : ['auto', 'asahi', 'freedreno', 'radeonsi', 'panfrost'],
   description : 'List of gallium drivers for which rusticl will be enabled ' +
                 'by default',
 )
@@ -864,4 +864,61 @@ option(
   'spirv-tools',
   type : 'feature',
   description : 'Use SPIRV-Tools for dumping SPIR-V for debugging purposes (required by CLC)'
+)
+
+# rk3588gpu-win（RK3588 Windows 内核驱动 rk3588gpu.sys 上的 PanVK）：本地补丁新增的五个选项，见下面各项。
+option(
+  'panthor-win',
+  type : 'feature',
+  value : 'disabled',
+  description : 'Windows：PanVK 用原生 WDDM kmod 后端（pan_wddm_kmod.c）与头替身（rk3588gpu-win/mesa/winshim）编译。W1（libdrm 子集）已退役，不再充当 libdrm'
+)
+
+option(
+  'panthor-linux-guest',
+  type : 'feature',
+  value : 'disabled',
+  description : 'Linux 来宾：PanVK 用 WDDM kmod 后端（pan_wddm_kmod.c）经 libdxcore 调 D3DKMT*，不编 DRM 后端、不依赖 libdrm'
+)
+
+option(
+  'pan-precomp-dir',
+  type : 'string',
+  value : '',
+  description : 'libpan 预编译着色器目录（每架构 libpan_vN.cpp/.h、libpan_shaders_vN.c/.h；另有 libpoly.cpp/.h）；非空时不找 mesa_clc/vtn_bindgen2/panfrost_compile'
+)
+
+option(
+  'rk3588gpu-driver-dir',
+  type : 'string',
+  value : '',
+  description : 'rk3588gpu-win 主仓库 driver/ 目录（共享契约头 rk3588gpu_wddm.h、rk3588gpu_uapi.h 所在处，kmod 后端、d3d10umd、D3D12 与 rockchip 两个写表库都用它）；空 = 源码根目录的 ../../../driver'
+)
+
+option(
+  'panthor-win-shim-dir',
+  type : 'string',
+  value : '',
+  description : 'POSIX/libdrm 头替身目录（include/ 下 7 个替身头，无实现）；空 = 源码根目录的 ../../winshim（rk3588gpu-win/mesa/winshim）。原 panthor-win-w1-dir（W1 源码目录）已不用'
+)
+
+# rk3588gpu-win（D12-LOAD-BUILD）：D3D12 用户态驱动 rk3588gpu_umd12.dll（独立 DLL，
+# 不依赖 PanVK；只导出 OpenAdapter12）。主档（PanVK 档）加 true 时编
+# src/panfrost/d3d12/；关闭时构建结果与没有本目录时相同。前端含 WDK 头
+# d3d12umddi.h（普通 SDK 没有），构建脚本要先把 WDK 的 um/ 与 shared/ 前插进
+# INCLUDE（rk3588gpu-win 的 mesa\build.ps1 -D3d12 档）。
+option(
+  'panfrost-d3d12',
+  type : 'boolean',
+  value : false,
+  description : 'Windows：D3D12 用户态驱动 rk3588gpu_umd12.dll（模块文档 gpu-win docs/d3d12/loading/build-load/）；要 WDK 头 d3d12umddi.h 在 INCLUDE'
+)
+
+# 仅编译 Valhall v10（Mali-G610）按架构展开的库：关闭时构建结果与上游完全一致；
+# 开启时 PanVK 跳过 v6/v7/v12/v13，Gallium panfrost 跳过 v12/v13，无单测档的 D3D12 跳过 v12/v13。
+option(
+  'panfrost-v10-only',
+  type : 'boolean',
+  value : false,
+  description : 'Build only Mali Valhall v10 per-arch Panfrost/PanVK libraries (default false)'
 )

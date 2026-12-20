@@ -1,0 +1,5 @@
+[wrap-git]
+directory = dxil-spirv
+url = https://github.com/HansKristian-Work/dxil-spirv.git
+revision = bb7e3607b8689d49faef6ee00277bf6184ad001f
+depth = 1

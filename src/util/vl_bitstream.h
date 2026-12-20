@@ -87,13 +87,48 @@ vl_bitstream_write_byte_start_code(struct vl_bitstream_encoder *enc, uint8_t val
    enc->offset = offset;
 }
 
+/* 内部缓冲（调用者不给缓冲时的那一块）按需加长到至少 enc->offset + needed 字节。
+ * 分配失败按溢出处理：调用方看到的仍是 overflow，不会读到半截码流。 */
+static inline bool
+vl_bitstream_grow_buffer(struct vl_bitstream_encoder *enc, uint32_t needed)
+{
+   uint32_t new_size = enc->bits_buffer_size * 2;
+   uint32_t required = enc->offset + needed;
+   uint8_t *bits;
+
+   if (new_size < required)
+      new_size = required;
+
+   bits = realloc(enc->bits, new_size);
+   if (bits == NULL) {
+      enc->overflow = true;
+      return false;
+   }
+
+   enc->bits = bits;
+   enc->bits_buffer_size = new_size;
+   return true;
+}
+
 static inline bool
 vl_bitstream_verify_buffer(struct vl_bitstream_encoder *enc, uint32_t bytes_to_write)
 {
+   /* 内部缓冲只以 VL_BITSTREAM_MAX_BUFFER 起步，装不下就加长：两遍取长度的第一遍
+    * 因此报出真实长度，超过 256 字节的合法参数集不会被静默截断。写指针的余量除
+    * bytes_to_write 外多留 4 字节，给 vl_bitstream_write_byte_start_code 的防竞争
+    * 字节（它一次最多写 2 字节，而 vl_bitstream_put_bits 只按 4 字节核对）。
+    *
+    * 外部缓冲的容量由调用者给，行为不变：装不下就置 overflow 并停写，由调用方按
+    * 自己的长度判据报错。 */
+   uint32_t reserve = enc->internal_buffer ? 4 : 0;
+
    if (enc->overflow)
       return false;
 
-   if (enc->offset + bytes_to_write > enc->bits_buffer_size) {
+   if (enc->offset + bytes_to_write + reserve > enc->bits_buffer_size) {
+      if (enc->internal_buffer)
+         return vl_bitstream_grow_buffer(enc, bytes_to_write + reserve);
+
       enc->overflow = true;
       return false;
    }

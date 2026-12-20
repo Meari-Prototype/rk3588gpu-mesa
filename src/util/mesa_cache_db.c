@@ -9,14 +9,21 @@
 
 #include "detect_os.h"
 
-#if DETECT_OS_WINDOWS == 0
-
-#include <fcntl.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if DETECT_OS_WINDOWS
+#include <windows.h>
+
+#include "mesa_cache_db_win32.h"
+#include "u_atomic.h"
+#include "u_string.h"
+#else
+#include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
+#endif
 
 #include "crc32.h"
 #include "disk_cache.h"
@@ -30,12 +37,6 @@
 
 #define MESA_CACHE_DB_VERSION          1
 #define MESA_CACHE_DB_MAGIC            "MESA_DB"
-
-struct PACKED mesa_db_file_header {
-   char magic[8];
-   uint32_t version;
-   uint64_t uuid;
-};
 
 struct PACKED mesa_cache_db_file_entry {
    cache_key key;
@@ -87,7 +88,11 @@ static inline bool mesa_db_write_data(FILE *file, const void *data, size_t size)
 
 static inline bool mesa_db_truncate(FILE *file, long pos)
 {
+#if DETECT_OS_WINDOWS
+   return mesa_cache_db_win32_truncate(file, pos);
+#else
    return !ftruncate(fileno(file), pos);
+#endif
 }
 
 static bool
@@ -99,6 +104,9 @@ mesa_db_close_file(struct mesa_cache_db_file *db_file);
 static int
 mesa_db_flock(FILE *file, int op)
 {
+#if DETECT_OS_WINDOWS
+   return mesa_cache_db_win32_flock(file, op);
+#else
    int ret;
 
    do {
@@ -106,6 +114,7 @@ mesa_db_flock(FILE *file, int op)
    } while (ret < 0 && errno == EINTR);
 
    return ret;
+#endif
 }
 
 static bool
@@ -165,7 +174,23 @@ mesa_db_generate_uuid(void)
     * because UUID is updated rarely. It's nice to make UUID meaningful
     * and incremental by adding the timestamp to it, which also prevents
     * the potential collisions. */
+#if DETECT_OS_WINDOWS
+   /*
+    * Windows 的 rand() 在 MSVC 运行时每个线程各有种子，同一秒内两个线程首次调用
+    * 得到同一个值；而上半 32 位只精确到秒。于是分区数据库在主线程创建、在缓存
+    * 队列线程压实时会生成同一个 uuid，另一个缓存实例据此判断文件没有改写，继续
+    * 用旧的索引，看不到新条目。改用进程号与进程内递增的计数：同一进程内连续两
+    * 次不同；不同进程首次取值一般也不同，但进程号只取低 16 位，低 16 位相同的
+    * 两个进程仍可能碰撞。
+    */
+   static uint32_t counter;
+   uint64_t sequence = p_atomic_inc_return(&counter) & 0xffff;
+   uint64_t process = (uint64_t) (GetCurrentProcessId() & 0xffff) << 16;
+
+   return ((os_time_get() / 1000000) << 32) | process | sequence;
+#else
    return ((os_time_get() / 1000000) << 32) | rand();
+#endif
 }
 
 static bool
@@ -415,6 +440,9 @@ mesa_db_reload(struct mesa_cache_db *db)
 static FILE *
 mesa_db_fopen(const char *path)
 {
+#if DETECT_OS_WINDOWS
+   return mesa_cache_db_win32_fopen(path);
+#else
    /* The fopen("r+b") mode doesn't auto-create new file, hence we need to
     * explicitly create the file first.
     */
@@ -427,6 +455,7 @@ mesa_db_fopen(const char *path)
       close(fd);
 
    return f;
+#endif
 }
 
 static bool
@@ -485,7 +514,11 @@ mesa_db_remove_file(struct mesa_cache_db_file *db_file,
    if (asprintf(&db_file->path, "%s/%s", cache_path, filename) == -1)
       return false;
 
+#if DETECT_OS_WINDOWS
+   mesa_cache_db_win32_unlink(db_file->path);
+#else
    unlink(db_file->path);
+#endif
 
    return true;
 }
@@ -751,6 +784,10 @@ void
 mesa_cache_db_set_size_limit(struct mesa_cache_db *db,
                              uint64_t max_cache_size)
 {
+#if DETECT_OS_WINDOWS
+   max_cache_size = mesa_cache_db_win32_clamp_part_size(max_cache_size);
+#endif
+
    db->max_cache_size = max_cache_size;
 }
 
@@ -1075,5 +1112,3 @@ fail:
 
    return 0;
 }
-
-#endif /* DETECT_OS_WINDOWS */

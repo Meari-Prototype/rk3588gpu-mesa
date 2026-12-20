@@ -1063,7 +1063,19 @@ nir_src_parent_instr(const nir_src *src)
 {
    assert(!nir_src_is_if(src));
 
-   /* Because it is not an if, the tag is 0, therefore we do not need to mask */
+   /* 不是 if，tag 为 0，因此不需要掩码 */
+   return (nir_instr *)(src->_parent);
+}
+
+/* 上游主线把 nir_src_parent_instr 更名为 nir_src_use_instr；这里按主线原样
+ * 补上新名字，供从主线移植的代码使用，旧名字与其调用方不变。
+ */
+static inline nir_instr *
+nir_src_use_instr(const nir_src *src)
+{
+   assert(!nir_src_is_if(src));
+
+   /* 不是 if，tag 为 0，因此不需要掩码 */
    return (nir_instr *)(src->_parent);
 }
 
@@ -3235,6 +3247,16 @@ typedef struct nir_block {
    struct u_sparse_bitset live_out;
 } nir_block;
 
+/* 与上游主线的 nir_block_num_preds 同名同义：返回前驱块的个数。主线的
+ * predecessors 是 util_dynarray，这里的 predecessors 是 struct set，个数
+ * 取 entries。
+ */
+static inline size_t
+nir_block_num_preds(const nir_block *block)
+{
+   return block->predecessors.entries;
+}
+
 static inline bool
 nir_block_is_reachable(nir_block *b)
 {
@@ -5157,6 +5179,7 @@ bool nir_inline_functions(nir_shader *shader);
 void nir_cleanup_functions(nir_shader *shader);
 bool nir_link_shader_functions(nir_shader *shader,
                                const nir_shader *link_shader);
+bool nir_shader_fully_linked(const nir_shader *shader);
 bool nir_lower_calls_to_builtins(nir_shader *s);
 
 void nir_find_inlinable_uniforms(nir_shader *shader);
@@ -6483,6 +6506,7 @@ bool nir_opt_large_constants(nir_shader *shader,
 
 bool nir_opt_licm(nir_shader *shader);
 bool nir_opt_loop(nir_shader *shader);
+bool nir_opt_loop_fuse(nir_shader *shader);
 
 bool nir_opt_loop_unroll(nir_shader *shader);
 

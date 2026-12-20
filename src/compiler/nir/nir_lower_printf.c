@@ -28,6 +28,19 @@
 #include "util/u_math.h"
 #include "util/u_printf.h"
 
+static unsigned
+printf_args_size(const u_printf_info *info)
+{
+   unsigned size = 0;
+
+   for (unsigned i = 0; i < info->num_args; i++) {
+      size += info->arg_sizes[i];
+      size = align(size, 4);
+   }
+
+   return size;
+}
+
 static bool
 lower_printf_intrin(nir_builder *b, nir_intrinsic_instr *prntf, void *_options)
 {
@@ -68,16 +81,16 @@ lower_printf_intrin(nir_builder *b, nir_intrinsic_instr *prntf, void *_options)
    }
 
    uint32_t fmt_str_id = nir_intrinsic_fmt_idx(prntf);
+   assert(fmt_str_id - 1 < b->shader->printf_info_count && "must be in-bounds");
+   const u_printf_info *printf_info = &b->shader->printf_info[fmt_str_id - 1];
+
    if (options->hash_format_strings) {
       /* Rather than store the index of the format string, instead store the
        * hash of the format string itself. This is invariant across shaders
        * which may be more convenient.
        */
-      assert(fmt_str_id - 1 < b->shader->printf_info_count && "must be in-bounds");
-
-      u_printf_singleton_add(&b->shader->printf_info[fmt_str_id - 1], 1);
-      uint32_t hash = u_printf_hash(&b->shader->printf_info[fmt_str_id - 1]);
-      fmt_str_id = hash;
+      u_printf_singleton_add(printf_info, 1);
+      fmt_str_id = u_printf_hash(printf_info);
    }
 
    /* Atomic add a buffer size counter to determine where to write. If
@@ -87,14 +100,14 @@ lower_printf_intrin(nir_builder *b, nir_intrinsic_instr *prntf, void *_options)
       nir_build_deref_cast(b, buffer_addr, nir_var_mem_global,
                            glsl_array_type(glsl_uint8_t_type(), 0, 1), 0);
 
-   /* Align the struct size to 4 */
    nir_deref_instr *args = nir_src_as_deref(prntf->src[0]);
 
    int args_size = 0;
    int fmt_str_id_size = 4;
    if (args != NULL) {
       assert(glsl_type_is_struct_or_ifc(args->type));
-      args_size = align(glsl_get_cl_size(args->type), 4);
+      assert(printf_info->num_args == glsl_get_length(args->type));
+      args_size = printf_args_size(printf_info);
    }
 
    /* Increment the counter at the beginning of the buffer */
@@ -138,17 +151,56 @@ lower_printf_intrin(nir_builder *b, nir_intrinsic_instr *prntf, void *_options)
       /* Write the format args */
       for (unsigned i = 0; i < glsl_get_length(args->type); ++i) {
          nir_deref_instr *arg_deref = nir_build_deref_struct(b, args, i);
-         nir_def *arg = nir_load_deref(b, arg_deref);
          const struct glsl_type *arg_type = arg_deref->type;
 
          unsigned field_offset = glsl_get_struct_field_offset(args->type, i);
+         assert(field_offset % 4 == 0);
+
+         /* Long-vector arguments are packed as arrays of scalars.  Store
+          * them one element at a time.
+          */
+         /* 数组字段的起点与其他参数一样按 4 字节对齐；数组内各元素紧排，
+          * 第 e 个元素在字段起点加 e 个元素尺寸处（布尔元素按 32 位计）。
+          * u_printf_impl 读数组参数时元素步长是 arg_sizes 除以分量数，读完
+          * 再把读位置按 4 对齐，与这里的布局一致。
+          */
+         if (glsl_type_is_array(arg_type)) {
+            const struct glsl_type *elem_type = glsl_get_array_element(arg_type);
+            const bool elem_is_boolean = glsl_type_is_boolean(elem_type);
+            const struct glsl_type *store_type =
+               elem_is_boolean ? glsl_uint_type() : elem_type;
+            const unsigned elem_size = glsl_get_bit_size(store_type) / 8;
+            for (unsigned e = 0; e < glsl_get_length(arg_type); ++e) {
+               nir_def *elem =
+                  nir_load_deref(b, nir_build_deref_array_imm(b, arg_deref, e));
+               if (elem_is_boolean)
+                  elem = nir_b2i32(b, elem);
+               nir_def *elem_offset =
+                  nir_iadd_imm(b, offset,
+                               fmt_str_id_size + field_offset + e * elem_size);
+               nir_deref_instr *dst_elem_deref =
+                  nir_build_deref_array(b, buffer, elem_offset);
+               dst_elem_deref = nir_build_deref_cast(b, &dst_elem_deref->def,
+                                                     nir_var_mem_global,
+                                                     store_type, 0);
+               dst_elem_deref->cast.align_mul = MIN2(4, elem_size);
+               nir_store_deref(b, dst_elem_deref, elem, ~0);
+            }
+            continue;
+         }
+
+         nir_def *arg = nir_load_deref(b, arg_deref);
+         if (glsl_type_is_boolean(arg_type)) {
+            arg = nir_b2i32(b, arg);
+            arg_type = glsl_vector_type(GLSL_TYPE_UINT, arg->num_components);
+         }
+
          nir_def *arg_offset =
             nir_iadd_imm(b, offset, fmt_str_id_size + field_offset);
          nir_deref_instr *dst_arg_deref =
             nir_build_deref_array(b, buffer, arg_offset);
          dst_arg_deref = nir_build_deref_cast(b, &dst_arg_deref->def,
                                            nir_var_mem_global, arg_type, 0);
-         assert(field_offset % 4 == 0);
          dst_arg_deref->cast.align_mul = 4;
          nir_store_deref(b, dst_arg_deref, arg, ~0);
       }
@@ -236,14 +288,15 @@ nir_vprintf_fmt(nir_builder *b, unsigned ptr_bit_size, const char *fmt, va_list 
 
       ASSERTED nir_def *def = va_arg(ap, nir_def *);
       assert(def->bit_size / 8 == arg_size);
-      arg_size *= def->num_components;
+      arg_size *= def->num_components == 3 ? 4 : def->num_components;
 
       info.num_args++;
       info.arg_sizes = reralloc(b->shader, info.arg_sizes, unsigned,
                                 info.num_args);
       info.arg_sizes[info.num_args - 1] = arg_size;
 
-      args_size += arg_size;
+      /* Match u_printf, which 4-aligns the read cursor after each argument. */
+      args_size = align(args_size + arg_size, 4);
    }
    va_end(ap);
 
@@ -257,7 +310,7 @@ nir_vprintf_fmt(nir_builder *b, unsigned ptr_bit_size, const char *fmt, va_list 
 
    uint32_t total_size = sizeof(uint32_t); /* identifier */
    for (unsigned a = 0; a < info.num_args; a++)
-      total_size += info.arg_sizes[a];
+      total_size = align(total_size + info.arg_sizes[a], 4);
 
    nir_push_if(b, nir_ilt(b, nir_iadd_imm(b, buffer_offset, total_size),
                           nir_load_printf_buffer_size(b)));
@@ -276,7 +329,7 @@ nir_vprintf_fmt(nir_builder *b, unsigned ptr_bit_size, const char *fmt, va_list 
          nir_store_global(b, def, nir_iadd_imm(b, store_addr, store_offset),
                           .align_mul = 4);
 
-         store_offset += info.arg_sizes[a];
+         store_offset = align(store_offset + info.arg_sizes[a], 4);
       }
       va_end(ap);
    }

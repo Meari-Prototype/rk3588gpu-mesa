@@ -42,6 +42,7 @@ vtn_handle_cooperative_type(struct vtn_builder *b, struct vtn_value *val,
    enum glsl_cmat_use use = vtn_cooperative_matrix_use_to_glsl(vtn_constant_uint(b, w[6]));
 
    val->type->base_type = vtn_base_type_cooperative_matrix;
+   val->type->length = 1;
    vtn_fail_if(!glsl_type_is_numeric(component_type->type),
                "OpTypeCooperativeMatrixKHR "
                "Component Type must be a scalar numerical type.");
@@ -262,7 +263,7 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
          if (ssa->is_variable) {
             deref = nir_build_deref_var(&b->nb, ssa->var);
             def = &deref->def;
-         } else if (glsl_type_is_vector_or_scalar(ssa->type)) {
+         } else if (glsl_type_is_vector_or_scalar(ssa->type->type)) {
             def = ssa->def;
          } else
             def = ssa->elems[0]->def;
@@ -358,8 +359,8 @@ vtn_handle_cooperative_alu(struct vtn_builder *b, struct vtn_value *dest_val,
          nir_deref_instr *mat = vtn_get_cmat_deref(b, w[3]);
 
          struct vtn_ssa_value *scalar_val = vtn_ssa_value(b, w[4]);
-         vtn_assert(glsl_type_is_scalar(scalar_val->type));
-         nir_op op = glsl_type_is_integer(scalar_val->type) ? nir_op_imul : nir_op_fmul;
+         vtn_assert(glsl_type_is_scalar(scalar_val->type->type));
+         nir_op op = glsl_type_is_integer(scalar_val->type->type) ? nir_op_imul : nir_op_fmul;
 
          nir_deref_instr *dst = vtn_create_cmat_temporary(b, dst_type->type, "cmat_times_scalar");
          nir_cmat_scalar_op(&b->nb, &dst->def, &mat->def, scalar_val->def,
@@ -377,15 +378,15 @@ struct vtn_ssa_value *
 vtn_cooperative_matrix_extract(struct vtn_builder *b, struct vtn_ssa_value *mat,
                                const uint32_t *indices, unsigned num_indices)
 {
-   vtn_assert(glsl_type_is_cmat(mat->type));
+   vtn_assert(glsl_type_is_cmat(mat->type->type));
    nir_deref_instr *mat_deref = vtn_get_deref_for_ssa_value(b, mat);
 
    vtn_assert(num_indices == 1);
    nir_def *index = nir_imm_intN_t(&b->nb, indices[0], 32);
 
-   const struct glsl_type *element_type = glsl_get_cmat_element(mat->type);
+   const struct vtn_type *element_type = mat->type->component_type;
    struct vtn_ssa_value *ret = vtn_create_ssa_value(b, element_type);
-   ret->def = nir_cmat_extract(&b->nb, glsl_get_bit_size(element_type), &mat_deref->def, index);
+   ret->def = nir_cmat_extract(&b->nb, glsl_get_bit_size(element_type->type), &mat_deref->def, index);
    return ret;
 }
 
@@ -394,7 +395,7 @@ vtn_cooperative_matrix_insert(struct vtn_builder *b, struct vtn_ssa_value *mat,
                               struct vtn_ssa_value *insert, const uint32_t *indices,
                               unsigned num_indices)
 {
-   vtn_assert(glsl_type_is_cmat(mat->type));
+   vtn_assert(glsl_type_is_cmat(mat->type->type));
    nir_deref_instr *mat_deref = vtn_get_deref_for_ssa_value(b, mat);
 
    vtn_assert(num_indices == 1);
@@ -403,7 +404,7 @@ vtn_cooperative_matrix_insert(struct vtn_builder *b, struct vtn_ssa_value *mat,
    nir_deref_instr *dst = vtn_create_cmat_temporary(b, mat_deref->type, "cmat_insert");
    nir_cmat_insert(&b->nb, &dst->def, insert->def, &mat_deref->def, index);
 
-   struct vtn_ssa_value *ret = vtn_create_ssa_value(b, dst->type);
+   struct vtn_ssa_value *ret = vtn_create_ssa_value(b, mat->type);
    vtn_set_ssa_value_var(b, ret, dst->var);
    return ret;
 }

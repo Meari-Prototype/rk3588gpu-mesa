@@ -26,6 +26,14 @@
 #include "util/macros.h"
 #include "util/u_atomic.h"
 
+/* rk3588gpu-win：本文件在用户态执行 `mrs ctr_el0` 与 `dc cvac`/`dc civac`。Windows
+ * 不放行这两类指令，进程会以 STATUS_ILLEGAL_INSTRUCTION（0xC000001D）退出
+ * 。meson 在 Windows 上选的是 cache_ops_windows.c；这一条
+ * 让"某个构建又把它链回去"在编译期就停住，而不是等到开发板上整条 Vulkan 线退出。 */
+#ifdef _WIN32
+#error "cache_ops_aarch64.c reads CTR_EL0 and issues DC CVAC/DC CIVAC in user mode; Windows must use cache_ops_windows.c"
+#endif
+
 static uint32_t
 get_ctr_el0(void)
 {
