@@ -45,4 +45,13 @@ panfrost_create_kms_dumb_buffer_for_resource(struct pipe_resource *rsc,
                                              struct renderonly *ro,
                                              struct winsys_handle *out_handle);
 
+#ifdef _WIN32
+struct pan_kmod_dev;
+/* Windows 建屏入口（不经 fd）。kmod_dev 所有权一经传入即归 screen，
+ * 规则见 pan_public.h 的 panfrost_create_screen。 */
+struct pipe_screen *
+panfrost_wddm_screen_create(struct pan_kmod_dev *kmod_dev,
+                            const struct pipe_screen_config *config);
+#endif
+
 #endif /* __PAN_DRM_PUBLIC_H__ */

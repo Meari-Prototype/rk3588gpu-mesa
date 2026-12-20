@@ -95,6 +95,16 @@ void
 d3d12_video_encoder_flush(struct pipe_video_codec *codec);
 
 /**
+ * 取回最近一次 flush 中关闭录制命令列表的结果。
+ *
+ * flush 的返回值是 void，关闭失败时错误不会经它带出；前端在 flush 返回后调用本函数
+ * 同步取得结果。失败时该帧的命令列表没有提交，也没有发出 Signal，
+ * 对应的完成栅栏不会完成。
+ */
+HRESULT
+d3d12_video_encoder_get_last_flush_result(struct pipe_video_codec *codec);
+
+/**
  * Waits until the async work from the fenceValue has been completed in the device
  * and releases the in-flight resources
  */
@@ -457,7 +467,17 @@ struct EncodedBitstreamResolvedMetadata
    ComPtr<ID3D12Resource> spBuffer;
    uint64_t bufferSize = 0;
 
+   /* 解析结果的写入目标：DEFAULT 堆、初始 COMMON。解析列表只写这份缓冲，
+     随后由复制队列把同样的字节复制到上面的主机回读缓冲。回读堆既不允许
+     解析所需的 VIDEO_ENCODE_WRITE，也不能作为 VIDEO_ENCODE_WRITE 的显式
+     屏障目标，因此解析不能直接写回读缓冲。 */
+   ComPtr<ID3D12Resource> m_spResolvedMetadataTarget;
    ComPtr<ID3D12Resource> m_spMetadataOutputBuffer;
+   /* 帧 PSNR 的解析写入目标：DEFAULT 堆、初始 COMMON。前端交来的 PSNR 缓冲
+      位于回读堆，解析不能直接写它；解析完由复制列表把同样的字节复制到那份
+      缓冲，前端仍按原缓冲取用。 */
+   ComPtr<ID3D12Resource> m_spFramePsnrTarget;
+   uint64_t m_FramePsnrTargetSize = 0;
    /*
    * We need to store a snapshot of the encoder state
    * below as when get_feedback processes this other
@@ -504,17 +524,37 @@ struct EncodedBitstreamResolvedMetadata
    * stream from EncodeFrame.
    */
    std::vector<ComPtr<ID3D12Resource>> spStagingBitstreams;
+   /* 后置头部模式下 EncodeFrame 的写入目标：DEFAULT 堆、初始 COMMON。
+      非 IO 一致的视频引擎不接受编码输出落在回读堆，因此执行完再由复制队列
+      复制到上面的主机暂存缓冲，get_feedback 只映射那份主机缓冲。 */
+   std::vector<ComPtr<ID3D12Resource>> spStagingBitstreamTargets;
    D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM_NOTIFICATION_MODE SubregionNotificationMode;
    std::vector<ComPtr<ID3D12Resource>> pspSubregionSizes;
    std::vector<ComPtr<ID3D12Resource>> pspSubregionOffsets;
+   /* 每片的输出报告目标：DEFAULT 堆、初始 COMMON，EncodeFrame 只写这两组。
+      编码完由该片的复制列表把内容复制到上面的主机回读资源，
+      get_slice_bitstream_data 在这之后才映射那两个资源。 */
+   std::vector<ComPtr<ID3D12Resource>> pspSubregionSizesTargets;
+   std::vector<ComPtr<ID3D12Resource>> pspSubregionOffsetsTargets;
    std::vector<ComPtr<ID3D12Fence>> pspSubregionFences;
+   /* 每片读回完成的栅栏，作为该片的 slice fence 交给前端：栅栏发信号时
+      该片的码流、大小与偏移都已经复制到主机缓冲。
+      栅栏对象按槽位长期持有，前端可能还握着它们的 d3d12_fence 引用。 */
+   std::vector<ComPtr<ID3D12Fence>> pspSliceCopyDoneFences;
+   std::vector<UINT64> ppSliceCopyDoneFenceValues;
+   /* 本帧按片复制了几份码流；整帧模式为 0，flush 与复制录制据此区分两种模式 */
+   uint32_t m_numSliceReadbacks = 0;
    // Needed to convert psp* above from array of ComPtr<ID3D12XXX> to array of ID3D12XXX*
    std::vector<ID3D12Resource*> ppSubregionSizes;
    std::vector<ID3D12Resource*> ppSubregionOffsets;
+   /* 交给 EncodeFrame 的输出报告目标，与上面的主机回读资源一一对应 */
+   std::vector<ID3D12Resource*> ppSubregionSizesTargets;
+   std::vector<ID3D12Resource*> ppSubregionOffsetsTargets;
    std::vector<UINT64> ppResolvedSubregionSizes;
    std::vector<UINT64> ppResolvedSubregionOffsets;
    std::vector<ID3D12Fence*> ppSubregionFences;
    std::vector<d3d12_unique_fence> pSubregionPipeFences;
+   std::vector<d3d12_unique_fence> pSliceCopyDonePipeFences;
    std::vector<UINT64> pSubregionBitstreamsBaseOffsets;
    std::vector<UINT64> ppSubregionFenceValues;
    /* Slice headers written before each slices */
@@ -590,6 +630,8 @@ struct d3d12_video_encoder
    uint64_t            m_LastSliceFenceValue = 1u;
    uint64_t            m_ResidencyFenceValue = 0u;
    bool                m_bPendingWorkNotFlushed = false;
+   /* 最近一次 flush 中关闭录制命令列表的结果，由前端在 flush 返回后同步取回 */
+   HRESULT             m_lastFlushResult = S_OK;
 
    ComPtr<ID3D12VideoDevice3>            m_spD3D12VideoDevice;
    ComPtr<ID3D12VideoDevice4>            m_spD3D12VideoDevice4;
@@ -598,10 +640,15 @@ struct d3d12_video_encoder
    ComPtr<ID3D12VideoEncoderHeap1>       m_spVideoEncoderHeap1;
    ComPtr<ID3D12CommandQueue>            m_spEncodeCommandQueue;
    ComPtr<ID3D12CommandQueue>            m_spResolveCommandQueue;
+   /* 视频编码命令列表没有复制操作，编码器另建一条 COPY 队列与列表把码流读回到主机缓冲 */
+   ComPtr<ID3D12CommandQueue>            m_spCopyCommandQueue;
    ComPtr<ID3D12VideoEncodeCommandList2> m_spEncodeCommandList;
    ComPtr<ID3D12VideoEncodeCommandList2> m_spResolveCommandList;
+   ComPtr<ID3D12GraphicsCommandList>     m_spCopyCommandList;
    ComPtr<ID3D12VideoEncodeCommandList4> m_spEncodeCommandList4;
    ComPtr<ID3D12VideoEncodeCommandList4> m_spResolveCommandList4;
+   /* 解析列表执行完成的栅栏，复制队列等它之后再执行码流读回 */
+   ComPtr<ID3D12Fence>                   m_spResolveDoneFence;
 
    std::unique_ptr<d3d12_video_encoder_references_manager_interface> m_upDPBManager;
    std::shared_ptr<d3d12_video_dpb_storage_manager_interface>        m_upDPBStorageManager;
@@ -642,6 +689,17 @@ struct d3d12_video_encoder
 
       ComPtr<ID3D12CommandAllocator> m_spCommandAllocator;
       ComPtr<ID3D12CommandAllocator> m_spResolveCommandAllocator;
+      ComPtr<ID3D12CommandAllocator> m_spCopyCommandAllocator;
+
+      /* 每片一份内部 DEFAULT 码流缓冲：EncodeFrame 只写它，随后由复制队列
+         把内容复制到主机交来的缓冲。非 IO 一致的视频引擎不接受主机交来的
+         READBACK 堆作为压缩码流，因此编码输出不能直接用那份缓冲。 */
+      std::vector<struct pipe_resource *> m_spBitstreamShadowBuffers;
+
+      /* 切片模式下每片一条复制列表与分配器：每片的读回只等本片的编码栅栏，
+         前端可以在其余切片仍在编码时取走已经完成的片。 */
+      std::vector<ComPtr<ID3D12CommandAllocator>> m_spSliceCopyCommandAllocators;
+      std::vector<ComPtr<ID3D12GraphicsCommandList>> m_spSliceCopyCommandLists;
 
       struct d3d12_fence* m_InputSurfaceFence = NULL;
       uint64_t m_InputSurfaceFenceValue = 0;

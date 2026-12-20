@@ -1253,6 +1253,19 @@ struct zink_resource_object {
    bool coherent;
    bool is_aux;
    bool immutable_handle;
+   /* 建时带 winsys_handle（内存对象导入与 resource_from_handle 都算）。与
+    * immutable_handle 分开：后者只在 resource_from_handle 置，帧缓冲路径还按它
+    * 选临时附件，不能改它的含义 */
+   bool imported;
+   /* 建时带用户内存（resource_from_user_memory） */
+   bool from_user_mem;
+#ifdef _WIN32
+   /* Windows 的 HANDLE（本头见不到 windows.h）：第一次导出时由
+    * vkGetMemoryWin32HandleKHR 取得、留在对象上的 NT 句柄。Vulkan 规定同一块内存
+    * 的 NT 句柄只能取一次，之后每次导出交出它的副本；对象销毁时关闭。为空表示
+    * 没有导出过 */
+   void *export_handle;
+#endif
 };
 
 /* "gfx" includes mesh here */
@@ -1390,6 +1403,17 @@ struct zink_screen {
    unsigned buffer_rebind_counter;
    unsigned image_rebind_counter;
    unsigned robust_ctx_count;
+#ifdef _WIN32
+   /* resource_get_handle 在 Windows 上导出 GL 对象的计数，原子增加。
+    * w32x_reject_count 的下标是拒绝原因（zink_export_win32.h 的
+    * enum zink_w32x_reason）。每种原因与成功导出都只在第一次写日志，此后只
+    * 计数；屏销毁时写一行汇总。本头也被 C++ 文件包含，而那个头只能按 C 编译
+    * （数组的指定初始化），所以这里不包含它，按 ZINK_W32X_COUNT_SLOTS 定
+    * 大小，zink_resource.c 用静态断言保证不少于原因的个数 */
+#define ZINK_W32X_COUNT_SLOTS 16
+   unsigned w32x_reject_count[ZINK_W32X_COUNT_SLOTS];
+   unsigned w32x_export_count;
+#endif
 
    struct hash_table dts;
    simple_mtx_t dt_lock;

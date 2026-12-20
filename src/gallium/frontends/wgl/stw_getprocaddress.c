@@ -85,6 +85,16 @@ static const struct stw_extension_entry stw_extension_entries[] = {
    STW_EXTENSION_ENTRY( wglMakeContextCurrentARB ),
    STW_EXTENSION_ENTRY( wglGetCurrentReadDCARB ),
 
+   /* WGL_NV_DX_interop */
+   STW_EXTENSION_ENTRY( wglDXSetResourceShareHandleNV ),
+   STW_EXTENSION_ENTRY( wglDXOpenDeviceNV ),
+   STW_EXTENSION_ENTRY( wglDXCloseDeviceNV ),
+   STW_EXTENSION_ENTRY( wglDXRegisterObjectNV ),
+   STW_EXTENSION_ENTRY( wglDXUnregisterObjectNV ),
+   STW_EXTENSION_ENTRY( wglDXObjectAccessNV ),
+   STW_EXTENSION_ENTRY( wglDXLockObjectsNV ),
+   STW_EXTENSION_ENTRY( wglDXUnlockObjectsNV ),
+
    /* Unnamed */
    STW_EXTENSION_ENTRY( wglMesaGLInteropQueryDeviceInfo ),
    STW_EXTENSION_ENTRY( wglMesaGLInteropExportObject ),

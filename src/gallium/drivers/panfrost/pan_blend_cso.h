@@ -7,6 +7,7 @@
 #define __PAN_BLEND_CSO_H
 
 #include "util/hash_table.h"
+#include "util/simple_mtx.h"
 #include "nir.h"
 #include "pipe/p_state.h"
 #include "pan_blend.h"
@@ -45,7 +46,7 @@ struct pan_blend_shader_cache {
    uint32_t gpu_variant;
    struct pan_pool *bin_pool;
    struct hash_table *shaders;
-   pthread_mutex_t lock;
+   simple_mtx_t lock;
 };
 
 struct pan_blend_shader {

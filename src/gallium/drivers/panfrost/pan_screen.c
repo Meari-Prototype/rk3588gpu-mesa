@@ -19,7 +19,9 @@
 #include "util/u_screen.h"
 #include "util/u_video.h"
 #include "util/xmlconfig.h"
+#include "util/mesa-sha1.h"
 #include "util/perf/cpu_trace.h"
+#include "git_sha1.h" /* For MESA_GIT_SHA1: 驱动 UUID 里带提交号 */
 
 #include <fcntl.h>
 
@@ -30,15 +32,25 @@
 #include "pan_afbc.h"
 #include "pan_afrc.h"
 #include "pan_bo.h"
+#include "pan_compute_caps.h"
+#include "pan_device_id.h"
 #include "pan_fence.h"
 #include "pan_public.h"
 #include "pan_resource.h"
 #include "pan_screen.h"
+#include "pan_viewport_array.h"
+#include "pan_subgroup_caps.h"
+#include "pan_tess_caps.h" /* 外壳与域的能力判定与取值 */
+#include "pan_tess.h"      /* panfrost_tess_enabled */
 #include "pan_compiler.h"
 #include "pan_util.h"
 
 #include "pan_context.h"
 
+#ifdef _WIN32
+#include "compiler/glsl_types.h"
+#include "lib/kmod/pan_wddm_kmod.h"
+#endif
 #define DEFAULT_MAX_AFBC_PACKING_RATIO 90
 
 /* clang-format off */
@@ -117,6 +129,8 @@ pipe_to_pan_bind_flags(uint32_t pipe_bind_flags)
       pan_bind_flags |= PAN_BIND_VERTEX_BUFFER;
    if (pipe_bind_flags & PIPE_BIND_SAMPLER_VIEW)
       pan_bind_flags |= PAN_BIND_SAMPLER_VIEW;
+   if (pipe_bind_flags & PIPE_BIND_SHADER_IMAGE)
+      pan_bind_flags |= PAN_BIND_STORAGE_IMAGE;
 
    return pan_bind_flags;
 }
@@ -401,6 +415,11 @@ panfrost_walk_dmabuf_modifiers(struct pipe_screen *screen,
    for (unsigned i = 0; i < ARRAY_SIZE(native_mods); ++i) {
       uint64_t mod =  native_mods[i];
 
+      /* 64 KiB 交错布局没有实现 WSI 与显式修饰符的导出，不对外报，WSI 因此也
+       * 不会用到它（照上游） */
+      if (mod == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K)
+         continue;
+
       if ((dev->debug & PAN_DBG_NO_AFBC) && drm_is_afbc(mod))
          continue;
 
@@ -533,6 +552,14 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
 {
    struct panfrost_device *dev = &screen->dev;
    bool is_nofp16 = dev->debug & PAN_DBG_NOFP16;
+   /* 外壳与域两个阶段的开关（v10 且 RK_GS 不为 0）。判定与
+    * pan_tess.c 挂钩子用的是同一个函数，不会出现"报了能力位但钩子是空的" */
+   const bool tess_enabled = panfrost_tess_enabled(&screen->base);
+
+   /* 与 asahi 的 agx_init_shader_caps 对照要用到的两个数：那边 max_inputs 非顶点阶段
+    * 是 32、max_outputs 非片元阶段是 32。这里报的是 PIPE_MAX_ATTRIBS，取值相同 */
+   STATIC_ASSERT(PIPE_MAX_ATTRIBS == 32);
+   STATIC_ASSERT(PAN_MAX_CONST_BUFFERS == 16);
 
    for (unsigned i = 0; i <= MESA_SHADER_COMPUTE; i++) {
       struct pipe_shader_caps *caps =
@@ -543,6 +570,23 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       case MESA_SHADER_FRAGMENT:
       case MESA_SHADER_COMPUTE:
          break;
+      case MESA_SHADER_GEOMETRY:
+         /* 与 VS 同样的能力位（tgsi_to_nir 按
+          * shader_caps[GEOMETRY].integers 决定整数指令，u_blitter 按
+          * max_instructions 判断要不要存取 GS）；缺省打开，RK_GS=0 时保持全 0 */
+         if (!screen->gs_enabled)
+            continue;
+         break;
+      case MESA_SHADER_TESS_CTRL:
+      case MESA_SHADER_TESS_EVAL:
+         /* 外壳与域两个阶段报与其它阶段同一组能力位（对照 asahi
+          * 的 agx_init_shader_caps：那边六个阶段用同一组数，逐项对照与两处不同值的
+          * 理由见 rk3588gpu-win/docs/d3d11/tessellation/pan-stages/reference.md）。
+          * max_instructions 为 0 就是"屏没有这个阶段"，前端的建入口据此拒绝
+          *（Shader.cpp 的阶段能力判定）；RK_GS=0 或不到 v10 时保持全 0 */
+         if (!tess_enabled)
+            continue;
+         break;
       default:
          continue;
       }
@@ -550,8 +594,24 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       /* We only allow observable side effects (memory writes) in compute and
        * fragment shaders. Side effects in the geometry pipeline cause
        * trouble with IDVS and conflict with our transform feedback lowering.
+       *
+       * 域与顶点、几何阶段同一待遇：写外部内存的域由绘制选路改走细分链之后
+       * 的几何链，域的软件变体作几何链第一步，一个索引一次调用、写每个域点
+       * 一次（pan_cmdstream.c 的 panfrost_tess_draw_vbo 与 pan_sidefx.h）；写
+       * 内存的顶点阶段同样改走几何链。外壳改写成计算程序，与计算同一待遇。
+       * 几何着色器模拟关着时三段都报 0：那时没有几何链可走。
+       *
+       * rk3588gpu-win：几何着色器模拟开着时（缺省，RK_GS=0 关闭），顶点、几何与域
+       * 阶段经几何链运行——软件顶点着色器当计算程序派发，几何着色器拆成 poly
+       * 的几个程序，域走域的软件变体，三者都能写外部内存，因此按像素阶段的口径
+       * 报图像与着色器缓冲槽。
        */
-      bool allow_side_effects = (i != MESA_SHADER_VERTEX);
+      bool allow_side_effects =
+         (i != MESA_SHADER_VERTEX && i != MESA_SHADER_GEOMETRY &&
+          i != MESA_SHADER_TESS_CTRL && i != MESA_SHADER_TESS_EVAL) ||
+         (screen->gs_enabled &&
+          (i == MESA_SHADER_VERTEX || i == MESA_SHADER_GEOMETRY ||
+           i == MESA_SHADER_TESS_CTRL || i == MESA_SHADER_TESS_EVAL));
 
       caps->max_instructions =
       caps->max_alu_instructions =
@@ -583,7 +643,7 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
       STATIC_ASSERT(PIPE_MAX_SHADER_SAMPLER_VIEWS < 0x10000);
       caps->max_sampler_views = PIPE_MAX_SHADER_SAMPLER_VIEWS;
       caps->supported_irs = (1 << PIPE_SHADER_IR_NIR);
-      caps->max_shader_buffers = allow_side_effects ? 16 : 0;
+      caps->max_shader_buffers = allow_side_effects ? PIPE_MAX_SHADER_BUFFERS : 0;
       caps->max_shader_images = allow_side_effects ? PIPE_MAX_SHADER_IMAGES : 0;
    }
 }
@@ -604,26 +664,26 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
    caps->max_grid_size[1] =
    caps->max_grid_size[2] = 65535;
 
-   /* Unpredictable behaviour at larger sizes. Mali-G52 advertises
-    * 384x384x384.
+   /* 工作组上限按架构算，取值与理由见 pan_compute_caps.h 的文件头注：
+    * arch >= 6 报每组 1024 个线程（Mali-G610 的硬件上限，与开发板 Vulkan 驱动
+    * 的报值一致）；Midgard 报 128（寄存器用满时硬件只支持 64 个线程，
+    * 管线规范的最小值是 128）。单测按开发板报值核对这三个数。
     *
-    * On Midgard, we don't allow more than 128 threads in each
-    * direction to match pipe_compute_caps.max_threads_per_block.
-    * That still exceeds the minimum-maximum.
-    */
-   caps->max_block_size[0] =
-   caps->max_block_size[1] =
-   caps->max_block_size[2] = dev->arch >= 6 ? 256 : 128;
+    * 1024 个线程的组不会超配寄存器：Bifrost 与更新的架构把每线程寄存器压到
+    * 32 或 64 个（BI_MAX_REGS），放不下的临时值溢出到每线程 TLS，每线程寄存器
+    * 因此不超过 64 个，不存在"每线程超过 64 个寄存器"的运行状态。
+    * Mali-G610 每核 65536 个寄存器、2048 个线程：1024 x 64 正好用满一核，
+    * 32 个寄存器一档可同驻两组。pan_compute_max_thread_count 按这两档算上限，
+    * 寄存器压力大的内核只是变慢，能运行的线程数不受影响。三个方向的上限与总数
+    * 同报 1024。 */
+   const struct pan_compute_limits limits =
+      pan_compute_limits_for_arch(dev->arch);
 
-   /* On Bifrost and newer, all GPUs can support at least 256 threads
-    * regardless of register usage, so we report 256.
-    *
-    * On Midgard, with maximum register usage, the maximum
-    * thread count is only 64. We would like to report 64 here, but
-    * the GLES3.1 spec minimum is 128, so we report 128 and limit
-    * the register allocation of affected compute kernels.
-    */
-   caps->max_threads_per_block = dev->arch >= 6 ? 256 : 128;
+   caps->max_block_size[0] = limits.max_block_size[0];
+   caps->max_block_size[1] = limits.max_block_size[1];
+   caps->max_block_size[2] = limits.max_block_size[2];
+
+   caps->max_threads_per_block = limits.max_threads_per_block;
 
    uint64_t total_ram;
    if (!os_get_total_physical_memory(&total_ram))
@@ -650,10 +710,19 @@ panfrost_init_compute_caps(struct panfrost_screen *screen)
    caps->max_global_size =
    caps->max_mem_alloc_size = MIN2(available_ram, user_va_end - user_va_start);
 
-   caps->max_local_size = 32768;
+   caps->max_local_size = limits.max_local_size;
    caps->max_clock_frequency = 800; /* MHz -- TODO */
    caps->max_compute_units = dev->core_count;
-   caps->subgroup_sizes = pan_subgroup_size(dev->arch);
+
+   /* 子组：子组宽与每组最多几个子组。取值与依据见 pan_subgroup_caps.h 的文件头注。
+    * 四个字段全都来自 pan_subgroup_caps_for_arch，rusticl 据此报 __opencl_c_subgroups
+    * 与两个 shuffle 扩展；Midgard（arch < 6）上 max_subgroups 为 0，开关仍为假。 */
+   const struct pan_subgroup_caps subgroup =
+      pan_subgroup_caps_for_arch(dev->arch, pan_subgroup_size(dev->arch));
+
+   caps->subgroup_sizes = subgroup.subgroup_sizes;
+   caps->max_subgroups = subgroup.max_subgroups;
+
    caps->max_variable_threads_per_block = 1024; // TODO
 }
 
@@ -661,6 +730,28 @@ static void
 panfrost_init_screen_caps(struct panfrost_screen *screen)
 {
    struct pipe_caps *caps = (struct pipe_caps *)&screen->base.caps;
+
+   /* 细分的两项屏能力与补丁拓扑用同一个开关 */
+   const bool tess_enabled = panfrost_tess_enabled(&screen->base);
+
+   /* 子组能力的两套位值同值核对：pan_subgroup_caps.h 自带一份，驱动填的是 pipe 的
+    * 那一套，两边同值才不会报错一位。位值改一边不改另一边时这里编不过。 */
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_BASIC == PIPE_SHADER_SUBGROUP_FEATURE_BASIC);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_VOTE == PIPE_SHADER_SUBGROUP_FEATURE_VOTE);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_ARITHMETIC ==
+                 PIPE_SHADER_SUBGROUP_FEATURE_ARITHMETIC);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_BALLOT == PIPE_SHADER_SUBGROUP_FEATURE_BALLOT);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_SHUFFLE ==
+                 PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_SHUFFLE_RELATIVE ==
+                 PIPE_SHADER_SUBGROUP_FEATURE_SHUFFLE_RELATIVE);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_CLUSTERED ==
+                 PIPE_SHADER_SUBGROUP_FEATURE_CLUSTERED);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_QUAD == PIPE_SHADER_SUBGROUP_FEATURE_QUAD);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_ROTATE == PIPE_SHADER_SUBGROUP_FEATURE_ROTATE);
+   STATIC_ASSERT(PAN_SUBGROUP_FEATURE_ROTATE_CLUSTERED ==
+                 PIPE_SHADER_SUBGROUP_FEATURE_ROTATE_CLUSTERED);
+   STATIC_ASSERT(PAN_SUBGROUP_STAGE_COMPUTE == BITFIELD_BIT(MESA_SHADER_COMPUTE));
 
    u_init_pipe_screen_caps(&screen->base, 1);
 
@@ -748,6 +839,20 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
    caps->compute = true;
    caps->int64 = true;
 
+   /* 子组：支持子组的阶段与运算。rusticl 的 subgroups_supported 看这里的 BASIC 位、
+    * compute_caps 的 max_subgroups 与子组宽三项
+    *（src/gallium/frontends/rusticl/core/device.rs 的 subgroups_supported），所以这四个字段
+    * 由同一个函数给。
+    *
+    * 不设 caps->shader_subgroup_size：OpenGL 一侧用它决定报不报
+    * GL_KHR_shader_subgroup（src/mesa/state_tracker/st_extensions.c 的
+    * st_init_extensions），这里只让 OpenCL 报子组，OpenGL 一侧不报。 */
+   const struct pan_subgroup_caps subgroup =
+      pan_subgroup_caps_for_arch(dev->arch, pan_subgroup_size(dev->arch));
+
+   caps->shader_subgroup_supported_stages = subgroup.supported_stages;
+   caps->shader_subgroup_supported_features = subgroup.supported_features;
+
    caps->copy_between_compressed_and_plain_formats = true;
 
    caps->max_stream_output_buffers = PIPE_MAX_SO_BUFFERS;
@@ -757,6 +862,45 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->stream_output_pause_resume = true;
    caps->stream_output_interleave_buffers = true;
+
+   /* 几何着色器（GS 默认打开，RK_GS=0 关闭）。D3D10 要求一个 GS 最多输出 1024 个顶点、
+    * 合计 1024 个标量分量；只有流 0（tgsi_to_nir 拒收别的流） */
+   if (screen->gs_enabled) {
+      caps->max_geometry_output_vertices = 1024;
+      caps->max_geometry_total_output_components = 1024;
+      caps->max_vertex_streams = 1;
+   }
+
+   /* Mali 没有视口结构，视口变换由顶点着色器按视口号选参数（pan_viewport_array.h、
+    * pan_cmdstream.c）。D3D 功能等级 10_0 起要求 16 个视口与裁剪框，前提是几何模拟
+    * 链能搬 SV_ViewportArrayIndex：架构是 v10 且几何模拟开着（gs_enabled）时报 16，
+    * 与 PanVK 的 VK_RAST_VPORT 同一条件；几何模拟关闭（RK_GS=0）或其它架构时照
+    * gallium 的缺省值 1。多视口那一支代码只在 PAN_ARCH < 12 的分支里。 */
+   caps->max_viewports = (dev->arch == 10 && screen->gs_enabled) ? PAN_MAX_VIEWPORTS : 1;
+
+   /* 顶点与域着色器写 SV_RenderTargetArrayIndex / SV_ViewportArrayIndex：层号由编译器
+    * 写进扩展位置 FIFO（bifrost_compile.c 的 VARYING_SLOT_LAYER 一支），视口号由
+    * pan_shader.c 的 panfrost_nir_lower_vs_viewport_sysvals 按号取值（编译器的
+    * pan_nir_lower_viewport_index）。域改写成硬件顶点程序
+    * 后走同一条路；带流输出时由 pan_gs.c 的内部直通几何着色器补搬这两个输出。与
+    * max_viewports 同一条件：v10 且几何模拟开着（细分链与多视口都在这个条件下）。 */
+   caps->vs_layer_viewport = caps->tes_layer_viewport =
+      (dev->arch == 10 && screen->gs_enabled);
+
+   /* 细分相关的屏能力，与两个阶段同一开关（v10 且 RK_GS 不为 0）。
+    * 三项都照 asahi 的 agx_init_screen_caps（agx_pipe.c）：
+    *   - max_shader_patch_varyings = 32（asahi 同值）：补丁常量（外壳输出给域的
+    *     o0～o31）的个数，两边都是 D3D11 的补丁常量寄存器数。
+    *   - glsl_tess_levels_as_inputs = true（asahi 同值）：细分因子与补丁常量按输入读，
+    *     与 poly 的改法一致（外壳写的因子槽、域从 tess 参数缓冲的因子槽读，见
+    *     rk3588gpu-win/docs/d3d11/sm5/domain/design.md 的"整链"一节）。
+    * asahi 的 tes_layer_viewport（同文件）与同一处的 vs_layer_viewport 是一对（域改写
+    * 成顶点程序后走 VS 的那条输出路），本驱动在 v10 且几何模拟开着时两项都报（见上面
+    * max_viewports 之后的一段）。 */
+   if (tess_enabled) {
+      caps->max_shader_patch_varyings = PAN_TESS_MAX_SHADER_PATCH_VARYINGS;
+      caps->glsl_tess_levels_as_inputs = true;
+   }
 
    caps->max_texture_array_layers = 2048;
 
@@ -778,6 +922,28 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    /* Must be at least 64 for correct behaviour */
    caps->texture_buffer_offset_alignment = 64;
+
+   /* 线性图像的两种对齐，rusticl 用非 0 报 cl_khr_image2d_from_buffer（见
+    * src/gallium/frontends/rusticl/core/device.rs 的 image2d_from_buffer_supported）。
+    *
+    * 两项的单位都是像素，不是字节（见 docs/gallium/screen.rst 的
+    * linear_image_pitch_alignment 与 linear_image_base_address_alignment）。
+    *
+    * 行距取 64 像素：rusticl 要求行距（字节）是 64 × 每像素字节数的整数倍，每像素
+    * 至少 1 字节，因此行距恒是 64 字节的整数倍，满足 Mali v7 起线性布局 64 字节的
+    * 行距对齐（src/panfrost/lib/pan_layout.h 的行距对齐），也满足 Vulkan 驱动按
+    * NT 句柄导入线性纹理时只收 64 字节整数倍行距的要求
+    * （src/panfrost/vulkan/panvk_ext_mem_win32.h）。每像素多于 1 字节的格式比硬件
+    * 要求严（16 字节像素的格式要求行距是 1024 字节的整数倍），结果仍正确；按字节
+    * 核对硬件要求的是 pan_tex2d_from_buf_layout_init。
+    *
+    * 基址取 64 像素：rusticl 只在 CL_MEM_USE_HOST_PTR 时把这个值当字节数核
+    * host_ptr 的对齐（src/gallium/frontends/rusticl/api/memory.rs）。64 字节与
+    * Vulkan 驱动报的缓冲内存对齐（src/panfrost/vulkan/panvk_buffer.c）及线性图像
+    * 切片对齐（src/panfrost/lib/pan_layout.h）同值；驱动自建的缓冲由 WDDM 按页
+    * 分配与映射，起点恒满足这个对齐 */
+   caps->linear_image_pitch_alignment = 64;
+   caps->linear_image_base_address_alignment = 64;
 
    caps->query_time_elapsed = caps->query_timestamp =
       dev->kmod.dev->props.gpu_can_query_timestamp &&
@@ -889,12 +1055,29 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
       modes &= ~BITFIELD_BIT(MESA_PRIM_QUADS);
    }
 
+   /* 补丁拓扑（MESA_PRIM_PATCHES）随两个阶段一起报，对照 asahi 的
+    * agx_init_screen_caps（同一段里 supported_prim_modes 与 _with_restart 都带上
+    * MESA_PRIM_PATCHES，agx_pipe.c）。with_restart 也带上：图元重启对补丁没有意义
+    *（前端在补丁拓扑下按控制点数整除，重启索引由绘制前的检查处理），与 asahi 同值。
+    * 开关关时不报，逐位不变 */
+   if (tess_enabled)
+      modes |= BITFIELD_BIT(MESA_PRIM_PATCHES);
+
    caps->supported_prim_modes =
    caps->supported_prim_modes_with_restart = modes;
 
    caps->image_store_formatted = true;
 
+#ifdef _WIN32
+   /* Windows 没有 sync_file；fence_get_fd / fence_from_fd 在 Windows 上返回失败 */
+   caps->native_fence_fd = false;
+   /* GPU 能信号一个栅栏（panfrost_fence_server_signal 装的是
+    * signal_from_gpu）。rusticl 的 cl_khr_semaphore 看这一位
+    *（src/gallium/frontends/rusticl/core/device.rs 的 are_external_semaphores_supported） */
+   caps->fence_signal = true;
+#else
    caps->native_fence_fd = true;
+#endif
 
    caps->context_priority_mask = from_kmod_group_allow_priority_flags(
       dev->kmod.dev->props.allowed_group_priorities_mask);
@@ -930,6 +1113,10 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
    struct panfrost_device *dev = pan_device(pscreen);
    struct panfrost_screen *screen = pan_screen(pscreen);
 
+   /* 只清本屏的运行时着色器缓存钩子（钩子按屏登记，见 pan_disk_cache.c），
+    * 同进程别的设备的屏不受影响；登记项在这里释放。 */
+   panfrost_screen_set_shader_cache_hooks(pscreen, NULL, NULL, NULL);
+
    panfrost_resource_screen_destroy(pscreen);
    panfrost_pool_cleanup(&screen->mempools.bin);
    panfrost_pool_cleanup(&screen->mempools.desc);
@@ -943,6 +1130,10 @@ panfrost_destroy_screen(struct pipe_screen *pscreen)
 
    disk_cache_destroy(screen->disk_cache);
    ralloc_free(pscreen);
+#ifdef _WIN32
+   /* 与 panfrost_create_screen 中的引用配对（每个屏一份） */
+   glsl_type_singleton_decref();
+#endif
 }
 
 static struct disk_cache *
@@ -950,6 +1141,65 @@ panfrost_get_disk_shader_cache(struct pipe_screen *pscreen)
 {
    return pan_screen(pscreen)->disk_cache;
 }
+
+/* OpenCL 的设备标识要与 Vulkan 驱动给的一致，应用靠它们把同一个
+ * GPU 上的 OpenCL 设备与 Vulkan、D3D 设备对上。拼法在 pan_device_id.h，那里是
+ * 纯函数，主机单测按开发板的真实值逐字节比对。 */
+
+static void
+panfrost_get_device_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   struct panfrost_device *dev = pan_device(pscreen);
+
+   /* 厂商号与设备号同 PanVK：Arm 厂商号 + props.gpu_id
+    *（src/panfrost/vulkan/panvk_vX_physical_device.c 的 get_physical_device_properties）。
+    * GPU ID 取 kmod 报的原值，不取 dev->model，PanVK 那一侧用的也是原值 */
+   panfrost_device_uuid_fill(PAN_DEVICE_ARM_VENDOR_ID,
+                             dev->kmod.dev->props.gpu_id, (uint8_t *)uuid);
+}
+
+static void
+panfrost_get_driver_uuid(struct pipe_screen *pscreen, char *uuid)
+{
+   char id[PAN_DRIVER_ID_STRING_SIZE];
+
+   /* OpenCL 与 Vulkan 是两个 DLL，驱动 UUID 必须两边同值：应用靠它把 OpenCL
+    * 设备与 Vulkan 设备配成一对。串与取法只有一份实现，在
+    * src/panfrost/lib/pan_driver_uuid.h：串是 PACKAGE_VERSION 与 MESA_GIT_SHA1
+    * 直接相接（不含编译时刻、构建目录与着色器布局快照），取摘要的前 16 字节。
+    * PanVK 一侧（src/panfrost/vulkan/panvk_vX_physical_device.c 填的
+    * properties->driverUUID）调同一个函数。文档：
+    * rk3588gpu-win/docs/compute/opencl-features/external/design.md 与
+    * rk3588gpu-win/docs/vulkan/device-memory/win32-external/README.md */
+   (void)pscreen;
+   pan_driver_uuid(id, sizeof(id), PACKAGE_VERSION, MESA_GIT_SHA1,
+                   (uint8_t *)uuid);
+}
+
+#ifdef _WIN32
+static void
+panfrost_get_device_luid(struct pipe_screen *pscreen, char *luid)
+{
+   struct panfrost_device *dev = pan_device(pscreen);
+   uint64_t luid64 = pan_wddm_kmod_dev_get_luid64(dev->kmod.dev);
+
+   /* 打开适配器用的 LUID 按内存序原样拷，与 PanVK 的 deviceLUID 同一份 8 字节
+    *（src/panfrost/vulkan/panvk_physical_device.c 的 panvk_physical_device_init） */
+   panfrost_luid_fill(luid64, (uint8_t *)luid);
+}
+
+/* rusticl 把这个回调的返回值原样报成 CL_DEVICE_NODE_MASK_KHR，没有回调时报 0。
+ * LUID 有效而掩码为 0 不合 cl_khr_device_uuid 的规定，所以掩码与 LUID 是否有效
+ * 用同一个判定（pan_device_id.h） */
+static uint32_t
+panfrost_get_device_node_mask(struct pipe_screen *pscreen)
+{
+   struct panfrost_device *dev = pan_device(pscreen);
+
+   return panfrost_device_node_mask(
+      pan_wddm_kmod_dev_get_luid64(dev->kmod.dev));
+}
+#endif
 
 static int
 panfrost_get_screen_fd(struct pipe_screen *pscreen)
@@ -1001,15 +1251,34 @@ get_core_mask(const struct panfrost_device *dev,
 }
 
 struct pipe_screen *
+#ifdef _WIN32
+panfrost_create_screen(struct pan_kmod_dev *kmod_dev,
+                       const struct pipe_screen_config *config,
+                       struct renderonly *ro)
+#else
 panfrost_create_screen(int fd, const struct pipe_screen_config *config,
                        struct renderonly *ro)
+#endif
 {
    /* Create the screen */
    struct panfrost_screen *screen = rzalloc(NULL, struct panfrost_screen);
 
+#ifdef _WIN32
+   /* kmod dev 已交进来，OOM 时也由这里毁掉（同 panfrost_open_device 的所有权规则） */
+   if (!screen && kmod_dev)
+      pan_kmod_dev_destroy(kmod_dev);
+#endif
    if (!screen)
       return NULL;
 
+#ifdef _WIN32
+   /* Linux 上由 GL 前端持有 GLSL 类型缓存；Windows 上（d3d10umd / galsmoke）没有
+    * 组件持有它，tgsi_to_nir 与 blitter 的着色器会在 glsl_array_type 中断言失败。
+    * 因此与 iris / zink / d3d12 一样每个屏取一次引用。此后的失败路径都经过
+    * panfrost_destroy_screen 释放引用；下面 open_device 失败的那一支自己释放。
+    */
+   glsl_type_singleton_init_or_ref();
+#endif
    struct panfrost_device *dev = pan_device(&screen->base);
 
    driParseConfigFiles(config->options, config->options_info, 0,
@@ -1023,7 +1292,14 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
    screen->max_afbc_packing_ratio = debug_get_num_option(
       "PAN_MAX_AFBC_PACKING_RATIO", DEFAULT_MAX_AFBC_PACKING_RATIO);
 
+#ifdef _WIN32
+   if (panfrost_open_device(screen, kmod_dev, dev)) {
+#else
    if (panfrost_open_device(screen, fd, dev)) {
+#endif
+#ifdef _WIN32
+      glsl_type_singleton_decref();
+#endif
       ralloc_free(screen);
       return NULL;
    }
@@ -1099,6 +1375,22 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
    screen->base.get_name = panfrost_get_name;
    screen->base.get_vendor = panfrost_get_vendor;
    screen->base.get_device_vendor = panfrost_get_device_vendor;
+   /* CL_DEVICE_UUID_KHR、CL_DEVICE_DRIVER_UUID_KHR 与 CL_DEVICE_LUID_KHR。
+    * LUID 只在 Windows 上有：Linux 上没有适配器 LUID 可报 */
+   screen->base.get_device_uuid = panfrost_get_device_uuid;
+   screen->base.get_driver_uuid = panfrost_get_driver_uuid;
+#ifdef _WIN32
+   /* rusticl 把"有没有这个回调"当成 CL_DEVICE_LUID_VALID_KHR
+    *（src/gallium/frontends/rusticl/api/device.rs 的 CL_DEVICE_LUID_VALID_KHR 一支），
+    * 所以 LUID 为 0
+    * （这个 kmod dev 不走 WDDM 后端）时不装回调，报"LUID 无效"而不是报全 0 的
+    * 有效 LUID。真正的适配器 LUID 不会是全零
+    *（src/panfrost/lib/kmod/pan_wddm_kmod.h 的 pan_wddm_kmod_dev_create） */
+   if (panfrost_luid_valid(pan_wddm_kmod_dev_get_luid64(dev->kmod.dev)))
+      screen->base.get_device_luid = panfrost_get_device_luid;
+   /* 节点掩码的回调总是装：LUID 有效时报 1，无效时报 0，取值跟着 LUID 走 */
+   screen->base.get_device_node_mask = panfrost_get_device_node_mask;
+#endif
    screen->base.get_driver_query_info = panfrost_get_driver_query_info;
    screen->base.get_timestamp = panfrost_get_timestamp;
    screen->base.is_format_supported = panfrost_is_format_supported;
@@ -1110,6 +1402,13 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
    screen->base.fence_reference = panfrost_fence_reference;
    screen->base.fence_finish = panfrost_fence_finish;
    screen->base.fence_get_fd = panfrost_fence_get_fd;
+#ifdef _WIN32
+   /* 信号量与共享栅栏（NT 句柄导入导出）。只在 Windows 上有：
+    * Linux 的这条路是 syncobj + sync_file（上面两个回调） */
+   screen->base.semaphore_create = panfrost_semaphore_create;
+   screen->base.create_fence_win32 = panfrost_create_fence_win32;
+   screen->base.fence_get_win32_handle = panfrost_fence_get_win32_handle;
+#endif
    screen->base.set_damage_region = panfrost_resource_set_damage_region;
    screen->base.query_compression_rates = panfrost_query_compression_rates;
    screen->base.query_compression_modifiers =
@@ -1118,11 +1417,32 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
       panfrost_get_dmabuf_modifier_planes;
    panfrost_resource_screen_init(&screen->base);
 
+   /* 几何着色器开关，缺省打开（v10+）；只有 RK_GS=0 关闭，
+    * 供出问题时回退。os_get_option 在 Windows 上走 GetEnvironmentVariableA。
+    * 要在填能力位之前定 */
+   const char *rk_gs = os_get_option("RK_GS");
+   /* 判定放在 pan_tess_caps.h 的纯函数里（单测逐值核）：几何着色器与细分共用
+    * 同一条关闭口径 */
+   bool gs_off = pan_rk_gs_off(rk_gs);
+   screen->gs_enabled = dev->arch >= 10 && !gs_off;
+   /* 几何着色器绘制的排障开关，只在打开 GS 时读 */
+   if (screen->gs_enabled) {
+      const char *rk_gs_debug = os_get_option("RK_GS_DEBUG");
+      screen->gs_debug = rk_gs_debug ? (unsigned)strtoul(rk_gs_debug, NULL, 0) : 0;
+   }
+
    panfrost_init_shader_caps(screen);
    panfrost_init_compute_caps(screen);
    panfrost_init_screen_caps(screen);
 
+#ifdef _WIN32
+   /* Windows 上建屏时不打开盘上缓存，由前端在需要时打开：D3D9 的建屏
+    *（d3d10umd target 的 d3d10_panfrost.c）与 OpenCL 的建屏（pipe-loader 的
+    * WDDM 后端）在屏建好之后、调试包装之前调 panfrost_screen_open_disk_cache；D3D10/11 的建设备走运行时会话的钩子，不打开
+    * 盘上缓存。 */
+#else
    panfrost_disk_cache_init(screen);
+#endif
 
    if (panfrost_pool_init(&screen->mempools.bin, NULL, dev, PAN_BO_EXECUTE,
                           4096, "Preload shaders", false, true) ||
@@ -1137,6 +1457,10 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
          pan_get_nir_shader_compiler_options(dev->arch);
 
    switch (dev->arch) {
+#if !defined(_WIN32) && !defined(PAN_V10_ONLY)
+   /* Windows 只构建 v10/12/13（meson.build 的 panfrost_versions），v4~9 的入口
+    * 在那里不存在，这些 GPU 落到 default 分支。
+    */
    case 4:
       panfrost_cmdstream_screen_init_v4(screen);
       break;
@@ -1152,15 +1476,18 @@ panfrost_create_screen(int fd, const struct pipe_screen_config *config,
    case 9:
       panfrost_cmdstream_screen_init_v9(screen);
       break;
+#endif
    case 10:
       panfrost_cmdstream_screen_init_v10(screen);
       break;
+#ifndef PAN_V10_ONLY
    case 12:
       panfrost_cmdstream_screen_init_v12(screen);
       break;
    case 13:
       panfrost_cmdstream_screen_init_v13(screen);
       break;
+#endif
    default:
       debug_printf("panfrost: Unhandled architecture major %d", dev->arch);
       panfrost_destroy_screen(&(screen->base));

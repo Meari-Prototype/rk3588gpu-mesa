@@ -7,6 +7,7 @@
 #include "genxml/gen_macros.h"
 #include "pan_context.h"
 #include "pan_shader.h"
+#include "pan_nir.h"
 
 static bool
 lower_tex(nir_builder *b, nir_tex_instr *tex)
@@ -17,8 +18,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex)
    nir_def *sampler_offset = nir_steal_tex_src(tex, nir_tex_src_sampler_offset);
 
    if (tex_offset != NULL) {
-      tex_offset =
-         nir_ior_imm(b, tex_offset, pan_res_handle(PAN_TABLE_TEXTURE, 0));
+      tex_offset = pan_nir_res_handle(b, PAN_TABLE_TEXTURE,
+                                      tex->texture_index, tex_offset);
       nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, tex_offset);
    } else {
       tex->texture_index =
@@ -31,8 +32,8 @@ lower_tex(nir_builder *b, nir_tex_instr *tex)
    if (!nir_tex_instr_need_sampler(tex)) {
       tex->sampler_index = pan_res_handle(PAN_TABLE_SAMPLER, 0);
    } else if (sampler_offset != NULL) {
-      sampler_offset =
-         nir_ior_imm(b, sampler_offset, pan_res_handle(PAN_TABLE_SAMPLER, 0));
+      sampler_offset = pan_nir_res_handle(b, PAN_TABLE_SAMPLER,
+                                          tex->sampler_index, sampler_offset);
       nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset, sampler_offset);
    } else {
       tex->sampler_index =
@@ -108,9 +109,13 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_image_load:
    case nir_intrinsic_image_store:
    case nir_intrinsic_image_texel_address:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_samples:
       return lower_image_intrin(b, intrin);
    case nir_intrinsic_load_input:
    case nir_intrinsic_load_interpolated_input:
+   /* 软件顶点变体按显式顶点号取属性（pan_gs.c 的 panfrost_gs_vs_sw_nir） */
+   case nir_intrinsic_load_attribute_pan:
       return lower_input_intrin(b, intrin, inputs);
    case nir_intrinsic_load_ubo:
       return lower_load_ubo_intrin(b, intrin);

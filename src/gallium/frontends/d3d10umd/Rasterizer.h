@@ -59,4 +59,10 @@ void APIENTRY DestroyRasterizerState(D3D10DDI_HDEVICE hDevice,
 void APIENTRY SetRasterizerState(D3D10DDI_HDEVICE hDevice,
                         D3D10DDI_HRASTERIZERSTATE hRasterizerState);
 
+struct Device;
+
+/* 按当前帧缓冲选光栅态变体（多重采样目标 → multisample = 1）。
+ * force：SetRasterizerState 每次都绑；SetRenderTargets 只在选中的变体变了时重绑。 */
+void BindRasterizerState(Device *pDevice, bool force);
+
 #endif   /* RASTERIZER_H */

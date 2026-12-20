@@ -38,6 +38,7 @@
 
 #include "Debug.h"
 #include "Format.h"
+#include "TessShaderPolicy.h"   /* 补丁拓扑段的换算 */
 
 
 /*
@@ -48,6 +49,12 @@
  *    The IaSetTopology function sets the primitive topology to
  *    enable drawing for the input assember.
  *
+ *    补丁拓扑（33～64，1～32 个控制点的 PATCHLIST）
+ *    落 MESA_PRIM_PATCHES，每补丁控制点数经 pipe 的 set_patch_vertices
+ *    交给屏（panfrost 的钩子是 panfrost_set_patch_vertices；没有这个钩子的屏写一行原因
+ *    ——这种屏无法创建外壳与域着色器，绘制前的补丁检查会把补丁绘制拦下）。
+ *    收到的 D3D 拓扑值记在设备上（State.h 的 ia_topology），绘制前的补丁
+ *    检查读它比对与写原因行。
  * ----------------------------------------------------------------------
  */
 
@@ -59,7 +66,10 @@ IaSetTopology(D3D10DDI_HDEVICE hDevice,                        // IN
 
    Device *pDevice = CastDevice(hDevice);
 
+   pDevice->ia_topology = (unsigned)PrimitiveTopology;
+
    enum mesa_prim primitive;
+   unsigned patch_vertices = 0;
    switch (PrimitiveTopology) {
    case D3D10_DDI_PRIMITIVE_TOPOLOGY_UNDEFINED:
       /* Apps might set topology to UNDEFINED when cleaning up on exit. */
@@ -93,12 +103,37 @@ IaSetTopology(D3D10DDI_HDEVICE hDevice,                        // IN
       primitive = MESA_PRIM_TRIANGLE_STRIP_ADJACENCY;
       break;
    default:
-      assert(0);
-      primitive = MESA_PRIM_COUNT;
+      /* 补丁拓扑段与取值的换算在 TessShaderPolicy.h（纯逻辑，单测逐值核）。
+       * 段外的值（保留的 14～32、越界）运行时不会送，保持断言。 */
+      patch_vertices = d3d10umd_tessshader::PatchVerticesFromTopology(
+         (unsigned)PrimitiveTopology);
+      if (patch_vertices) {
+         primitive = MESA_PRIM_PATCHES;
+      } else {
+         assert(0);
+         primitive = MESA_PRIM_COUNT;
+      }
       break;
    }
 
    pDevice->primitive = primitive;
+
+   /* 每补丁控制点数跟着拓扑走：非补丁拓扑清 0（pipe 的 patch_vertices 只在
+    * 补丁绘制里被读）。没有这个钩子的屏只在收到补丁拓扑时写原因：这种屏
+    * 无法创建外壳与域着色器（建状态钩子或着色器能力缺），补丁绘制由绘制前
+    * 的补丁检查拦下。 */
+   if (pDevice->pipe->set_patch_vertices) {
+      pDevice->pipe->set_patch_vertices(pDevice->pipe,
+                                        (uint8_t)patch_vertices);
+   } else if (patch_vertices) {
+      static unsigned hook_cnt = 0;
+      if (d3d10umd_log_slot(&hook_cnt)) {
+         DebugPrintf("IaSetTopology #%u: patch topology %u with %u control "
+                     "points, but the screen has no set_patch_vertices hook "
+                     "- not sent to the pipe\n", hook_cnt,
+                     (unsigned)PrimitiveTopology, patch_vertices);
+      }
+   }
 }
 
 
@@ -121,8 +156,6 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
                    __in_ecount (NumBuffers) const UINT *pStrides,                // IN
                    __in_ecount (NumBuffers) const UINT *pOffsets)                // IN
 {
-   static const float dummy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
    LOG_ENTRYPOINT();
 
    Device *pDevice = CastDevice(hDevice);
@@ -135,44 +168,27 @@ IaSetVertexBuffers(D3D10DDI_HDEVICE hDevice,                                    
       struct pipe_stream_output_target *so_target =
          res ? res->so_target : NULL;
 
-      if (so_target && pDevice->draw_so_target != so_target) {
-         if (pDevice->draw_so_target) {
-            pipe_so_target_reference(&pDevice->draw_so_target, NULL);
-         }
-         pipe_so_target_reference(&pDevice->draw_so_target,
-                                  so_target);
+      /* DrawAuto 只用 0 号槽的缓冲。
+       * 任何槽绑上带流输出目标的缓冲都记下、换绑别的缓冲也不清时，DrawAuto 可能按另一个
+       * 缓冲的写入量画；因此这里跟着 0 号槽走（0 号槽的缓冲没当过流输出目标时为空，DrawAuto 不画）。 */
+      if (StartBuffer + i == 0) {
+         pipe_so_target_reference(&pDevice->draw_so_target, so_target);
       }
 
       if (resource) {
          pDevice->vertex_strides[StartBuffer + i] = pStrides[i];
          vb->buffer_offset = pOffsets[i];
-         if (vb->is_user_buffer) {
-            vb->buffer.resource = NULL;
-            vb->is_user_buffer = false;
-         }
-         pipe_resource_reference(&vb->buffer.resource, resource);
       }
       else {
+         /* 未绑的槽指全零 buffer、stride 0（D3D 读 0）。静态 user 指针没有
+          * caps.user_vertex_buffers，panfrost 会把它当 resource 解引用（见
+          * CreateDevice 的 null_vb）。 */
          pDevice->vertex_strides[StartBuffer + i] = 0;
          vb->buffer_offset = 0;
-         if (!vb->is_user_buffer) {
-            pipe_resource_reference(&vb->buffer.resource, NULL);
-            vb->is_user_buffer = true;
-         }
-         vb->buffer.user = dummy;
+         resource = pDevice->null_vb;
       }
-   }
-
-   for (i = 0; i < PIPE_MAX_ATTRIBS; ++i) {
-      struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[i];
-
-      /* XXX this is odd... */
-      if (!vb->is_user_buffer && !vb->buffer.resource) {
-         pDevice->vertex_strides[i] = 0;
-         vb->buffer_offset = 0;
-         vb->is_user_buffer = true;
-         vb->buffer.user = dummy;
-      }
+      vb->is_user_buffer = false;
+      pipe_resource_reference(&vb->buffer.resource, resource);
    }
 
    /* Resubmit old and new vertex buffers.
@@ -206,6 +222,8 @@ IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice,   // IN
 
    if (resource) {
       pDevice->ib_offset = Offset;
+      /* 索引缓冲对 D3D 可见的字节数（尾巴不算），绘制入口的范围校验读它。 */
+      pDevice->ib_d3d_bytes = ResourceD3dBytes(CastResource(hBuffer));
 
       switch (Format) {
       case DXGI_FORMAT_R16_UINT:
@@ -223,6 +241,10 @@ IaSetIndexBuffer(D3D10DDI_HDEVICE hDevice,   // IN
       }
       pipe_resource_reference(&pDevice->index_buffer, resource);
    } else {
+      /* 解绑时偏移一并清零，绘制入口看到的状态与从未绑过索引缓冲时相同；
+       * 否则旧偏移仍留在设备上，间接绘制会按它去截取一块并不存在的缓冲。 */
+      pDevice->ib_offset = 0;
+      pDevice->ib_d3d_bytes = 0;
       pipe_resource_reference(&pDevice->index_buffer, NULL);
    }
 }
@@ -246,6 +268,7 @@ CalcPrivateElementLayoutSize(
    D3D10DDI_HDEVICE hDevice,                                         // IN
    __in const D3D10DDIARG_CREATEELEMENTLAYOUT *pCreateElementLayout) // IN
 {
+   LOG_ENTRYPOINT_RATELIMITED();   /* 补名（限频） */
    return sizeof(ElementLayout);
 }
 

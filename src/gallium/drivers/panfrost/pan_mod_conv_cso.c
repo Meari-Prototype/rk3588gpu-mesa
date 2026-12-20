@@ -372,11 +372,11 @@ get_mod_convert_shaders(struct panfrost_context *ctx,
    struct pipe_context *pctx = &ctx->base;
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
 
-   pthread_mutex_lock(&ctx->mod_convert_shaders.lock);
+   simple_mtx_lock(&ctx->mod_convert_shaders.lock);
    struct hash_entry *he =
       _mesa_hash_table_search(ctx->mod_convert_shaders.shaders, key);
    struct pan_mod_convert_shader_data *shader = he ? he->data : NULL;
-   pthread_mutex_unlock(&ctx->mod_convert_shaders.lock);
+   simple_mtx_unlock(&ctx->mod_convert_shaders.lock);
 
    if (shader)
       return shader;
@@ -406,9 +406,9 @@ get_mod_convert_shaders(struct panfrost_context *ctx,
 
 #undef COMPILE_SHADER
 
-   pthread_mutex_lock(&ctx->mod_convert_shaders.lock);
+   simple_mtx_lock(&ctx->mod_convert_shaders.lock);
    _mesa_hash_table_insert(ctx->mod_convert_shaders.shaders, &shader->key, shader);
-   pthread_mutex_unlock(&ctx->mod_convert_shaders.lock);
+   simple_mtx_unlock(&ctx->mod_convert_shaders.lock);
 
    return shader;
 }
@@ -450,7 +450,7 @@ void
 panfrost_afbc_context_init(struct panfrost_context *ctx)
 {
    ctx->mod_convert_shaders.shaders = pan_mod_convert_shader_key_table_create(NULL);
-   pthread_mutex_init(&ctx->mod_convert_shaders.lock, NULL);
+   simple_mtx_init(&ctx->mod_convert_shaders.lock, mtx_plain);
 }
 
 void
@@ -470,5 +470,5 @@ panfrost_afbc_context_destroy(struct panfrost_context *ctx)
    }
 
    _mesa_hash_table_destroy(ctx->mod_convert_shaders.shaders, NULL);
-   pthread_mutex_destroy(&ctx->mod_convert_shaders.lock);
+   simple_mtx_destroy(&ctx->mod_convert_shaders.lock);
 }

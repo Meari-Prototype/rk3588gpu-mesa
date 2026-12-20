@@ -825,7 +825,7 @@ static d3d12_video_encode_get_hevc_codec_support ( const D3D12_VIDEO_ENCODER_COD
                                                    ID3D12VideoDevice3 *pD3D12VideoDevice,
                                                    D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC1 &supportedCaps)
 {
-   constexpr unsigned c_hevcConfigurationSets = 6u;
+   constexpr unsigned c_hevcConfigurationSets = 7u;
    const D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC1 hevcConfigurationSets[c_hevcConfigurationSets] =
    {
       {
@@ -881,6 +881,17 @@ static d3d12_video_encode_get_hevc_codec_support ( const D3D12_VIDEO_ENCODER_COD
          D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
          4u,
          4u,
+      },
+      /* 第七组是 VEPU580 唯一接受的配置：CU 8×8～64×64、TU 4×4～32×32、
+         两个变换层次深度均为 0。前六组保持原取值与次序，在别的显卡上先命中。 */
+      {
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT_HEVC_FLAG_NONE,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_8x8,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_CUSIZE_64x64,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_4x4,
+         D3D12_VIDEO_ENCODER_CODEC_CONFIGURATION_HEVC_TUSIZE_32x32,
+         0u,
+         0u,
       },
    };
 

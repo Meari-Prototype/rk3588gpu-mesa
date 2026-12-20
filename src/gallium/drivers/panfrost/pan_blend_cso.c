@@ -26,14 +26,14 @@ pan_blend_shader_cache_init(struct pan_blend_shader_cache *cache,
    cache->gpu_variant = gpu_variant;
    cache->bin_pool = bin_pool;
    cache->shaders = pan_blend_shader_key_table_create(NULL);
-   pthread_mutex_init(&cache->lock, NULL);
+   simple_mtx_init(&cache->lock, mtx_plain);
 }
 
 void
 pan_blend_shader_cache_cleanup(struct pan_blend_shader_cache *cache)
 {
    _mesa_hash_table_destroy(cache->shaders, NULL);
-   pthread_mutex_destroy(&cache->lock);
+   simple_mtx_destroy(&cache->lock);
 }
 
 #else /* PAN_ARCH */

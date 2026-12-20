@@ -43,6 +43,14 @@ panfrost_create_kms_dumb_buffer_for_resource(struct pipe_resource *rsc,
                                              struct renderonly *ro,
                                              struct winsys_handle *out_handle)
 {
+#ifdef _WIN32
+   /* Windows 没有 KMS / PRIME fd，dumb 缓冲整段返回 NULL；
+    * KMS 的 ioctl 与 PRIME 导出都不进 Windows 编译。 */
+   (void)rsc;
+   (void)ro;
+   (void)out_handle;
+   return NULL;
+#else
    /* Find the smallest width alignment that gives us a 64byte aligned stride */
    unsigned blk_sz = util_format_get_blocksize(rsc->format);
    struct renderonly_scanout *scanout = NULL;
@@ -116,19 +124,47 @@ free_dumb:
    drmIoctl(ro->kms_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &destroy_dumb);
 
    return NULL;
+#endif
 }
 
 struct pipe_screen *
 panfrost_drm_screen_create(int fd, const struct pipe_screen_config *config)
 {
+#ifdef _WIN32
+   /* Windows 不经 fd 建屏，改用 panfrost_wddm_screen_create */
+   (void)fd;
+   (void)config;
+   return NULL;
+#else
    return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config, NULL,
                                          panfrost_create_screen);
+#endif
 }
 
 struct pipe_screen *
 panfrost_drm_screen_create_renderonly(int fd, struct renderonly *ro,
                                       const struct pipe_screen_config *config)
 {
+#ifdef _WIN32
+   /* Windows 没有 renderonly（KMS）路径 */
+   (void)fd;
+   (void)ro;
+   (void)config;
+   return NULL;
+#else
    return u_pipe_screen_lookup_or_create(os_dupfd_cloexec(fd), config, ro,
                                          panfrost_create_screen);
+#endif
 }
+
+#ifdef _WIN32
+/* Windows 建屏入口，kmod_dev 所有权规则见 pan_public.h。
+ * 不走 u_pipe_screen_lookup_or_create：它以 fd 为缓存键，Windows 没有 fd；
+ * 每个 D3D 设备一个 screen，不共享。 */
+struct pipe_screen *
+panfrost_wddm_screen_create(struct pan_kmod_dev *kmod_dev,
+                            const struct pipe_screen_config *config)
+{
+   return panfrost_create_screen(kmod_dev, config, NULL);
+}
+#endif

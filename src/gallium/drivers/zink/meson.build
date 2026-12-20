@@ -115,6 +115,17 @@ if with_tests
     ),
     suite : ['zink'],
   )
+
+  # Windows 导出判定的纯函数单测：只编这一个 .c，不链 zink 库。
+  test(
+    'zink_export_win32_test',
+    executable(
+      'zink_export_win32_test',
+      ['zink_export_win32_test.c'],
+      include_directories : [inc_gallium],
+    ),
+    suite : ['zink'],
+  )
 endif
 
 if with_tools.contains('zink')

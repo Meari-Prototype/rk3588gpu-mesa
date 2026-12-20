@@ -34,13 +34,39 @@
 #include <stdint.h>
 
 #include "Format.h"
+#include "FormatCaps.h"
 #include "State.h"
+#include "UmdPolicy.h"
 
 #include "Debug.h"
 
 
 /* XXX: for a time llvmpipe didn't support SRGB */
 #define HAVE_SRGB 1
+
+/* rk3588gpu-win D11-FL-FMT：FormatCaps.h 的六个格式号按 dxgiformat.h 的原值写（PC 单测
+ * 不包含 WDK 头）。这里与 SDK 同判，头里的号变了会当场编不过。 */
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC6H_TYPELESS ==
+                 (unsigned)DXGI_FORMAT_BC6H_TYPELESS,
+              "FormatCaps BC6H_TYPELESS id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC6H_UF16 ==
+                 (unsigned)DXGI_FORMAT_BC6H_UF16,
+              "FormatCaps BC6H_UF16 id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC6H_SF16 ==
+                 (unsigned)DXGI_FORMAT_BC6H_SF16,
+              "FormatCaps BC6H_SF16 id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC7_TYPELESS ==
+                 (unsigned)DXGI_FORMAT_BC7_TYPELESS,
+              "FormatCaps BC7_TYPELESS id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC7_UNORM ==
+                 (unsigned)DXGI_FORMAT_BC7_UNORM,
+              "FormatCaps BC7_UNORM id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_BC7_UNORM_SRGB ==
+                 (unsigned)DXGI_FORMAT_BC7_UNORM_SRGB,
+              "FormatCaps BC7_UNORM_SRGB id must match DXGI_FORMAT");
+static_assert((unsigned)d3d10umd_fmt::DXGI_FMT_B4G4R4A4_UNORM ==
+                 (unsigned)DXGI_FORMAT_B4G4R4A4_UNORM,
+              "FormatCaps B4G4R4A4_UNORM id must match DXGI_FORMAT");
 
 
 enum pipe_format
@@ -175,14 +201,20 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
       return PIPE_FORMAT_DXT5_RGBA;
    case DXGI_FORMAT_R8_TYPELESS:
       return PIPE_FORMAT_R8_UNORM;
+   /* 32 位通道的三族映到 *_UNORM 时，panfrost 没有 32 位
+    * UNORM（无法创建资源，CheckFormatSupport 返回 0），而同族的 FLOAT / UINT / SINT 都能
+    * 当 RT、4/8/16x MSAA。D3D11 运行时建 10.1 设备时逐族核"有类型格式每一档 MSAA 都与
+    * 同族 TYPELESS 相等"，于是在 R32G32B32A32_FLOAT 的 4x 上判驱动内部错误（开发板
+    * 为 0x887a0020）。因此映到同宽度的 UINT：位宽一致，各有类型视图仍然解释；
+    * 这三族的 TYPELESS 资源在 panfrost 上也能建立。 */
    case DXGI_FORMAT_R32G32B32A32_TYPELESS:
-      return PIPE_FORMAT_R32G32B32A32_UNORM;
+      return PIPE_FORMAT_R32G32B32A32_UINT;
    case DXGI_FORMAT_R32G32B32_TYPELESS:
-      return PIPE_FORMAT_R32G32B32_UNORM;
+      return PIPE_FORMAT_R32G32B32_UINT;
    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
       return PIPE_FORMAT_R16G16B16A16_UNORM;
    case DXGI_FORMAT_R32G32_TYPELESS:
-      return PIPE_FORMAT_R32G32_UNORM;
+      return PIPE_FORMAT_R32G32_UINT;   /* 同上 */
    case DXGI_FORMAT_R8G8_TYPELESS:
       return PIPE_FORMAT_R8G8_UNORM;
    case DXGI_FORMAT_R16_TYPELESS:
@@ -202,6 +234,11 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
       return PIPE_FORMAT_R8G8_B8G8_UNORM;
    case DXGI_FORMAT_G8R8_G8B8_UNORM:
       return PIPE_FORMAT_G8R8_G8B8_UNORM;
+
+   /* 四种视频格式（NV12、P010、YUY2、AYUV）没有单一的 pipe 格式：落到 default
+    * 返回 PIPE_FORMAT_NONE。它们的建、打开、拷贝、映射与格式能力都先判视频格式、
+    * 走 VideoResource.cpp 与 VideoFormat.h，平面的 pipe 格式取 VideoFormat.h；
+    * 不经视频分流的入口按未映射格式拒，不会把 NV12 当成宽 × 高的 R8 纹理建。 */
 
    case DXGI_FORMAT_R16G16B16A16_FLOAT:
       return PIPE_FORMAT_R16G16B16A16_FLOAT;
@@ -240,10 +277,35 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
    case DXGI_FORMAT_BC5_SNORM:
       return PIPE_FORMAT_RGTC2_SNORM;
 
+   /* rk3588gpu-win D11-FL-FMT：BC6H 与 BC7 两族（六个格式，含 TYPELESS）映到
+    * PIPE_FORMAT_BPTC_*。映射只在 FormatCaps.h 的 BptcPipeFormat 一处判，PC 单测
+    * 逐个输入六个 DXGI 值（d3d10umd_format_caps）。能不能用不在这里答：能力问答
+    * 与建资源仍走屏的 is_format_supported，panfrost 的格式表有这两个族
+    * （src/panfrost/lib/pan_format.c 的格式表），开发板纹理特性寄存器的三位为 1
+    * （开发板实测）。
+    * 接法照 ref/virtio-win-mesa/src/gallium/frontends/d3d10umd/Format.cpp:244-256
+    * （移植 12 行，同 MIT 许可头）。 */
+   case DXGI_FORMAT_BC6H_TYPELESS:
+   case DXGI_FORMAT_BC6H_UF16:
+   case DXGI_FORMAT_BC6H_SF16:
+   case DXGI_FORMAT_BC7_TYPELESS:
+   case DXGI_FORMAT_BC7_UNORM:
+   case DXGI_FORMAT_BC7_UNORM_SRGB:
+      return d3d10umd_fmt::BptcPipeFormat((unsigned)Format);
+
    case DXGI_FORMAT_B5G6R5_UNORM:
       return PIPE_FORMAT_B5G6R5_UNORM;
    case DXGI_FORMAT_B5G5R5A1_UNORM:
       return PIPE_FORMAT_B5G5R5A1_UNORM;
+
+   /* rk3588gpu-win D11-FL-FMT（11_1 的 16 位格式）：B4G4R4A4 映到
+    * PIPE_FORMAT_B4G4R4A4_UNORM。映射只在 FormatCaps.h 的 B4G4R4A4PipeFormat
+    * 一处判，PC 单测逐个输入边界值（d3d10umd_format_caps）。报不报给应用不在这里
+    * 答：Device.cpp 按设备的 3D 管线等级决定回答哪一格（10_x 设备返回 0），能报的
+    * 位仍从屏的 is_format_supported 拿。 */
+   case DXGI_FORMAT_B4G4R4A4_UNORM:
+      return d3d10umd_fmt::B4G4R4A4PipeFormat((unsigned)Format);
+
    case DXGI_FORMAT_B8G8R8A8_UNORM:
       return PIPE_FORMAT_B8G8R8A8_UNORM;
    case DXGI_FORMAT_B8G8R8X8_UNORM:
@@ -269,121 +331,31 @@ FormatTranslate(DXGI_FORMAT Format, BOOL depth)
       return PIPE_FORMAT_R10G10B10A2_UNORM;
 
    default:
-      DebugPrintf("%s: unsupported format %s\n",
-                  __func__, FormatToName(Format));
-      return PIPE_FORMAT_NONE;
+      break;
    }
+
+   /* 名字表里没有的格式写格式号，日志能看出是哪个 DXGI 格式；名字未知写
+    * unknown（文本由 UmdPolicy.h 的纯函数给，PC 单测核对）。 */
+   {
+      char text[96];
+
+      d3d10umd_policy::UnsupportedDxgiFormatText(text, sizeof text, (unsigned)Format,
+                                                 FormatToName(Format));
+      DebugPrintf("%s: %s\n", __func__, text);
+   }
+   return PIPE_FORMAT_NONE;
 }
 
 
 
-#define CASE(fmt) case fmt: return #fmt
+/* UmdPolicy.h 的 DxgiFormatName 与 SDK 头 shared/dxgiformat.h 的枚举取值编译期核对。 */
+#define D3D10UMD_CHECK_DXGI_FMT(val, sym) \
+   static_assert((unsigned)(sym) == (val), #sym " value must match dxgiformat.h");
+D3D10UMD_DXGI_FORMAT_LIST(D3D10UMD_CHECK_DXGI_FMT)
+#undef D3D10UMD_CHECK_DXGI_FMT
 
 const char *
 FormatToName(DXGI_FORMAT Format)
 {
-   switch (Format) {
-   CASE(DXGI_FORMAT_UNKNOWN);
-   CASE(DXGI_FORMAT_R32G32B32A32_TYPELESS);
-   CASE(DXGI_FORMAT_R32G32B32A32_FLOAT);
-   CASE(DXGI_FORMAT_R32G32B32A32_UINT);
-   CASE(DXGI_FORMAT_R32G32B32A32_SINT);
-   CASE(DXGI_FORMAT_R32G32B32_TYPELESS);
-   CASE(DXGI_FORMAT_R32G32B32_FLOAT);
-   CASE(DXGI_FORMAT_R32G32B32_UINT);
-   CASE(DXGI_FORMAT_R32G32B32_SINT);
-   CASE(DXGI_FORMAT_R16G16B16A16_TYPELESS);
-   CASE(DXGI_FORMAT_R16G16B16A16_FLOAT);
-   CASE(DXGI_FORMAT_R16G16B16A16_UNORM);
-   CASE(DXGI_FORMAT_R16G16B16A16_UINT);
-   CASE(DXGI_FORMAT_R16G16B16A16_SNORM);
-   CASE(DXGI_FORMAT_R16G16B16A16_SINT);
-   CASE(DXGI_FORMAT_R32G32_TYPELESS);
-   CASE(DXGI_FORMAT_R32G32_FLOAT);
-   CASE(DXGI_FORMAT_R32G32_UINT);
-   CASE(DXGI_FORMAT_R32G32_SINT);
-   CASE(DXGI_FORMAT_R32G8X24_TYPELESS);
-   CASE(DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
-   CASE(DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS);
-   CASE(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT);
-   CASE(DXGI_FORMAT_R10G10B10A2_TYPELESS);
-   CASE(DXGI_FORMAT_R10G10B10A2_UNORM);
-   CASE(DXGI_FORMAT_R10G10B10A2_UINT);
-   CASE(DXGI_FORMAT_R11G11B10_FLOAT);
-   CASE(DXGI_FORMAT_R8G8B8A8_TYPELESS);
-   CASE(DXGI_FORMAT_R8G8B8A8_UNORM);
-   CASE(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
-   CASE(DXGI_FORMAT_R8G8B8A8_UINT);
-   CASE(DXGI_FORMAT_R8G8B8A8_SNORM);
-   CASE(DXGI_FORMAT_R8G8B8A8_SINT);
-   CASE(DXGI_FORMAT_R16G16_TYPELESS);
-   CASE(DXGI_FORMAT_R16G16_FLOAT);
-   CASE(DXGI_FORMAT_R16G16_UNORM);
-   CASE(DXGI_FORMAT_R16G16_UINT);
-   CASE(DXGI_FORMAT_R16G16_SNORM);
-   CASE(DXGI_FORMAT_R16G16_SINT);
-   CASE(DXGI_FORMAT_R32_TYPELESS);
-   CASE(DXGI_FORMAT_D32_FLOAT);
-   CASE(DXGI_FORMAT_R32_FLOAT);
-   CASE(DXGI_FORMAT_R32_UINT);
-   CASE(DXGI_FORMAT_R32_SINT);
-   CASE(DXGI_FORMAT_R24G8_TYPELESS);
-   CASE(DXGI_FORMAT_D24_UNORM_S8_UINT);
-   CASE(DXGI_FORMAT_R24_UNORM_X8_TYPELESS);
-   CASE(DXGI_FORMAT_X24_TYPELESS_G8_UINT);
-   CASE(DXGI_FORMAT_R8G8_TYPELESS);
-   CASE(DXGI_FORMAT_R8G8_UNORM);
-   CASE(DXGI_FORMAT_R8G8_UINT);
-   CASE(DXGI_FORMAT_R8G8_SNORM);
-   CASE(DXGI_FORMAT_R8G8_SINT);
-   CASE(DXGI_FORMAT_R16_TYPELESS);
-   CASE(DXGI_FORMAT_R16_FLOAT);
-   CASE(DXGI_FORMAT_D16_UNORM);
-   CASE(DXGI_FORMAT_R16_UNORM);
-   CASE(DXGI_FORMAT_R16_UINT);
-   CASE(DXGI_FORMAT_R16_SNORM);
-   CASE(DXGI_FORMAT_R16_SINT);
-   CASE(DXGI_FORMAT_R8_TYPELESS);
-   CASE(DXGI_FORMAT_R8_UNORM);
-   CASE(DXGI_FORMAT_R8_UINT);
-   CASE(DXGI_FORMAT_R8_SNORM);
-   CASE(DXGI_FORMAT_R8_SINT);
-   CASE(DXGI_FORMAT_A8_UNORM);
-   CASE(DXGI_FORMAT_R1_UNORM);
-   CASE(DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
-   CASE(DXGI_FORMAT_R8G8_B8G8_UNORM);
-   CASE(DXGI_FORMAT_G8R8_G8B8_UNORM);
-   CASE(DXGI_FORMAT_BC1_TYPELESS);
-   CASE(DXGI_FORMAT_BC1_UNORM);
-   CASE(DXGI_FORMAT_BC1_UNORM_SRGB);
-   CASE(DXGI_FORMAT_BC2_TYPELESS);
-   CASE(DXGI_FORMAT_BC2_UNORM);
-   CASE(DXGI_FORMAT_BC2_UNORM_SRGB);
-   CASE(DXGI_FORMAT_BC3_TYPELESS);
-   CASE(DXGI_FORMAT_BC3_UNORM);
-   CASE(DXGI_FORMAT_BC3_UNORM_SRGB);
-   CASE(DXGI_FORMAT_BC4_TYPELESS);
-   CASE(DXGI_FORMAT_BC4_UNORM);
-   CASE(DXGI_FORMAT_BC4_SNORM);
-   CASE(DXGI_FORMAT_BC5_TYPELESS);
-   CASE(DXGI_FORMAT_BC5_UNORM);
-   CASE(DXGI_FORMAT_BC5_SNORM);
-   CASE(DXGI_FORMAT_B5G6R5_UNORM);
-   CASE(DXGI_FORMAT_B5G5R5A1_UNORM);
-   CASE(DXGI_FORMAT_B8G8R8A8_UNORM);
-   CASE(DXGI_FORMAT_B8G8R8X8_UNORM);
-   CASE(DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM);
-   CASE(DXGI_FORMAT_B8G8R8A8_TYPELESS);
-   CASE(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-   CASE(DXGI_FORMAT_B8G8R8X8_TYPELESS);
-   CASE(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
-   CASE(DXGI_FORMAT_BC6H_TYPELESS);
-   CASE(DXGI_FORMAT_BC6H_UF16);
-   CASE(DXGI_FORMAT_BC6H_SF16);
-   CASE(DXGI_FORMAT_BC7_TYPELESS);
-   CASE(DXGI_FORMAT_BC7_UNORM);
-   CASE(DXGI_FORMAT_BC7_UNORM_SRGB);
-   default:
-      return "???";
-   }
+   return d3d10umd_policy::DxgiFormatName((unsigned)Format);
 }

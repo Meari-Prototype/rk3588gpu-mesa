@@ -118,7 +118,9 @@ ConvertAVEncVProfileToPipeVideoProfile( struct vl_screen *vlScreen, UINT32 profi
          break;
    }
 
-   if( !vlScreen->pscreen->get_video_param( vlScreen->pscreen, pipeProfile, PIPE_VIDEO_ENTRYPOINT_ENCODE, PIPE_VIDEO_CAP_SUPPORTED ) )
+   // vlScreen 为空（设备管理器还没到）时只做档次映射，不查硬件是否支持；设备到来之后调用方带 screen 再查一遍。
+   if( vlScreen &&
+       !vlScreen->pscreen->get_video_param( vlScreen->pscreen, pipeProfile, PIPE_VIDEO_ENTRYPOINT_ENCODE, PIPE_VIDEO_CAP_SUPPORTED ) )
    {
       return PIPE_VIDEO_PROFILE_UNKNOWN;
    }

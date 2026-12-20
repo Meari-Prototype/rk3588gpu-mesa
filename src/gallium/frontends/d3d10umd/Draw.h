@@ -47,6 +47,16 @@ void APIENTRY DrawIndexedInstanced(D3D10DDI_HDEVICE hDevice, UINT IndexCountPerI
                           UINT InstanceCount, UINT StartIndexLocation,
                           INT BaseVertexLocation, UINT StartInstanceLocation);
 
+/* 两种间接绘制（FL 11_0）。参数缓冲与偏移原样交给 gallium 的间接绘制，前端
+ * 不读参数，由驱动在 GPU 上读或在 draw_vbo 里退到 util_draw_indirect。实现见
+ * Draw.cpp 的 DrawIndirectArgs。 */
+void APIENTRY DrawIndexedInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+                                           D3D10DDI_HRESOURCE hResource,
+                                           UINT AlignedByteOffsetForArgs);
+void APIENTRY DrawInstancedIndirect(D3D10DDI_HDEVICE hDevice,
+                                    D3D10DDI_HRESOURCE hResource,
+                                    UINT AlignedByteOffsetForArgs);
+
 void APIENTRY DrawAuto(D3D10DDI_HDEVICE hDevice);
 
 #endif

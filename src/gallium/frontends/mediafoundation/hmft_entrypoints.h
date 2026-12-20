@@ -839,6 +839,9 @@ class __declspec( uuid( HMFT_GUID ) ) CDX12EncHMFT : CMFD3DManager,
    class std::mutex m_encoderLock;
    bool m_bExitThread = false;
    bool m_bUnlocked = false;
+   // 输出类型是在设备管理器到来之前设的（Chromium 的次序）：只做了不依赖设备的检查，编码器还没建；
+   // MFT_MESSAGE_SET_D3D_MANAGER 时对它重查一遍并建编码器。
+   bool m_bOutputTypeNeedsDevice = false;
    HRESULT IsUnlocked( void );
 
    HRESULT PrepareForEncodeHelper( LPDX12EncodeContext pDX12EncodeContext, bool dirtyRectFrameNumSet, uint32_t dirtyRectFrameNum );

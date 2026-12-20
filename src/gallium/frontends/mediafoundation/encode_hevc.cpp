@@ -719,6 +719,9 @@ CDX12EncHMFT::GetCodecPrivateData( LPBYTE pSPSPPSData, DWORD dwSPSPPSDataLen, LP
    h265_pic_desc.seq.pic_height_in_luma_samples = static_cast<uint16_t>( alignedHeight );
 
    // Rate Control
+   // 帧率每种码率模式都填，理由见 encode_h264.cpp 的 GetCodecPrivateData。
+   h265_pic_desc.rc[0].frame_rate_num = m_FrameRate.Numerator;
+   h265_pic_desc.rc[0].frame_rate_den = m_FrameRate.Denominator;
    if( m_uiRateControlMode == eAVEncCommonRateControlMode_CBR )
    {
       h265_pic_desc.rc[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
@@ -728,8 +731,6 @@ CDX12EncHMFT::GetCodecPrivateData( LPBYTE pSPSPPSData, DWORD dwSPSPPSDataLen, LP
    else
    {
       h265_pic_desc.rc[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
-      h265_pic_desc.rc[0].frame_rate_num = m_FrameRate.Numerator;
-      h265_pic_desc.rc[0].frame_rate_den = m_FrameRate.Denominator;
       h265_pic_desc.rc[0].vbr_quality_factor = static_cast<unsigned int>( ( ( ( 100 - m_uiQuality[0] ) / 100.0 ) * 50 ) + 1 );
    }
    // Set default valid CQP 26 with 30 fps, doesn't affect header building

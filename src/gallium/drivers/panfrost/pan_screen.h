@@ -80,6 +80,14 @@ struct panfrost_vtable {
                      struct panfrost_bo *metadata, unsigned metadata_offset,
                      unsigned level);
 
+   /* 查询的 Begin / End 快照：把 src 资源偏移 src_offset 处的 words 个 32 位计数拷到
+    * dst 资源偏移 dst_offset 处，在命令流里执行（GPU 端写的计数不读回 CPU）。只在
+    * CSF（v10 起）上有，其余架构为 NULL（那里没有几何着色器模拟，没有 GPU 计数）。 */
+   void (*emit_copy_words)(struct panfrost_batch *batch,
+                           struct panfrost_resource *dst, unsigned dst_offset,
+                           struct panfrost_resource *src, unsigned src_offset,
+                           unsigned words);
+
    void (*emit_write_timestamp)(struct panfrost_batch *batch,
                                 struct panfrost_resource *dst, unsigned offset);
 
@@ -130,6 +138,14 @@ struct panfrost_screen {
       unsigned initial_chunks;
       unsigned max_chunks;
    } csf_tiler_heap;
+
+   /* 几何着色器在 v10+ 缺省打开（报告能力、挂 GS 钩子，pan_gs.c）。
+    * RK_GS=0 关闭，此时不报告几何着色器能力，也不挂 GS 钩子 */
+   bool gs_enabled;
+
+   /* 排障开关 RK_GS_DEBUG（数值，只在 gs_enabled 时读），位见 pan_gs.c
+    * 的 PANFROST_GS_DEBUG_*。缺省 0 */
+   unsigned gs_debug;
 };
 
 static inline struct panfrost_screen *

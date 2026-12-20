@@ -37,6 +37,26 @@
 
 struct Device;
 struct Shader;
+struct Shader_tgsi_info;
+
+/* 着色器对象的建入口共用的三步（实现与说明在 Shader.cpp）：
+ *   - ShaderObjectInit：每个建入口在任何拒绝出口之前第一个调用，对象清成
+ *     空着色器，输出映射表与计数器映射表填"未用"；
+ *   - ShaderStoreTranslationInfo：翻译元数据（计数器映射表、rasterizer 采样
+ *     数、输入控制点数、寄存器镜像）记到对象上；
+ *   - ShaderCreateFailed：建失败的统一出口，日志写对象句柄、阶段、字节码
+ *     哈希与原因，经 pfnSetErrorCb 返回 E_OUTOFMEMORY。reason 为 NULL 时按
+ *     失败位置取翻译层或 tgsi_to_nir 记下的原因。
+ * 计算着色器（Compute.cpp）与图形阶段共用这三步。 */
+void
+ShaderObjectInit(Shader *pShader, mesa_shader_stage stage);
+
+void
+ShaderStoreTranslationInfo(Shader *pShader, const struct Shader_tgsi_info *info);
+
+void
+ShaderCreateFailed(D3D10DDI_HDEVICE hDevice, Shader *pShader,
+                   const char *stage, const UINT *pCode, const char *reason);
 
 void *
 CreateEmptyShader(Device *pDevice,
@@ -46,8 +66,16 @@ void
 DeleteEmptyShader(Device *pDevice,
                   mesa_shader_stage processor, void *handle);
 
-unsigned
-ShaderFindOutputMapping(Shader *shader, unsigned registerIndex);
+/* 绘制前调（Draw.cpp ResolveState）。绑着 so_only GS 时按作为来源的那一级绑上"VS + 流输出"
+ *（顶点槽）或"域 + 流输出"（几何槽，绑着域着色器时），解绑后换回普通 VS、几何槽留空；
+ * 都没有时什么都不做。 */
+void
+ShaderResolveStreamOutVs(Device *pDevice);
+
+/* 渲染目标采样数变了（SetRenderTargets）时更新 "rasterizer" 采样数
+ * 常量缓冲，已接上的阶段重绑 */
+void
+RasterCbUpdate(Device *pDevice, unsigned samples);
 
 SIZE_T APIENTRY
 CalcPrivateShaderSize(D3D10DDI_HDEVICE hDevice,
@@ -56,6 +84,62 @@ CalcPrivateShaderSize(D3D10DDI_HDEVICE hDevice,
 
 void APIENTRY
 DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+
+/* 外壳与域着色器的建与私有区大小（11.0 新增段的三项，
+ * 11.1 表里签名又变，按 11.1 槽的类型写，同一份实现服务 11.0 与 11.1 两个
+ * 接口版本）。销毁不分阶段：运行时对两种着色器都调 DestroyShader。 */
+SIZE_T APIENTRY
+CalcPrivateTessellationShaderSize(
+   D3D10DDI_HDEVICE hDevice,
+   __in_ecount (pShaderCode[1]) const UINT *pShaderCode,
+   __in const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+void APIENTRY CreateHullShader(D3D10DDI_HDEVICE hDevice,
+                     __in_ecount (pShaderCode[1]) const UINT *pShaderCode,
+                     D3D10DDI_HSHADER hShader, D3D10DDI_HRTSHADER hRTShader,
+                     __in const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+void APIENTRY CreateDomainShader(D3D10DDI_HDEVICE hDevice,
+                       __in_ecount (pShaderCode[1]) const UINT *pShaderCode,
+                       D3D10DDI_HSHADER hShader, D3D10DDI_HRTSHADER hRTShader,
+                       __in const D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *pSignatures);
+
+/* 外壳与域的绑定（11.0 新增段的八个槽；带类接口的两个
+ * 入口声明在 Device.cpp）。SetConstantBuffers 两槽在 11.1 表
+ * 里是 PFND3D11_1DDI_SETCONSTANTBUFFERS（多 pFirstConstant / pNumConstants），
+ * 与 VS / PS / GS 的 *11_1 同一窗口规则；其余六槽的类型与 10.x 相同。11.1 起各档
+ * 函数表都由 Device.cpp 的 FillDeviceFuncs11_1 填这几项。 */
+void APIENTRY HsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+
+void APIENTRY HsSetShaderResources(
+   D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumViews,
+   __in_ecount (NumViews) const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
+
+void APIENTRY HsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT StartSlot,
+                   UINT NumSamplers,
+                   __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers);
+
+void APIENTRY HsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot,
+                          UINT NumBuffers,
+                          __in_ecount (NumBuffers) const D3D10DDI_HRESOURCE *phBuffers,
+                          __in_opt const UINT *pFirstConstant,
+                          __in_opt const UINT *pNumConstants);
+
+void APIENTRY DsSetShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADER hShader);
+
+void APIENTRY DsSetShaderResources(
+   D3D10DDI_HDEVICE hDevice, UINT StartSlot, UINT NumViews,
+   __in_ecount (NumViews) const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews);
+
+void APIENTRY DsSetSamplers(D3D10DDI_HDEVICE hDevice, UINT StartSlot,
+                   UINT NumSamplers,
+                   __in_ecount (NumSamplers) const D3D10DDI_HSAMPLER *phSamplers);
+
+void APIENTRY DsSetConstantBuffers(D3D10DDI_HDEVICE hDevice, UINT StartSlot,
+                          UINT NumBuffers,
+                          __in_ecount (NumBuffers) const D3D10DDI_HRESOURCE *phBuffers,
+                          __in_opt const UINT *pFirstConstant,
+                          __in_opt const UINT *pNumConstants);
 
 SIZE_T APIENTRY
 CalcPrivateSamplerSize(D3D10DDI_HDEVICE hDevice,

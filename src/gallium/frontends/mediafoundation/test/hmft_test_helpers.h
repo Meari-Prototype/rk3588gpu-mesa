@@ -32,6 +32,13 @@ CreateD3D12DeviceFactory( ID3D12DeviceFactory **ppFactory, UINT32 SDKVersion );
 HRESULT
 CreateD3D12Manager( IMFDXGIDeviceManager **ppMgr, UINT32 SDKVersion );
 
+/**
+ * 建一个装了 D3D11 视频设备的 IMFDXGIDeviceManager，由应用交给 MFT；编码器因此走 D3D11
+ * 输入路径，样本是 D3D11 纹理上的 DXGI 表面。
+ */
+HRESULT
+CreateD3D11Manager( IMFDXGIDeviceManager **ppMgr, ID3D11Device **ppDevice, ID3D11DeviceContext **ppContext );
+
 IMFMediaType *
 CreateVideoMT( ULONG32 Width, ULONG32 Height, DWORD fourCC, BOOL interlaced, ULONG32 frNum, ULONG32 frDenon, UINT32 bitRate = 0);
 
@@ -64,6 +71,17 @@ class CFrameGenerator
    ~CFrameGenerator();
 
    HRESULT GenerateSoftwareFrame( IMFSample **pFrame, bool *endOfStream );
+
+   /**
+    * 按同一帧号把 GenerateSoftwareFrame 的图样写进一张 NV12 纹理并包成样本。
+    *
+    * 纹理只带 D3D11_BIND_RENDER_TARGET、不可共享，与录屏管线插入的视频处理器输出同形：
+    * MFT 先拷进它自建的共享纹理，D3D12 一侧再读那一张。
+    */
+   HRESULT GenerateGPUFrame( ID3D11Device *pDevice,
+                             ID3D11DeviceContext *pContext,
+                             IMFSample **pFrame,
+                             bool *endOfStream );
 
  public:
    const uint32_t m_uiDiv = 1;

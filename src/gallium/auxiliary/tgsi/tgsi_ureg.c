@@ -25,7 +25,7 @@
  *
  **************************************************************************/
 
-
+/* 本文件的 ureg_set_any_inout_decl_range 移植自 virtio-win-mesa 的 tgsi_ureg.c。 */
 #include "pipe/p_screen.h"
 #include "pipe/p_context.h"
 #include "pipe/p_state.h"
@@ -260,6 +260,14 @@ static union tgsi_any_token *get_tokens( struct ureg_program *ureg,
 
    if (tokens->count + count > tokens->size) 
       tokens_expand(tokens, count);
+
+   /* 进入错误令牌之后不再累加：调用方写进去的内容丢弃，每次都从
+    * error_tokens 的开头写，写入量不超过一条指令或一条声明的令牌数。
+    * 累加会让后续的写越过 error_tokens 的末尾。 */
+   if (tokens->tokens == error_tokens) {
+      tokens->count = 0;
+      return &error_tokens[0];
+   }
 
    result = &tokens->tokens[tokens->count];
    tokens->count += count;
@@ -2073,9 +2081,15 @@ static void emit_decls( struct ureg_program *ureg )
 static void copy_instructions( struct ureg_program *ureg )
 {
    unsigned nr_tokens = ureg->domain[DOMAIN_INSN].count;
-   union tgsi_any_token *out = get_tokens( ureg,
-                                           DOMAIN_DECL,
-                                           nr_tokens );
+   union tgsi_any_token *out;
+
+   /* 任一段已进入错误令牌时整段指令不拷：错误令牌只有 32 项。 */
+   if (ureg_has_error(ureg))
+      return;
+
+   out = get_tokens( ureg, DOMAIN_DECL, nr_tokens );
+   if (ureg_has_error(ureg))
+      return;
 
    memcpy(out,
           ureg->domain[DOMAIN_INSN].tokens,
@@ -2278,6 +2292,23 @@ ureg_set_next_shader_processor(struct ureg_program *ureg, unsigned processor)
    ureg->next_shader_processor = processor;
 }
 
+/* 允许声明任意输入、输出范围。外壳与域着色器的补丁输出
+ * 按通道数组声明，不止 0 到声明的个数（移植自 virtio-win-mesa
+ * 的 tgsi_ureg.c 中的 ureg_set_any_inout_decl_range）。第二部分才调用。
+ */
+void
+ureg_set_any_inout_decl_range(struct ureg_program *ureg, bool enable)
+{
+   ureg->supports_any_inout_decl_range = enable;
+}
+
+
+bool
+ureg_has_error(const struct ureg_program *ureg)
+{
+   return ureg->domain[DOMAIN_DECL].tokens == error_tokens ||
+          ureg->domain[DOMAIN_INSN].tokens == error_tokens;
+}
 
 unsigned
 ureg_get_nr_outputs( const struct ureg_program *ureg )

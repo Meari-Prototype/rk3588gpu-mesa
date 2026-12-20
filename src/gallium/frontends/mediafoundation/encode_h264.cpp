@@ -696,6 +696,11 @@ CDX12EncHMFT::GetCodecPrivateData( LPBYTE pSPSPPSData, DWORD dwSPSPPSDataLen, LP
    h264_pic_desc.seq.log2_max_pic_order_cnt_lsb_minus4 = h264_pic_desc.seq.log2_max_frame_num_minus4 + 1;
 
    // Rate Control
+   // 帧率每种码率模式都填，逐帧的 UpdateH264EncPictureDesc 之后同样如此。CBR 的码率控制按帧率算每帧
+   // 预算，本项目的 D3D12 驱动在 TargetFrameRate 为 0 时判码率配置不支持，get_encode_headers 随之失败，
+   // SetOutputType 返回 E_FAIL。
+   h264_pic_desc.rate_ctrl[0].frame_rate_num = m_FrameRate.Numerator;
+   h264_pic_desc.rate_ctrl[0].frame_rate_den = m_FrameRate.Denominator;
    if( m_uiRateControlMode == eAVEncCommonRateControlMode_CBR )
    {
       h264_pic_desc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_CONSTANT;
@@ -707,8 +712,6 @@ CDX12EncHMFT::GetCodecPrivateData( LPBYTE pSPSPPSData, DWORD dwSPSPPSDataLen, LP
       h264_pic_desc.rate_ctrl[0].rate_ctrl_method = PIPE_H2645_ENC_RATE_CONTROL_METHOD_DISABLE;
       h264_pic_desc.rate_ctrl[0].vbr_quality_factor =
          static_cast<unsigned int>( ( ( ( 100 - m_uiQuality[0] ) / 100.0 ) * 50 ) + 1 );
-      h264_pic_desc.rate_ctrl[0].frame_rate_num = m_FrameRate.Numerator;
-      h264_pic_desc.rate_ctrl[0].frame_rate_den = m_FrameRate.Denominator;
    }
    // Set default valid CQP 26 with 30 fps, doesn't affect header building
    // but needs to be valid, otherwise some drivers segfault

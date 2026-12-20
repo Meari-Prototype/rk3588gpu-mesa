@@ -29,6 +29,10 @@
 #include "mfpipeinterop.h"
 #include "wpptrace.h"
 #include "gallium/drivers/d3d12/d3d12_interop_public.h"
+#include "gallium/drivers/d3d12/d3d12_video_enc.h"
+// 按分辨率与帧率推缺省码率的纯函数（venc_rc_default_bps）。头里的 inline、不引入
+// 编码库的符号：本模块的动态库不链接 src/rockchip/venc。
+#include "rockchip/venc/venc_rc.h"
 
 #include "mftransform.tmh"
 
@@ -309,22 +313,28 @@ CDX12EncHMFT::CheckMediaType( IMFMediaType *pmt, bool bInputType )
    else
    {   // Output Type checking
       UINT32 uiInterlaceMode, uiNominalRange;
-      if( m_pVlScreen )
-      {
-         videoProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, uiProfile, m_Codec );
-      }
+      // 设备管理器到来之前（m_pPipeContext 为空）只做不依赖设备的检查：档次映射、最小尺寸与偶数、隔行与标称范围。
+      // 档次是否受硬件支持、级别与最大尺寸要读编码能力，由 MFT_MESSAGE_SET_D3D_MANAGER 对已设的输出类型重查。
+      UINT uiMaxWidth = UINT_MAX;
+      UINT uiMaxHeight = UINT_MAX;
+      videoProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pPipeContext ? m_pVlScreen : nullptr, uiProfile, m_Codec );
       CHECKBOOL_GOTO( videoProfile != PIPE_VIDEO_PROFILE_UNKNOWN, MF_E_INVALIDMEDIATYPE, done );
 
-      // Fetch the capabilities of this encoder
-      encoder_capabilities encoderCapabilities = {};
+      if( m_pPipeContext )
+      {
+         // Fetch the capabilities of this encoder
+         encoder_capabilities encoderCapabilities = {};
 
-      encoderCapabilities.initialize( m_pPipeContext->screen, videoProfile );
+         encoderCapabilities.initialize( m_pPipeContext->screen, videoProfile );
 
-      CHECKHR_GOTO( CheckMediaTypeLevel( pmt, Width, Height, encoderCapabilities, nullptr ), done );
+         CHECKHR_GOTO( CheckMediaTypeLevel( pmt, Width, Height, encoderCapabilities, nullptr ), done );
+         uiMaxWidth = encoderCapabilities.m_uiMaxWidth;
+         uiMaxHeight = encoderCapabilities.m_uiMaxHeight;
+      }
 
       // Check desired width/height against the encoder's capabilities
-      CHECKBOOL_GOTO( ( ( Width >= HMFT_MIN_WIDTH ) && ( Width <= encoderCapabilities.m_uiMaxWidth ) && ( Width % 2 == 0 ) &&
-                        ( Height >= HMFT_MIN_HEIGHT ) && ( Height <= encoderCapabilities.m_uiMaxHeight ) && ( Height % 2 == 0 ) ),
+      CHECKBOOL_GOTO( ( ( Width >= HMFT_MIN_WIDTH ) && ( Width <= uiMaxWidth ) && ( Width % 2 == 0 ) && ( Height >= HMFT_MIN_HEIGHT ) &&
+                        ( Height <= uiMaxHeight ) && ( Height % 2 == 0 ) ),
                       MF_E_OUT_OF_RANGE,
                       done );
 
@@ -519,10 +529,74 @@ CDX12EncHMFT::OnOutputTypeChanged()
    // Handle MF_MT_AVG_BITRATE (optional)
    m_uiOutputBitrate = 0;
    (void) m_spOutputType->GetUINT32( MF_MT_AVG_BITRATE, &m_uiOutputBitrate );
+   if( 0 == m_uiOutputBitrate )
+   {
+      // 输出类型没给码率时按分辨率与帧率推一个，不能留 0：0 的 CBR 目标码率在驱动
+      // 一侧被 VENC_RC_BPS_MIN 拒收，编码器建不起来。微软的文档写明 H.264 编码器的
+      // 输出类型上 MF_MT_AVG_BITRATE 必须大于 0，缺了要自己补一个
+      // [参考: ext-src/ms-win32-medfound/desktop-src/medfound/h-264-video-encoder.md:51]；
+      // 推法（每像素每帧 1/8 位）与系数出处见 venc_rc.h 的 venc_rc_default_bps 与
+      // 文档 rk3588gpu-win/docs/video/encode/hmft/ 的码率一节。
+      // 四种码率模式都用这个值（CBR、峰值受限 VBR、不受限 VBR 与质量档的 QVBR）；
+      // CODECAPI_AVEncCommonMeanBitRate 设过时以它为准，见 encode_h264.cpp 的取法。
+      m_uiOutputBitrate = venc_rc_default_bps( m_uiOutputWidth,
+                                               m_uiOutputHeight,
+                                               m_FrameRate.Numerator,
+                                               m_FrameRate.Denominator );
+      if( 0 != m_uiOutputBitrate )
+      {
+         MFE_INFO( "[dx12 hmft 0x%p] OnOutputTypeChanged() the output type has no "
+                   "MF_MT_AVG_BITRATE: deriving the target bitrate from the frame "
+                   "size and frame rate: width %u, height %u, frame rate %u/%u, "
+                   "derived %u bit/s (1/8 bit per pixel per frame, floor "
+                   "VENC_RC_BPS_MIN %u)",
+                   this,
+                   m_uiOutputWidth,
+                   m_uiOutputHeight,
+                   m_FrameRate.Numerator,
+                   m_FrameRate.Denominator,
+                   m_uiOutputBitrate,
+                   (UINT32) VENC_RC_BPS_MIN );
+      }
+      else
+      {
+         // 宽、高或帧率超出码率配置的取值范围时推不出，仍留 0，驱动一侧按
+         // target_bps=0 拒收。这里把参与推算的字段与下限都写出来，不是一句话。
+         MFE_ERROR( "[dx12 hmft 0x%p] OnOutputTypeChanged() the output type has no "
+                    "MF_MT_AVG_BITRATE and no target bitrate can be derived: width "
+                    "%u, height %u, frame rate %u/%u, derived 0 bit/s, the frame "
+                    "size or the frame rate is outside the rate control range "
+                    "(width and height up to %u, frame rate denominator up to %u), "
+                    "floor VENC_RC_BPS_MIN %u; the driver rejects target_bps=0",
+                    this,
+                    m_uiOutputWidth,
+                    m_uiOutputHeight,
+                    m_FrameRate.Numerator,
+                    m_FrameRate.Denominator,
+                    (UINT32) VENC_RC_DIM_MAX,
+                    (UINT32) VENC_RC_FPS_DEN_MAX,
+                    (UINT32) VENC_RC_BPS_MIN );
+      }
+   }
 
    // correct basic settings based on profile
    (void) m_spOutputType->GetUINT32( MF_MT_VIDEO_PROFILE, (UINT32 *) &m_uiProfile );
-   m_outputPipeProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pVlScreen, m_uiProfile, m_Codec );
+   m_outputPipeProfile = ConvertAVEncVProfileToPipeVideoProfile( m_pPipeContext ? m_pVlScreen : nullptr, m_uiProfile, m_Codec );
+
+   // 设备管理器还没到：Chromium 的 MediaFoundationVideoEncodeAccelerator 先设输出、输入类型，再发
+   // MFT_MESSAGE_SET_D3D_MANAGER；查编码能力时只设输出类型、根本不给设备。这里只记下尺寸、帧率等不依赖设备的
+   // 设置并更新可用的输入类型，让输入类型能仍然核对；级别、编码能力与编码器在 SET_D3D_MANAGER 时补做。
+   if( !m_pPipeContext )
+   {
+      m_bOutputTypeNeedsDevice = true;
+      CHECKHR_GOTO( UpdateAvailableInputType(), done );
+      MFE_INFO( "[dx12 hmft 0x%p] OnOutputTypeChanged() before the device manager: %ux%u, encoder deferred to SET_D3D_MANAGER",
+                this,
+                m_uiOutputWidth,
+                m_uiOutputHeight );
+      goto done;
+   }
+   m_bOutputTypeNeedsDevice = false;
 
    // Fetch the capabilities of this encoder
    m_EncoderCapabilities.initialize( m_pPipeContext->screen, m_outputPipeProfile );
@@ -1470,6 +1544,9 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
    CDX12EncHMFT *pThis = (CDX12EncHMFT *) pCtx;
    DWORD dwReceivedInput = 0;
    BOOL bHasEncodingError = FALSE;
+   // 没有完成栅栏而被丢弃的帧数，与首次丢弃的原因一并记录
+   DWORD dwDroppedFrames = 0;
+   BOOL bLoggedDropFrame = FALSE;
 
    SetThreadDescription( GetCurrentThread(), L"Encode and Output Thread" );
    pThis->m_dwThreadId = GetCurrentThreadId();
@@ -1509,22 +1586,40 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
          pipe_enc_feedback_metadata metadata = {};
          unsigned int encoded_bitstream_bytes = 0u;
          uint64_t ResolveStatsCompletionFenceValue = 0;
-         HANDLE fence_handle = (HANDLE) pThis->m_pPipeContext->screen->fence_get_win32_handle( pThis->m_pPipeContext->screen,
-                                                                                               pDX12EncodeContext->pAsyncFence,
-                                                                                               &ResolveStatsCompletionFenceValue );
-         if (!fence_handle ||
-            FAILED(pThis->m_spDevice->OpenSharedHandle(fence_handle, IID_PPV_ARGS(pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf()))))
-         {
-            debug_printf( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence\n", pThis );
-            MFE_ERROR( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence", pThis );
-            assert( false );
-            pThis->QueueEvent( MEError, GUID_NULL, E_FAIL, nullptr );
-            bHasEncodingError = TRUE;
-            delete pDX12EncodeContext;
-            break;
-         }
 
-         CloseHandle( fence_handle );
+         // 结束帧没有交出完成栅栏的帧（编码或复位已失败）没有可等待的信号，
+         // 它也不会被 flush 提交，直接丢弃并推进队列；成功提交的帧仍然等待，
+         // 否则会在 GPU 完成之前释放仍在使用的资源。
+         const bool bHasCompletionFence = ( pDX12EncodeContext->pAsyncFence != nullptr );
+         if( bHasCompletionFence )
+         {
+            HANDLE fence_handle = (HANDLE) pThis->m_pPipeContext->screen->fence_get_win32_handle( pThis->m_pPipeContext->screen,
+                                                                                                  pDX12EncodeContext->pAsyncFence,
+                                                                                                  &ResolveStatsCompletionFenceValue );
+            if (!fence_handle ||
+               FAILED(pThis->m_spDevice->OpenSharedHandle(fence_handle, IID_PPV_ARGS(pDX12EncodeContext->spAsyncFence.ReleaseAndGetAddressOf()))))
+            {
+               debug_printf( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence\n", pThis );
+               MFE_ERROR( "[dx12 hmft 0x%p] Failed to open frame pAsyncFence", pThis );
+               assert( false );
+               pThis->QueueEvent( MEError, GUID_NULL, E_FAIL, nullptr );
+               bHasEncodingError = TRUE;
+               delete pDX12EncodeContext;
+               break;
+            }
+
+            CloseHandle( fence_handle );
+         }
+         else
+         {
+            if( !bLoggedDropFrame )
+            {
+               debug_printf( "[dx12 hmft 0x%p] Dropping frame %u without completion fence: flushing=%d pAsyncFence=NULL\n",
+                             pThis, dwReceivedInput, pThis->m_bFlushing ? 1 : 0 );
+               bLoggedDropFrame = TRUE;
+            }
+            dwDroppedFrames++;
+         }
 
          {
             std::lock_guard<std::mutex> lock( pThis->m_encoderLock );
@@ -1534,7 +1629,7 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
 
             // If sliced fences supported, we asynchronously copy here every slice as it is ready
             // Otherwise, let's copy all the sliced together here after full frame completion (see below)
-            if( !pThis->m_bFlushing && ( pDX12EncodeContext->sliceNotificationMode ==
+            if( bHasCompletionFence && !pThis->m_bFlushing && ( pDX12EncodeContext->sliceNotificationMode ==
                                          D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM_NOTIFICATION_MODE_SUBREGIONS ) )
             {
                //
@@ -1747,9 +1842,10 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
             }
 
             // Wait for pAsyncFence (full frame fence) before calling get_feedback for full frame stats
-            assert( pDX12EncodeContext->pAsyncFence );   // NULL returned pDX12EncodeContext->pAsyncFence indicates encode error
-            if( pDX12EncodeContext->pAsyncFence )
+            // 没有完成栅栏的帧已在上面丢弃，不进入等待；正常帧的等待次序不变
+            if( bHasCompletionFence )
             {
+               assert( pDX12EncodeContext->pAsyncFence );
                HMFT_ETW_EVENT_START( "GPUFrameResolveCompletionWait", pThis );
                int wait_res = pThis->m_pPipeVideoCodec->fence_wait( pThis->m_pPipeVideoCodec,
                                                                     pDX12EncodeContext->pAsyncFence,
@@ -1879,7 +1975,8 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
                        metadata.encode_result,
                        encoded_bitstream_bytes );
 
-         if( metadata.encode_result & PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED )
+         // 丢弃的帧没有取到反馈，不产生错误事件，按队列推进
+         if( bHasCompletionFence && ( metadata.encode_result & PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED ) )
          {
             assert( false );
             pThis->QueueEvent( MEError, GUID_NULL, E_FAIL, nullptr );
@@ -1888,7 +1985,7 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
             break;   // break out of while try_pop
          }
 
-         assert( encoded_bitstream_bytes );
+         assert( !bHasCompletionFence || encoded_bitstream_bytes );
          if( !pThis->m_bFlushing && ( ( metadata.encode_result & PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED ) == 0 ) &&
              encoded_bitstream_bytes &&
              ( pDX12EncodeContext->sliceNotificationMode == D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM_NOTIFICATION_MODE_FULL_FRAME ) )
@@ -1930,8 +2027,11 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
          }
 
          // Destroy fence
-         pThis->m_pPipeVideoCodec->destroy_fence( pThis->m_pPipeVideoCodec, pDX12EncodeContext->pAsyncFence );
-         pDX12EncodeContext->pAsyncFence = nullptr;
+         if( pDX12EncodeContext->pAsyncFence )
+         {
+            pThis->m_pPipeVideoCodec->destroy_fence( pThis->m_pPipeVideoCodec, pDX12EncodeContext->pAsyncFence );
+            pDX12EncodeContext->pAsyncFence = nullptr;
+         }
          pDX12EncodeContext->spAsyncFence.Reset();
 
          // CPU wait and destroy reconstructed picture copy fence if not null
@@ -1966,6 +2066,10 @@ CDX12EncHMFT::xThreadProc( void *pCtx )
          }
       }
    }   // while(TRUE)
+   if( dwDroppedFrames )
+   {
+      debug_printf( "[dx12 hmft 0x%p] Dropped %u frames without completion fence in total\n", pThis, dwDroppedFrames );
+   }
    ExitThread( 0 );
 }
 
@@ -2212,7 +2316,9 @@ CDX12EncHMFT::SetOutputType( DWORD dwOutputStreamIndex, IN IMFMediaType *pType, 
    HRESULT hr = S_OK;
    std::lock_guard<std::mutex> lock( m_lock );
 
-   CHECKNULL_GOTO( m_spDeviceManager, MF_E_DXGI_DEVICE_NOT_INITIALIZED, done );
+   // 不再要求先有设备管理器：Chromium 在 MFT_MESSAGE_SET_D3D_MANAGER 之前设输出类型（查编码能力时根本不设设备），
+   // 这里返回 MF_E_DXGI_DEVICE_NOT_INITIALIZED 会使它认为没有 H.264 硬件编码器、改用软件编码。没有设备时
+   // InternalCheckOutputType 只做不依赖设备的检查，OnOutputTypeChanged 把建编码器推迟到 SET_D3D_MANAGER。
    if( dwOutputStreamIndex != 0 )
    {
       CHECKHR_GOTO( MF_E_INVALIDSTREAMNUMBER, done );
@@ -2222,6 +2328,7 @@ CDX12EncHMFT::SetOutputType( DWORD dwOutputStreamIndex, IN IMFMediaType *pType, 
    {
       CleanupEncoder();
       m_spOutputType.Reset();
+      m_bOutputTypeNeedsDevice = false;
       goto done;
    }
    else
@@ -2457,6 +2564,26 @@ CDX12EncHMFT::ProcessMessage( MFT_MESSAGE_TYPE eMessage, ULONG_PTR ulParam )
          if( m_pPipeContext )
          {
             m_EncoderCapabilities.initialize( m_pPipeContext->screen, m_outputPipeProfile );
+            // 输出类型是在设备之前设的（见 SetOutputType）：带编码能力重查一遍，再建编码器。
+            // 这个设备不接受它时清掉输出类型并返回原因，之后的 ProcessInput 返回 MF_E_TRANSFORM_TYPE_NOT_SET。
+            if( m_bOutputTypeNeedsDevice && m_spOutputType )
+            {
+               hr = InternalCheckOutputType( m_spOutputType.Get() );
+               if( SUCCEEDED( hr ) )
+               {
+                  hr = OnOutputTypeChanged();
+               }
+               if( FAILED( hr ) )
+               {
+                  MFE_ERROR( "[dx12 hmft 0x%p] the output type set before the device manager is rejected on this device - hr=0x%x",
+                             this,
+                             hr );
+                  CleanupEncoder();
+                  m_spOutputType = nullptr;
+                  m_bOutputTypeNeedsDevice = false;
+                  goto done;
+               }
+            }
          }
          break;
       }
@@ -2609,6 +2736,38 @@ CDX12EncHMFT::ProcessInput( DWORD dwInputStreamIndex, IMFSample *pSample, DWORD 
       HMFT_ETW_EVENT_START( "PipeFlush", this );
       m_pPipeVideoCodec->flush( m_pPipeVideoCodec );
       HMFT_ETW_EVENT_STOP( "PipeFlush", this );
+
+      // flush 内部关闭录制命令列表，失败时 void 返回值不带出错误。驱动保存了最近一次结果，
+      // 在这里同步取回；失败说明该帧没有提交、也没有 Signal，完成栅栏不会完成，不能入队。
+      HRESULT flush_hr = d3d12_video_encoder_get_last_flush_result( m_pPipeVideoCodec );
+      if( FAILED( flush_hr ) )
+      {
+         MFE_ERROR( "[dx12 hmft 0x%p] ProcessInput - command list close failed, hr=0x%08lX", this, flush_hr );
+
+         if( pDX12EncodeContext->pAsyncFence )
+         {
+            m_pPipeVideoCodec->destroy_fence( m_pPipeVideoCodec, pDX12EncodeContext->pAsyncFence );
+            pDX12EncodeContext->pAsyncFence = nullptr;
+         }
+
+         if( pDX12EncodeContext->pLastSliceFence )
+         {
+            m_pPipeVideoCodec->destroy_fence( m_pPipeVideoCodec, pDX12EncodeContext->pLastSliceFence );
+            pDX12EncodeContext->pLastSliceFence = nullptr;
+         }
+
+         for( struct pipe_fence_handle *&slice_fence : pDX12EncodeContext->pSliceFences )
+         {
+            if( slice_fence )
+            {
+               m_pPipeVideoCodec->destroy_fence( m_pPipeVideoCodec, slice_fence );
+               slice_fence = nullptr;
+            }
+         }
+
+         hr = flush_hr;
+         goto done;
+      }
    }
 
    // Handle reconstructed picture output if enabled

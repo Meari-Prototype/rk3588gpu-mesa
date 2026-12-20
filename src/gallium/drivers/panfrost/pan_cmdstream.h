@@ -15,7 +15,9 @@
 #include "genxml/gen_macros.h"
 
 #include "pan_context.h"
+#include "pan_image_slots.h"
 #include "pan_job.h"
+#include "pan_tess.h"
 
 #include "pipe/p_defines.h"
 #include "pipe/p_state.h"
@@ -28,12 +30,22 @@
 struct panfrost_rasterizer {
    struct pipe_rasterizer_state base;
 
+   /* 强制采样数（D3D11.1 的 ForcedSampleCount）。必须紧跟 base：只编一次的
+    * pan_context.c 经 struct panfrost_rasterizer_head 读写它（pan_context.h） */
+   unsigned force_samples;
+
 #if PAN_ARCH <= 7
    /* Partially packed RSD words */
    struct mali_multisample_misc_packed multisample;
    struct mali_stencil_mask_misc_packed stencil_misc;
 #endif
 };
+
+static_assert(offsetof(struct panfrost_rasterizer, base) ==
+                 offsetof(struct panfrost_rasterizer_head, base) &&
+              offsetof(struct panfrost_rasterizer, force_samples) ==
+                 offsetof(struct panfrost_rasterizer_head, force_samples),
+              "panfrost_rasterizer must start with panfrost_rasterizer_head");
 
 struct panfrost_zsa_state {
    struct pipe_depth_stencil_alpha_state base;
@@ -68,6 +80,10 @@ struct panfrost_vertex_state {
 #if PAN_ARCH >= 9
    /* Packed attribute descriptors */
    struct mali_attribute_packed attributes[PIPE_MAX_ATTRIBS];
+
+   /* 每实例属性（instance_divisor 非 0）的位图。起始实例不为 0 时这些属性的
+    * 描述符按绘制重打：偏移加上起始实例乘步长（panfrost_emit_vertex_data） */
+   uint32_t per_instance_mask;
 #else
    /* buffers corresponds to attribute buffer, element_buffers corresponds
     * to an index in buffers for each vertex element */
@@ -264,7 +280,8 @@ panfrost_vertex_attribute_stride(struct panfrost_compiled_shader *vs,
    unsigned v = vs->info.varyings.output_count;
    unsigned f = fs->info.varyings.input_count;
    unsigned slots = MAX2(v, f);
-   slots += util_bitcount(vs->info.varyings.fixed_varyings);
+   slots += util_bitcount(
+      pan_tess_varying_fixed_mask(vs->info.varyings.fixed_varyings));
 
    /* Assumes 16 byte slots. We could do better. */
    return slots * 16;
@@ -300,7 +317,7 @@ panfrost_emit_resources(struct panfrost_batch *batch,
                            MAX2(ctx->sampler_count[stage], 1));
 
    pan_make_resource_table(T, PAN_TABLE_IMAGE, batch->images[stage],
-                           util_last_bit(ctx->image_mask[stage]));
+                           pan_image_desc_count(ctx->image_mask[stage]));
 
    if (stage == MESA_SHADER_FRAGMENT) {
       pan_make_resource_table(T, PAN_TABLE_ATTRIBUTE, batch->attribs[stage],

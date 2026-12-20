@@ -25,7 +25,8 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  *
  **************************************************************************/
-
+/* 本文件的细分因子的两个属性枚举移植自 virtio-win-mesa 的
+ * p_shader_tokens.h。 */
 #ifndef P_SHADER_TOKENS_H
 #define P_SHADER_TOKENS_H
 
@@ -301,6 +302,11 @@ enum tgsi_property_name {
    TGSI_PROPERTY_LAYER_VIEWPORT_RELATIVE,
    TGSI_PROPERTY_FS_BLEND_EQUATION_ADVANCED,
    TGSI_PROPERTY_SEPARABLE_PROGRAM,
+   /* 移植自 virtio-win-mesa 的
+    * p_shader_tokens.h，第二部分的外壳着色器写细分因子时用。
+    */
+   TGSI_PROPERTY_TCS_TESS_FACTOR_ROUND_TO_POW2,
+   TGSI_PROPERTY_TCS_TESS_FACTOR_MAX,
    TGSI_PROPERTY_COUNT,
 };
 

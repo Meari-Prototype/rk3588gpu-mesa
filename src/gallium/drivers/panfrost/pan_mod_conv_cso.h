@@ -7,6 +7,7 @@
 #define __PAN_MOD_CONV_CSO_H__
 
 #include "util/hash_table.h"
+#include "util/simple_mtx.h"
 
 #include "panfrost/compiler/pan_compiler.h"
 
@@ -46,7 +47,7 @@ struct pan_mod_convert_shader_data {
 
 struct pan_mod_convert_shaders {
    struct hash_table *shaders;
-   pthread_mutex_t lock;
+   simple_mtx_t lock;
 };
 
 struct panfrost_afbc_size_info {

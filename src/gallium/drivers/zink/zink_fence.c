@@ -262,10 +262,20 @@ zink_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *pfen
    struct zink_context *ctx = zink_context(pctx);
    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
 
-   if (mfence->deferred_ctx == pctx || !mfence->sem)
+   if (!mfence->sem)
       return;
 
-   mfence->deferred_ctx = pctx;
+   /* 点值只由时间线信号量的调用方给出：EXT_semaphore 的 glWaitSemaphoreEXT 只在
+    * 时间线信号量上带点值（glSemaphoreParameterui64vEXT 拒绝给二值信号量设点值），
+    * WGL 前端按 D3D 栅栏的点值调用本函数；二值信号量的调用方一律传 0。
+    * 因此点值 0 保持原做法（同一上下文的重复等待不再提交），点值非 0 即时间线
+    * 信号量：同一信号量在同一批内可以等待多个点值，每次都要进本批的等待表，按
+    * 上下文去重会让第二次及以后的等待丢失。 */
+   if (value == 0) {
+      if (mfence->deferred_ctx == pctx)
+         return;
+      mfence->deferred_ctx = pctx;
+   }
    /* this will be applied on the next submit */
    VkPipelineStageFlags flag = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
    util_dynarray_append(&ctx->bs->wait_semaphores, mfence->sem);
@@ -363,34 +373,85 @@ fail_fd_dup:
 }
 
 #ifdef _WIN32
+/* 每种 pipe_fd_type 在 Windows 上对应的外部信号量句柄类型。表外的类型与表里留 0
+ * 的类型在 Vulkan 里没有对应的句柄，导入前按失败处理，不断言：调用方可能按别的
+ * 平台的接口传进类型，驱动不能因此终止进程。
+ * D3D11 与 D3D12 的栅栏在内核里是同一种监视栅栏，Vulkan 用同一个句柄类型表示；
+ * 按它导入的信号量必须是时间线信号量，点值即 D3D 栅栏的点值。 */
+static const VkExternalSemaphoreHandleTypeFlagBits
+zink_win32_semaphore_handle_types[] = {
+   [PIPE_FD_TYPE_NATIVE_SYNC] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+   [PIPE_FD_TYPE_SYNCOBJ] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+   [PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
+};
+
 void
 zink_create_fence_win32(struct pipe_screen *pscreen, struct pipe_fence_handle **pfence, void *handle, const void *name, enum pipe_fd_type type)
 {
    struct zink_screen *screen = zink_screen(pscreen);
    VkResult ret = VK_ERROR_UNKNOWN;
-   VkSemaphoreCreateInfo sci = {
-      VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+   const bool timeline = type == PIPE_FD_TYPE_TIMELINE_SEMAPHORE_D3D12;
+   /* 二值信号量的创建参数保持原样，只给时间线信号量挂 VkSemaphoreTypeCreateInfo：
+    * D3D12_FENCE_BIT 的导入只能落到时间线信号量上，点值初值为 0，与 D3D 栅栏的
+    * 点值从 0 起一致 */
+   VkSemaphoreTypeCreateInfo tci = {
+      VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
       NULL,
+      VK_SEMAPHORE_TYPE_TIMELINE,
       0
    };
-   struct zink_tc_fence *mfence = zink_create_tc_fence();
-   VkExternalSemaphoreHandleTypeFlagBits flags[] = {
-      [PIPE_FD_TYPE_NATIVE_SYNC] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
-      [PIPE_FD_TYPE_SYNCOBJ] = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+   VkSemaphoreCreateInfo sci = {
+      VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+      timeline ? &tci : NULL,
+      0
    };
    VkImportSemaphoreWin32HandleInfoKHR sdi = {0};
-   assert(type < ARRAY_SIZE(flags));
+   struct zink_tc_fence *mfence;
 
    *pfence = NULL;
 
-   if (VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &mfence->sem) != VK_SUCCESS) {
+   if ((unsigned)type >= ARRAY_SIZE(zink_win32_semaphore_handle_types) ||
+       zink_win32_semaphore_handle_types[type] == 0) {
+      mesa_loge("ZINK: cannot import the fence: pipe_fd_type %d has no external semaphore handle type on Windows", (int)type);
+      return;
+   }
+   if (timeline) {
+      /* D3D12_FENCE_BIT 的导入只按句柄：这一类型的 name 必须为 NULL，句柄是唯一
+       * 的来源 */
+      if (!handle) {
+         mesa_loge("ZINK: cannot import the D3D fence: handle is NULL, "
+                   "this handle type imports by handle only");
+         return;
+      }
+      if (name) {
+         mesa_loge("ZINK: cannot import the D3D fence: name is not NULL, "
+                   "this handle type imports by handle only");
+         return;
+      }
+      /* 设备能否按时间线信号量导入这种栅栏，建屏时已按
+       * vkGetPhysicalDeviceExternalSemaphoreProperties 查过 */
+      if (!screen->base.caps.timeline_semaphore_import) {
+         mesa_loge("ZINK: cannot import the D3D fence: the device does not report "
+                   "D3D12_FENCE_BIT as importable for a timeline semaphore");
+         return;
+      }
+   }
+
+   mfence = zink_create_tc_fence();
+   if (!mfence)
+      return;
+
+   ret = VKSCR(CreateSemaphore)(screen->dev, &sci, NULL, &mfence->sem);
+   if (ret != VK_SUCCESS) {
+      mesa_loge("ZINK: cannot create the %s semaphore for the fence import (%s)",
+                timeline ? "timeline" : "binary", vk_Result_to_str(ret));
       FREE(mfence);
       return;
    }
 
    sdi.sType = VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_WIN32_HANDLE_INFO_KHR;
    sdi.semaphore = mfence->sem;
-   sdi.handleType = flags[type];
+   sdi.handleType = zink_win32_semaphore_handle_types[type];
    sdi.handle = handle;
    sdi.name = (LPCWSTR)name;
    ret = VKSCR(ImportSemaphoreWin32HandleKHR)(screen->dev, &sdi);

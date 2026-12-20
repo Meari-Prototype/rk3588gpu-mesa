@@ -6134,6 +6134,203 @@ bound_image_arrays(nir_shader *nir)
    return nir_shader_instructions_pass(nir, bound_image_arrays_instr, nir_metadata_control_flow, NULL);
 }
 
+/* 求一个值的数值类型（nir_type_float、nir_type_int 或 nir_type_uint），
+ * 定不下时返回 nir_type_invalid。只看产生这个值的指令：
+ * - 纹理取数看 dest_type，即采样视图声明的返回类型；
+ * - mov、vecN 与选择类操作码不改变值的位型，各来源的类型一致时取这个类型；
+ * - 位运算、移位与按位拼接拆分（pack、unpack、extract、insert）不区分数值
+ *   类型（TGSI 的 AND、OR 也用于浮点位型），定不下；
+ * - 其余 ALU 取操作码的输出类型；带 dest_type 的读取指令取 dest_type。
+ * 常量、phi 与其它指令定不下。depth 限制沿 mov、vecN 与选择向上追溯的层数。 */
+static nir_alu_type
+untyped_output_value_type(nir_def *def, unsigned depth)
+{
+   if (depth > 8)
+      return nir_type_invalid;
+
+   nir_instr *instr = nir_def_instr(def);
+   switch (instr->type) {
+   case nir_instr_type_tex:
+      return nir_alu_type_get_base_type(nir_instr_as_tex(instr)->dest_type);
+
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (!nir_intrinsic_has_dest_type(intr))
+         return nir_type_invalid;
+      return nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+   }
+
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      unsigned first = 0, count = 0;
+      if (nir_op_is_vec_or_mov(alu->op)) {
+         count = nir_op_infos[alu->op].num_inputs;
+      } else if (nir_op_is_selection(alu->op)) {
+         /* 选择类操作码（bcsel、bNcsel、icsel、fcsel 等）原样搬运 src1 或
+          * src2 的位型，操作码声明的输出类型（多为 tuint）不反映值的类型，
+          * 只按两个被选值的类型判定。 */
+         first = 1;
+         count = 2;
+      }
+      if (count) {
+         nir_alu_type type = nir_type_invalid;
+         for (unsigned i = first; i < first + count; i++) {
+            nir_alu_type t = untyped_output_value_type(alu->src[i].src.ssa, depth + 1);
+            if (t == nir_type_invalid || (type != nir_type_invalid && t != type))
+               return nir_type_invalid;
+            type = t;
+         }
+         return type;
+      }
+
+      switch (alu->op) {
+      case nir_op_iand:
+      case nir_op_ior:
+      case nir_op_ixor:
+      case nir_op_inot:
+      case nir_op_ishl:
+      case nir_op_ishr:
+      case nir_op_ushr:
+      case nir_op_urol:
+      case nir_op_uror:
+      case nir_op_bitfield_reverse:
+      case nir_op_bitfield_select:
+      case nir_op_bitfield_insert:
+      case nir_op_bfi:
+      /* 按位拼接与拆分：输出类型名义为 uint，实际搬运来源的位型。 */
+      case nir_op_extract_u8:
+      case nir_op_extract_u16:
+      case nir_op_insert_u8:
+      case nir_op_insert_u16:
+      case nir_op_pack_32_2x16:
+      case nir_op_pack_32_2x16_split:
+      case nir_op_pack_32_4x8:
+      case nir_op_pack_32_4x8_split:
+      case nir_op_pack_64_2x32:
+      case nir_op_pack_64_2x32_split:
+      case nir_op_pack_64_4x16:
+      case nir_op_unpack_32_2x16:
+      case nir_op_unpack_32_2x16_split_x:
+      case nir_op_unpack_32_2x16_split_y:
+      case nir_op_unpack_32_4x8:
+      case nir_op_unpack_64_2x32:
+      case nir_op_unpack_64_2x32_split_x:
+      case nir_op_unpack_64_2x32_split_y:
+      case nir_op_unpack_64_4x16:
+         return nir_type_invalid;
+      default:
+         break;
+      }
+
+      nir_alu_type type = nir_alu_type_get_base_type(nir_op_infos[alu->op].output_type);
+      if (type == nir_type_float || type == nir_type_int || type == nir_type_uint)
+         return type;
+      return nir_type_invalid;
+   }
+
+   default:
+      return nir_type_invalid;
+   }
+}
+
+static bool
+is_untyped_color_output(unsigned location)
+{
+   return location == FRAG_RESULT_COLOR ||
+          (location >= FRAG_RESULT_DATA0 && location < FRAG_RESULT_MAX);
+}
+
+/* 前端不知道片段颜色输出的数值类型时（TGSI 经 tgsi_to_nir 转来的着色器、
+ * st/mesa 的内置着色器），置 untyped_color_outputs，输出变量一律声明成 vec4，
+ * 由驱动按渲染目标的格式解释写出的位型。zink 把着色器交给 Vulkan，
+ * 而 Vulkan 规定片段输出的数值类型须与颜色附件的格式相符，不符时结果未定义
+ * （Vulkan 规范 Fragment Output Interface 一节）。按浮点类型写整数附件时，
+ * 有的实现原样写出位型，有的按浮点数换成整数，后者把整数的位型写成 0。
+ *
+ * 这里按写进每个颜色输出的值由哪条指令产生，补上整数类型：u_blitter 的颜色
+ * 拷贝着色器（util_make_fragment_tex_shader）以采样视图的返回类型取数，
+ * 返回类型与目标格式同为浮点或同为整数，取数指令的类型就是目标格式的类型。
+ * 定不下的输出与按浮点产生的输出保持浮点，不改。 */
+static bool
+type_untyped_fs_outputs(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || !nir->info.fs.untyped_color_outputs)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   /* 每个输出位置上已见到的类型；conflict 置位表示各次写入的类型不一致 */
+   nir_alu_type types[FRAG_RESULT_MAX] = {0};
+   uint64_t conflict = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         unsigned location;
+         nir_def *value;
+         if (intr->intrinsic == nir_intrinsic_store_deref) {
+            nir_variable *var = nir_intrinsic_get_var(intr, 0);
+            if (!var || var->data.mode != nir_var_shader_out ||
+                !glsl_type_is_vector_or_scalar(var->type))
+               continue;
+            location = var->data.location;
+            value = intr->src[1].ssa;
+         } else if (intr->intrinsic == nir_intrinsic_store_output) {
+            location = nir_intrinsic_io_semantics(intr).location;
+            value = intr->src[0].ssa;
+         } else {
+            continue;
+         }
+         if (!is_untyped_color_output(location))
+            continue;
+         nir_alu_type t = untyped_output_value_type(value, 0);
+         if (t == nir_type_invalid || (types[location] && types[location] != t))
+            conflict |= BITFIELD64_BIT(location);
+         types[location] = t;
+      }
+   }
+
+   uint64_t to_int = 0;
+   for (unsigned i = 0; i < FRAG_RESULT_MAX; i++) {
+      if (!(conflict & BITFIELD64_BIT(i)) &&
+          (types[i] == nir_type_int || types[i] == nir_type_uint))
+         to_int |= BITFIELD64_BIT(i);
+   }
+   if (!to_int)
+      return false;
+
+   bool retyped_vars = false;
+   nir_foreach_shader_out_variable(var, nir) {
+      if (!(to_int & BITFIELD64_BIT(var->data.location)) ||
+          !glsl_type_is_vector_or_scalar(var->type) ||
+          glsl_get_base_type(var->type) != GLSL_TYPE_FLOAT)
+         continue;
+      enum glsl_base_type base = types[var->data.location] == nir_type_int ?
+                                 GLSL_TYPE_INT : GLSL_TYPE_UINT;
+      var->type = glsl_vector_type(base, glsl_get_vector_elements(var->type));
+      retyped_vars = true;
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         unsigned location = nir_intrinsic_io_semantics(intr).location;
+         if (!(to_int & BITFIELD64_BIT(location)))
+            continue;
+         nir_intrinsic_set_src_type(intr, types[location] | intr->src[0].ssa->bit_size);
+      }
+   }
+
+   if (retyped_vars)
+      nir_fixup_deref_types(nir);
+   return nir_progress(true, impl, nir_metadata_all);
+}
+
 struct zink_shader *
 zink_shader_create(struct zink_screen *screen, struct nir_shader *nir)
 {
@@ -6180,6 +6377,8 @@ zink_shader_init(struct zink_screen *screen, struct zink_shader *zs)
       NIR_PASS(_, nir, nir_lower_alu_vec8_16_srcs);
    }
 
+   /* 须在拆分输出与 rework_io_vars 按 src_type 重建输出变量之前 */
+   NIR_PASS(_, nir, type_untyped_fs_outputs);
    NIR_PASS(_, nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL, NULL);
    NIR_PASS(_, nir, nir_separate_merged_clip_cull_io);
    optimize_nir(nir, NULL, true);

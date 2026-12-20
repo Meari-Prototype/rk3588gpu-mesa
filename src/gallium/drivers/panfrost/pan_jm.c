@@ -202,7 +202,7 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
     * might result in tiler heap corruption.
     */
    if (has_tiler)
-      pthread_mutex_lock(&dev->submit_lock);
+      simple_mtx_lock(&dev->submit_lock);
 
    if (has_draws) {
       ret = jm_submit_jc(batch, batch->jm.jobs.vtc_jc.first_job, reqs,
@@ -221,7 +221,7 @@ GENX(jm_submit_batch)(struct panfrost_batch *batch)
 
 done:
    if (has_tiler)
-      pthread_mutex_unlock(&dev->submit_lock);
+      simple_mtx_unlock(&dev->submit_lock);
 
    return ret;
 }
@@ -407,11 +407,14 @@ jm_emit_tiler_desc(struct panfrost_batch *batch)
    pan_cast_and_pack(t.cpu, TILER_CONTEXT, tiler) {
       /* On JM, we don't care of passing the tile_size as it only matters for v12+ */
       tiler.hierarchy_mask = GENX(pan_select_tiler_hierarchy_mask)(
-         batch->key.width, batch->key.height, dev->tiler_features.max_levels, 0,
+         batch->fb_size.width, batch->fb_size.height,
+         dev->tiler_features.max_levels, 0,
          panfrost_bo_size(dev->tiler_heap));
 
-      tiler.fb_width = batch->key.width;
-      tiler.fb_height = batch->key.height;
+      /* 分块器描述符的宽高下限是 1：批的尺寸在批次建立时已按 pan_fb_size.h 换过
+       * 0×0，不读 key 的原值。 */
+      tiler.fb_width = batch->fb_size.width;
+      tiler.fb_height = batch->fb_size.height;
       tiler.heap = heap;
       tiler.sample_pattern =
          pan_sample_pattern(util_framebuffer_get_num_samples(&batch->key));
@@ -511,19 +514,20 @@ jm_emit_tiler_draw(struct mali_draw_packed *out, struct panfrost_batch *batch,
 
       if (panfrost_occlusion_query_active(ctx)) {
 #if PAN_ARCH == 9
-         if (ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER)
+         /* 管线统计的 PS 计数借这条通道，也要 COUNT 模式 */
+         if (panfrost_occlusion_query_counts(ctx))
             cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_COUNTER;
          else
             cfg.flags_0.occlusion_query = MALI_OCCLUSION_MODE_PREDICATE;
 #else
-         if (ctx->occlusion_query->type == PIPE_QUERY_OCCLUSION_COUNTER)
+         if (panfrost_occlusion_query_counts(ctx))
             cfg.occlusion_query = MALI_OCCLUSION_MODE_COUNTER;
          else
             cfg.occlusion_query = MALI_OCCLUSION_MODE_PREDICATE;
 #endif
 
          struct panfrost_resource *rsrc =
-            pan_resource(ctx->occlusion_query->rsrc);
+            pan_resource(panfrost_oq_query(ctx)->rsrc);
          cfg.occlusion = rsrc->plane.base;
          panfrost_batch_write_rsrc(ctx->batch, rsrc, MESA_SHADER_FRAGMENT);
       }

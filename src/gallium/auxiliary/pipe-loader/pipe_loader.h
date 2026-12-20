@@ -215,6 +215,20 @@ pipe_loader_sw_probe_wrapped(struct pipe_loader_device **dev,
 int
 pipe_loader_drm_probe(struct pipe_loader_device **devs, int ndev);
 
+#ifdef HAVE_PIPE_LOADER_WDDM
+/**
+ * 列出本驱动的 WDDM 适配器（Windows 下没有 libdrm）。
+ *
+ * 每个适配器是一个设备，driver_name 为 "panfrost"，type 为
+ * PIPE_LOADER_DEVICE_PLATFORM。只在 Windows 且启用 panthor-win 与 gallium panfrost
+ * 时编进 libpipe_loader_static，因此声明也用同一个宏保护。
+ *
+ * \sa pipe_loader_probe
+ */
+int
+pipe_loader_wddm_probe(struct pipe_loader_device **devs, int ndev);
+#endif
+
 /**
  * Get a list of known DRM accel devices.
  *

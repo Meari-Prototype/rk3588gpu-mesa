@@ -48,6 +48,15 @@
 #include "util/os_file.h"
 #include "frontend/winsys_handle.h"
 
+#ifdef _WIN32
+#include <stdarg.h>
+#include "util/u_dump.h"
+#include "zink_export_win32.h"
+/* struct zink_screen 的计数数组按原因下标，见 zink_types.h */
+static_assert(ZINK_W32X_REASON_COUNT <= ZINK_W32X_COUNT_SLOTS,
+              "zink_screen::w32x_reject_count is too small");
+#endif
+
 #if !defined(__APPLE__)
 #define ZINK_USE_DMABUF
 #endif
@@ -239,6 +248,13 @@ zink_destroy_resource_object(struct zink_screen *screen, struct zink_resource_ob
       close(obj->handle);
 #endif
    }
+
+#ifdef _WIN32
+   /* 留存的导出句柄持有内存载荷的一份引用，在释放内存之前关闭。没有导出过的
+    * 对象（含 add_resource_bind 换下的旧对象）为空，不关任何句柄 */
+   if (obj->export_handle)
+      CloseHandle(obj->export_handle);
+#endif
 
    if (obj->dt) {
       FREE(obj->bo); //this is a dummy struct
@@ -890,6 +906,34 @@ get_format_feature_flags(VkImageCreateInfo ici, struct zink_screen *screen, cons
    #define ZINK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_BIT VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
 #endif
 
+#ifdef _WIN32
+/* 两种 D3D11 纹理句柄：Vulkan 只给图像定义它们，缓冲没有对应的句柄类型，
+ * 因此只能经 memobj_create_from_handle 交给一张图像。取值见 winsys_handle.h
+ * 的 WINSYS_HANDLE_TYPE_D3D11_TEXTURE（NT 句柄）与
+ * WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT（全局共享句柄）。 */
+static inline bool
+zink_win32_handle_is_d3d11_texture(unsigned type)
+{
+   return type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE ||
+          type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT;
+}
+
+/* 拒绝行里的句柄类型名。两种 D3D11 句柄各有不同的所有权规则，日志里要能
+ * 分开 */
+static const char *
+zink_win32_handle_type_name(unsigned type)
+{
+   switch (type) {
+   case WINSYS_HANDLE_TYPE_D3D11_TEXTURE:
+      return "D3D11 texture NT handle";
+   case WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT:
+      return "D3D11 texture KMT handle";
+   default:
+      return "unknown handle type";
+   }
+}
+#endif
+
 
 struct mem_alloc_info {
    struct winsys_handle *whandle;
@@ -908,7 +952,11 @@ get_export_flags(struct zink_screen *screen, const struct pipe_resource *templ, 
    bool needs_export = (templ->bind & (ZINK_BIND_VIDEO | ZINK_BIND_DMABUF)) != 0;
    if (alloc_info->whandle) {
       if (alloc_info->whandle->type == WINSYS_HANDLE_TYPE_FD ||
-          alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE)
+          alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE
+#ifdef _WIN32
+          || zink_win32_handle_is_d3d11_texture(alloc_info->whandle->type)
+#endif
+         )
          needs_export |= true;
       else
          UNREACHABLE("unknown handle type");
@@ -916,6 +964,22 @@ get_export_flags(struct zink_screen *screen, const struct pipe_resource *templ, 
    if (needs_export) {
       if (alloc_info->whandle && alloc_info->whandle->type == ZINK_EXTERNAL_MEMORY_HANDLE) {
          alloc_info->external = ZINK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_BIT;
+#ifdef _WIN32
+      } else if (alloc_info->whandle && alloc_info->whandle->type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE) {
+         /* D3D11 纹理的 NT 句柄：Vulkan 只按 D3D11_TEXTURE 导入图像 */
+         alloc_info->external = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+      } else if (alloc_info->whandle && alloc_info->whandle->type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT) {
+         /* 全局共享句柄：Vulkan 只按 D3D11_TEXTURE_KMT 导入图像，句柄不转移
+          * 所有权、全部内存对象与 D3D 资源销毁后失效 */
+         alloc_info->external = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT;
+      } else if (!alloc_info->whandle && !alloc_info->user_mem) {
+         /* 为导出而建的后备对象：Windows 上没有 dma-buf，按 NT 句柄导出。缓冲、
+          * 图像的外部内存信息与内存的导出信息都取这一种类型，Vulkan 要求三者
+          * 一致（VUID-VkBindBufferMemoryInfo-memory-02726、
+          * VUID-VkBindImageMemoryInfo-memory-02728） */
+         alloc_info->external = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+         alloc_info->export_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+#endif
       } else if (screen->info.have_EXT_external_memory_dma_buf) {
          alloc_info->external = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
          alloc_info->export_types |= VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
@@ -963,8 +1027,27 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       .image = obj->image,
       .buffer = VK_NULL_HANDLE,
    };
+#ifdef _WIN32
+   /* 导入 D3D11 纹理时必须带专用分配：驱动对外部图像格式报 DEDICATED_ONLY，
+    * 共享纹理的布局按 D3D 资源的描述重算，与别的图像共用一块分配无法同时满足
+    * 两边的布局。驱动在图像的内存要求里也报 requiresDedicatedAllocation，这里
+    * 不依赖那个答复 */
+   const bool import_needs_dedicated = alloc_info->whandle != NULL &&
+                                       zink_win32_handle_is_d3d11_texture(alloc_info->whandle->type);
 
+   if (import_needs_dedicated && !screen->info.have_KHR_dedicated_allocation) {
+      mesa_loge("zink: cannot import %s: the device does not have KHR_dedicated_allocation "
+                "and the handle type requires a dedicated allocation\n",
+                zink_win32_handle_type_name(alloc_info->whandle->type));
+      return roc_fail_and_cleanup_object;
+   }
+#endif
+
+#ifdef _WIN32
+   if ((screen->info.have_KHR_dedicated_allocation && alloc_info->need_dedicated) || import_needs_dedicated) {
+#else
    if (screen->info.have_KHR_dedicated_allocation && alloc_info->need_dedicated) {
+#endif
       ded_alloc_info.pNext = mai.pNext;
       mai.pNext = &ded_alloc_info;
    }
@@ -1005,21 +1088,30 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR,
       NULL,
    };
+   /* 自己复制出来的 NT 句柄：导入完成后由 zink 关闭。Vulkan 规定从 Win32
+    * 句柄导入不转移句柄的所有权，内存对象自己持有载荷的引用 */
+   HANDLE duplicated_handle = NULL;
 
    if (alloc_info->whandle) {
-      HANDLE source_target = GetCurrentProcess();
-      HANDLE out_handle;
-
-      bool result = DuplicateHandle(source_target, alloc_info->whandle->handle, source_target, &out_handle, 0, false, DUPLICATE_SAME_ACCESS);
-
-      if (!result || !out_handle) {
-         mesa_loge("ZINK: failed to DuplicateHandle with winerr: %08x\n", (int)GetLastError());
-         return roc_fail_and_cleanup_object;
-      }
-
       imfi.pNext = NULL;
       imfi.handleType = alloc_info->external;
-      imfi.handle = out_handle;
+      if (alloc_info->whandle->type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT) {
+         /* 全局共享句柄是 32 位值，不持引用、不能复制：原值交给驱动 */
+         imfi.handle = alloc_info->whandle->handle;
+      } else {
+         HANDLE source_target = GetCurrentProcess();
+         HANDLE out_handle;
+
+         bool result = DuplicateHandle(source_target, alloc_info->whandle->handle, source_target, &out_handle, 0, false, DUPLICATE_SAME_ACCESS);
+
+         if (!result || !out_handle) {
+            mesa_loge("ZINK: failed to DuplicateHandle winsys handle type %u with winerr: %08x\n",
+                      alloc_info->whandle->type, (int)GetLastError());
+            return roc_fail_and_cleanup_object;
+         }
+         imfi.handle = out_handle;
+         duplicated_handle = out_handle;
+      }
 
       imfi.pNext = mai.pNext;
       mai.pNext = &imfi;
@@ -1078,6 +1170,15 @@ allocate_bo(struct zink_screen *screen, const struct pipe_resource *templ,
       else
           heap = ZINK_HEAP_DEVICE_LOCAL;
    };
+
+#ifdef ZINK_USE_DMABUF
+#ifdef _WIN32
+   /* 导入用的 NT 句柄是 zink 自己复制的一份，导入完成后关闭：Vulkan 规定从
+    * Win32 句柄导入不转移所有权，内存对象自己持有载荷的引用 */
+   if (duplicated_handle != NULL)
+      CloseHandle(duplicated_handle);
+#endif
+#endif
 
    return obj->bo ? roc_success : roc_fail_and_cleanup_object;
 }
@@ -1245,6 +1346,82 @@ create_buffer(struct zink_screen *screen, struct zink_resource_object *obj,
    return roc_success;
 }
 
+#ifdef _WIN32
+/* 导入 D3D11 纹理前的可导入判定：把 VkPhysicalDeviceExternalImageFormatInfo
+ * 挂进格式查询，问驱动这张图能否按这个句柄类型导入，读外部图像格式属性的
+ * externalMemoryFeatures。不能导入时写一行原因（格式、尺寸、句柄类型与驱动
+ * 报的 externalMemoryFeatures），调用方按资源创建失败处理。参数取即将建立的
+ * 图像；只用于两种 D3D11 纹理句柄 */
+static bool
+check_win32_import_image(struct zink_screen *screen, const VkImageCreateInfo *ici,
+                         unsigned handle_type)
+{
+   VkPhysicalDeviceExternalImageFormatInfo ext_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .pNext = NULL,
+      .handleType = (VkExternalMemoryHandleTypeFlagBits)handle_type,
+   };
+   VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = &ext_info,
+      .format = ici->format,
+      .type = ici->imageType,
+      .tiling = ici->tiling,
+      .usage = ici->usage,
+      .flags = ici->flags,
+   };
+   VkExternalImageFormatProperties ext_props = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+      .pNext = NULL,
+   };
+   VkImageFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      .pNext = &ext_props,
+   };
+   VkExternalMemoryFeatureFlags features;
+   VkResult result;
+
+   if (!VKSCR(GetPhysicalDeviceImageFormatProperties2)) {
+      mesa_loge("zink: cannot import %s: the device has no "
+                "vkGetPhysicalDeviceImageFormatProperties2, so the import cannot be "
+                "checked\n",
+                zink_win32_handle_type_name(handle_type));
+      return false;
+   }
+
+   result = VKSCR(GetPhysicalDeviceImageFormatProperties2)(screen->pdev, &info, &props);
+   if (result != VK_SUCCESS) {
+      /* 查询失败时驱动不写外部图像格式属性，externalMemoryFeatures 没有可报的
+       * 值，只报查询的返回码 */
+      mesa_loge("zink: cannot import %s: %ux%ux%u %s, %u mip levels, %u layers, "
+                "tiling %u: the driver has no image format for it (VkResult %s), so "
+                "externalMemoryFeatures is not reported\n",
+                zink_win32_handle_type_name(handle_type),
+                ici->extent.width, ici->extent.height, ici->extent.depth,
+                vk_Format_to_str(ici->format), ici->mipLevels, ici->arrayLayers,
+                ici->tiling, vk_Result_to_str(result));
+      return false;
+   }
+
+   features = ext_props.externalMemoryProperties.externalMemoryFeatures;
+   if (!(features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT)) {
+      mesa_loge("zink: cannot import %s: %ux%ux%u %s, %u mip levels, %u layers, "
+                "tiling %u, externalMemoryFeatures 0x%x (importable %u, dedicatedOnly "
+                "%u, exportable %u): the driver does not report the image as "
+                "importable for this handle type\n",
+                zink_win32_handle_type_name(handle_type),
+                ici->extent.width, ici->extent.height, ici->extent.depth,
+                vk_Format_to_str(ici->format), ici->mipLevels, ici->arrayLayers,
+                ici->tiling, (unsigned)features,
+                !!(features & VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT),
+                !!(features & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT),
+                !!(features & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT));
+      return false;
+   }
+   return true;
+}
+#endif
+
 static inline enum resource_object_create_result
 create_image(struct zink_screen *screen, struct zink_resource_object *obj,
              const struct pipe_resource *templ, bool *linear,
@@ -1291,6 +1468,16 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
       ici.pNext = NULL;
    }
    init_ici(screen, &ici, templ, templ->bind, ici_modifier_count);
+#ifdef _WIN32
+   /* 导入的 D3D11 纹理不带 MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED：驱动为这个
+    * 标志另建的多采样图像放在同一块内存里、排在单采样图像之后，图像的内存要求
+    * 因此变大；导入的内存是 D3D 资源原有的分配，大小由 D3D 一侧定，放不下这些
+    * 图像。驱动建这些图像时还沿用同一个 D3D11 句柄类型，而 D3D 纹理只收单采样，
+    * 建图会被拒。init_ici 对带修饰符的导入图像（DMA-BUF）也不加这个标志，原因
+    * 相同。 */
+   if (alloc_info->whandle && zink_win32_handle_is_d3d11_texture(alloc_info->whandle->type))
+      ici.flags &= ~VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+#endif
 
    bool success = false;
    uint64_t mod = eval_ici(screen, &ici, templ, templ->bind, ici_modifier_count, ici_modifiers, &success);
@@ -1337,6 +1524,12 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
       emici.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
       emici.pNext = ici.pNext;
       emici.handleTypes = alloc_info->export_types;
+#ifdef _WIN32
+      /* 导入 D3D11 纹理时 handleTypes 只写导入的那一位：export_types 是给导出
+       * 路径用的，与导入类型同时给会被驱动按多位拒绝。图像只为导入建立 */
+      if (alloc_info->whandle && zink_win32_handle_is_d3d11_texture(alloc_info->whandle->type))
+         emici.handleTypes = alloc_info->external;
+#endif
       assert(!(emici.handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) || ici.tiling != VK_IMAGE_TILING_OPTIMAL);
       ici.pNext = &emici;
 
@@ -1413,6 +1606,14 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
       obj->plane_strides[alloc_info->whandle->plane] = alloc_info->whandle->stride;
    }
 
+#ifdef _WIN32
+   /* 导入 D3D11 纹理时先问驱动能不能按这个句柄类型建立这张图：不能时写原因
+    * 返回，不建图 */
+   if (alloc_info->whandle && zink_win32_handle_is_d3d11_texture(alloc_info->whandle->type) &&
+       !check_win32_import_image(screen, &ici, alloc_info->external))
+      return roc_fail_and_free_object;
+#endif
+
    VkResult result = VKSCR(CreateImage)(screen->dev, &ici, NULL, &obj->image);
    if (result != VK_SUCCESS) {
       mesa_loge("ZINK: vkCreateImage failed (%s)", vk_Result_to_str(result));
@@ -1440,6 +1641,14 @@ create_image(struct zink_screen *screen, struct zink_resource_object *obj,
    }
 
    alloc_info->need_dedicated = get_image_memory_requirement(screen, obj, num_planes, &reqs);
+#ifdef _WIN32
+   /* 为导出而建的图像一律专用分配，不看驱动的偏好：Vulkan 驱动只在专用于图像的
+    * 导出内存上写资源描述与布局，导入方因此能按描述核对布局，而不是只信句柄给的
+    * 行距；专用分配也不再子分配，导出的内存从图像起点开始，偏移恒为 0 */
+   if ((templ->bind & ZINK_BIND_DMABUF) && !alloc_info->whandle &&
+       (alloc_info->export_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT))
+      alloc_info->need_dedicated = true;
+#endif
    if (templ->usage == PIPE_USAGE_STAGING && ici.tiling == VK_IMAGE_TILING_LINEAR)
       alloc_info->flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
    else
@@ -1497,6 +1706,8 @@ resource_object_create(struct zink_screen *screen, const struct pipe_resource *t
    obj->unsync_access = true;
    obj->modifier = DRM_FORMAT_MOD_INVALID;
    obj->last_dt_idx = obj->dt_idx = UINT32_MAX; //TODO: unionize
+   obj->imported = whandle != NULL;
+   obj->from_user_mem = user_mem != NULL;
 
    struct mem_alloc_info alloc_info = {
       .whandle = whandle,
@@ -1749,6 +1960,9 @@ add_resource_bind(struct zink_context *ctx, struct zink_resource *res, unsigned 
    res->base.b.bind |= bind;
    struct zink_resource_object *old_obj = res->obj;
    ASSERTED uint64_t mod = DRM_FORMAT_MOD_INVALID;
+   /* Windows 上不给导出的图像挂修饰符：这里的修饰符常量是占位的 0，也没有按
+    * 修饰符导入的使用方。不挂修饰符时 init_ici 按 ZINK_BIND_DMABUF 取线性布局 */
+#if !defined(_WIN32)
    if (bind & ZINK_BIND_DMABUF && !res->modifiers_count && !res->obj->is_buffer && screen->info.have_EXT_image_drm_format_modifier) {
       res->modifiers_count = 1;
       res->modifiers = malloc(res->modifiers_count * sizeof(uint64_t));
@@ -1759,6 +1973,7 @@ add_resource_bind(struct zink_context *ctx, struct zink_resource *res, unsigned 
 
       mod = res->modifiers[0] = DRM_FORMAT_MOD_LINEAR;
    }
+#endif
    struct zink_resource_object *new_obj = resource_object_create(screen, &res->base.b, NULL, &res->linear, res->modifiers, res->modifiers_count, NULL, NULL);
    if (!new_obj) {
       debug_printf("new backing resource alloc failed!\n");
@@ -1845,7 +2060,8 @@ zink_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
    }
    switch (param) {
    case PIPE_RESOURCE_PARAM_NPLANES:
-      if (screen->info.have_EXT_image_drm_format_modifier)
+      /* 回调只在有 dma-buf 时装（zink_screen.c），Windows 上为空 */
+      if (screen->info.have_EXT_image_drm_format_modifier && screen->base.get_dmabuf_modifier_planes)
          *value = screen->base.get_dmabuf_modifier_planes(&screen->base, obj->modifier, res->internal_format);
       else
          *value = 1;
@@ -1932,6 +2148,285 @@ zink_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
    return true;
 }
 
+#ifdef _WIN32
+/* Windows 上导出 GL 对象（OpenCL 的 GL 共享经 st_interop 调 resource_get_handle）。
+ * 判定次序见 zink_export_win32.h；没有建成可导出的对象先换成可导出的线性后备
+ * 对象（add_resource_bind 按 ZINK_BIND_DMABUF 建，见 get_export_flags 与
+ * create_image 的 Windows 一段）。每个后备对象只调一次 vkGetMemoryWin32HandleKHR
+ * （Vulkan 规定同一块内存的 NT 句柄只能取一次），句柄留在对象上、销毁时关闭，
+ * 每次导出交出它的副本，由调用方关闭（mesa_glinterop.h 的约定）。 */
+
+/* 资源的三维尺寸：三维纹理给深度，其余给层数 */
+static unsigned
+win32_export_depth(const struct pipe_resource *pres)
+{
+   return pres->target == PIPE_TEXTURE_3D ? pres->depth0 : pres->array_size;
+}
+
+/* 写一行拒绝的原因。同一原因只在第一次写，此后只计数，屏销毁时汇总。
+ * field_fmt 给出与原因对应的字段与取值 */
+static void
+win32_export_reject(struct zink_screen *screen, const struct pipe_resource *pres,
+                    enum zink_w32x_reason reason, const char *field_fmt, ...)
+{
+   if (p_atomic_inc_return(&screen->w32x_reject_count[reason]) != 1)
+      return;
+
+   char field[160];
+   va_list ap;
+   va_start(ap, field_fmt);
+   vsnprintf(field, sizeof(field), field_fmt, ap);
+   va_end(ap);
+   mesa_loge("zink: win32 export rejected: res=%p target=%s format=%s %s (%s)",
+             (const void *)pres, util_str_tex_target(pres->target, true),
+             util_format_name(pres->format), field, zink_w32x_reason_name(reason));
+}
+
+/* 把判定用到的资源状态抄进 struct zink_w32x_res */
+static void
+win32_export_fill(struct zink_w32x_res *r, unsigned handle_type,
+                  const struct zink_resource *res)
+{
+   const struct zink_resource_object *obj = res->obj;
+
+   memset(r, 0, sizeof(*r));
+   r->handle_type = handle_type;
+   r->is_buffer = obj->is_buffer;
+   r->nr_samples = res->base.b.nr_samples;
+   r->num_planes = util_format_get_num_planes(res->base.b.format);
+   r->is_aux = obj->is_aux;
+   r->display_target = obj->dt != NULL;
+   r->imported = obj->imported;
+   r->user_mem = obj->from_user_mem;
+   r->sparse = (res->base.b.flags & PIPE_RESOURCE_FLAG_SPARSE) != 0;
+   r->exportable = obj->exportable;
+   /* res->linear 与缓冲的字段同在一个联合里，只对图像读 */
+   r->linear = obj->is_buffer || res->linear;
+}
+
+/* 判定拒绝时写原因，字段取判定所看的那一项 */
+static void
+win32_export_reject_decided(struct zink_screen *screen, const struct pipe_resource *pres,
+                            const struct zink_w32x_res *r, enum zink_w32x_reason why)
+{
+   switch (why) {
+   case ZINK_W32X_REASON_HANDLE_TYPE:
+      win32_export_reject(screen, pres, why, "handle_type=%u", r->handle_type);
+      break;
+   case ZINK_W32X_REASON_DISPLAY_TARGET:
+      win32_export_reject(screen, pres, why, "display_target=1");
+      break;
+   case ZINK_W32X_REASON_IMPORTED:
+      win32_export_reject(screen, pres, why, "imported=1");
+      break;
+   case ZINK_W32X_REASON_USER_MEMORY:
+      win32_export_reject(screen, pres, why, "user_memory=1");
+      break;
+   case ZINK_W32X_REASON_SPARSE:
+      win32_export_reject(screen, pres, why, "flags=0x%x", pres->flags);
+      break;
+   case ZINK_W32X_REASON_MULTI_PLANE:
+      win32_export_reject(screen, pres, why, "planes=%u is_aux=%u",
+                          r->num_planes, (unsigned)r->is_aux);
+      break;
+   case ZINK_W32X_REASON_MULTISAMPLE:
+      win32_export_reject(screen, pres, why, "nr_samples=%u", r->nr_samples);
+      break;
+   case ZINK_W32X_REASON_OPTIMAL_EXPORTABLE:
+      win32_export_reject(screen, pres, why, "exportable=1 linear=0");
+      break;
+   default:
+      win32_export_reject(screen, pres, why, "reason=%u", (unsigned)why);
+      break;
+   }
+}
+
+/* 把资源换成可导出的线性后备对象，与 Linux 一支同一个做法（持复制上下文的锁、
+ * add_resource_bind、让绑定的上下文重新取、flush 复制上下文）。不同的是复制上下文
+ * 要等做完再返回：Linux 的导入方靠 dma-buf 的隐式同步等到复制，Windows 没有，
+ * sync 取 zink_w32x_rebind_sync 的结果。成功时返回真 */
+static bool
+win32_export_make_exportable(struct zink_screen *screen, struct pipe_context *context,
+                             struct zink_resource *res, unsigned sync)
+{
+   struct pipe_resource *pres = &res->base.b;
+
+   /* bind 已带 ZINK_BIND_DMABUF 说明之前换过后备对象，新对象却仍不可导出
+    * （下面"换过之后"的检查已拒绝过一次）。不能再换：add_resource_bind 要求
+    * 新加的绑定位未设时，调试构建里断言失败，发布构建则每次导出都重建一次
+    * 后备对象且结果相同。按同一原因拒绝 */
+   if ((pres->bind & ZINK_BIND_DMABUF) && !res->obj->exportable) {
+      win32_export_reject(screen, pres, ZINK_W32X_REASON_NO_LINEAR_BACKING,
+                          "bind=0x%x exportable=0", pres->bind);
+      return false;
+   }
+
+   /* 调用方上下文里还没提交的命令可能正在写这个资源：threaded context 可能
+    * 还没把它们交给 zink，zink 的批次也可能还没提交，挂起的清除也还没进批次。
+    * 先 flush，复制上下文里从旧对象复制内容时才能排在这些命令之后（同一个队列
+    * 按提交次序执行） */
+   if (sync & ZINK_W32X_SYNC_FLUSH_CALLER)
+      context->flush(context, NULL, 0);
+
+   unsigned bind = ZINK_BIND_DMABUF;
+   if (!(pres->bind & PIPE_BIND_SHARED))
+      bind |= PIPE_BIND_SHARED;
+
+   zink_screen_lock_context(screen);
+   if (!screen->copy_context) {
+      zink_screen_unlock_context(screen);
+      win32_export_reject(screen, pres, ZINK_W32X_REASON_NO_LINEAR_BACKING,
+                          "copy_context=null");
+      return false;
+   }
+   if (!add_resource_bind(screen->copy_context, res, bind)) {
+      zink_screen_unlock_context(screen);
+      win32_export_reject(screen, pres, ZINK_W32X_REASON_NO_LINEAR_BACKING,
+                          "size=%ux%ux%u last_level=%u",
+                          pres->width0, pres->height0, win32_export_depth(pres),
+                          (unsigned)pres->last_level);
+      return false;
+   }
+   /* 各上下文在下一次绘制或计算前比较屏上的计数，变了就重新取全部绑定：
+    * 缓冲走 zink_rebind_all_buffers，图像走 zink_rebind_all_images（按
+    * add_resource_bind 增加的 rebind_count 重建视图） */
+   if (res->all_binds) {
+      if (res->obj->is_buffer)
+         p_atomic_inc(&screen->buffer_rebind_counter);
+      else
+         p_atomic_inc(&screen->image_rebind_counter);
+   }
+   /* 导入方取得时只等调用方上下文的 GLsync，看不到这里的复制：复制没做完就交出
+    * 句柄，导入方读到的是新对象的初值（clinterop 的 glsync 读到全 0）。等复制
+    * 上下文做完再返回 */
+   uint64_t copy_batch = 0;
+   if (sync & ZINK_W32X_SYNC_WAIT_COPY) {
+      zink_fence_wait(&screen->copy_context->base);
+      if (screen->copy_context->last_batch_state)
+         copy_batch = screen->copy_context->last_batch_state->fence.batch_id;
+   } else {
+      screen->copy_context->base.flush(&screen->copy_context->base, NULL, 0);
+   }
+   zink_screen_unlock_context(screen);
+
+   /* 诊断：只写第一次，上板时据此确认交句柄前等过复制 */
+   static uint32_t rebind_logged;
+   if (p_atomic_inc_return(&rebind_logged) == 1)
+      mesa_logi("zink: win32 export rebind: res=%p target=%s flush_caller=%u wait_copy=%u "
+                "copy_batch=%" PRIu64 " (later cases are not logged)",
+                (const void *)pres, util_str_tex_target(pres->target, true),
+                (unsigned)!!(sync & ZINK_W32X_SYNC_FLUSH_CALLER),
+                (unsigned)!!(sync & ZINK_W32X_SYNC_WAIT_COPY), copy_batch);
+
+   /* 新对象应按 get_export_flags 与 init_ici 的 Windows 一段建成可导出、线性；
+    * 不成立说明那里的建法没有生效，属实现错误 */
+   if (!res->obj->exportable || (!res->obj->is_buffer && !res->linear)) {
+      win32_export_reject(screen, pres, ZINK_W32X_REASON_NO_LINEAR_BACKING,
+                          "exportable=%u linear=%u after rebind",
+                          (unsigned)res->obj->exportable,
+                          (unsigned)(res->obj->is_buffer || res->linear));
+      return false;
+   }
+   return true;
+}
+
+/* resource_get_handle 的 Windows 一支。调用方（st_interop）持共享组的锁，同一
+ * 资源不会被两个线程同时导出，export_handle 因此不另加锁 */
+static bool
+win32_get_handle(struct pipe_screen *pscreen, struct pipe_context *context,
+                 struct pipe_resource *tex, struct winsys_handle *whandle)
+{
+   struct zink_screen *screen = zink_screen(pscreen);
+
+   while (whandle->plane && tex->next && !zink_resource_is_aux_plane(tex->next))
+      tex = tex->next;
+
+   struct zink_resource *res = zink_resource(tex);
+   struct zink_w32x_res r;
+   enum zink_w32x_reason why;
+   bool rebind = false;
+
+   win32_export_fill(&r, whandle->type, res);
+   enum zink_w32x_action action = zink_w32x_decide(&r, &why);
+   if (action == ZINK_W32X_REJECT) {
+      win32_export_reject_decided(screen, tex, &r, why);
+      return false;
+   }
+   if (action == ZINK_W32X_MAKE_EXPORTABLE) {
+      if (!win32_export_make_exportable(screen, context, res,
+                                        zink_w32x_rebind_sync(action, context != NULL)))
+         return false;
+      rebind = true;
+   }
+
+   struct zink_resource_object *obj = res->obj;
+
+   /* 第一次导出时取句柄并留在对象上；之后的步骤失败时它照样留着，由对象销毁时
+    * 关闭，下一次导出不再取 */
+   if (!obj->export_handle) {
+      VkMemoryGetWin32HandleInfoKHR handle_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR,
+         .memory = zink_bo_get_mem(obj->bo),
+         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+      };
+      HANDLE handle = NULL;
+      VkResult result = VKSCR(GetMemoryWin32HandleKHR)(screen->dev, &handle_info, &handle);
+      if (result != VK_SUCCESS) {
+         win32_export_reject(screen, tex, ZINK_W32X_REASON_GET_HANDLE_FAILED,
+                             "result=%s", vk_Result_to_str(result));
+         return false;
+      }
+      obj->export_handle = handle;
+   }
+
+   /* 先核布局，后复制句柄：布局不对时不产生要关的句柄 */
+   uint64_t modifier, offset = 0, stride = 0;
+   if (obj->is_buffer) {
+      /* 缓冲没有行距；st_interop 把偏移加进 buf_offset。修饰符报 INVALID 的
+       * 真实值，导入方对缓冲不看它 */
+      modifier = ZINK_W32X_MOD_INVALID;
+      offset = obj->offset;
+   } else {
+      /* 不读 obj->modifier：Windows 上它是占位的 0。图像是线性布局，报 LINEAR */
+      modifier = ZINK_W32X_MOD_LINEAR;
+      zink_resource_get_param(pscreen, context, tex, 0, 0, 0, PIPE_RESOURCE_PARAM_OFFSET, 0, &offset);
+      zink_resource_get_param(pscreen, context, tex, 0, 0, 0, PIPE_RESOURCE_PARAM_STRIDE, 0, &stride);
+      /* 宽按块数计，压缩格式一行的字节数是块数 × 每块字节 */
+      unsigned width_blocks = util_format_get_nblocksx(tex->format, tex->width0);
+      unsigned block_bytes = util_format_get_blocksize(tex->format);
+      if (!zink_w32x_stride_ok(width_blocks, block_bytes, stride)) {
+         win32_export_reject(screen, tex, ZINK_W32X_REASON_BAD_STRIDE,
+                             "width_blocks=%u block_bytes=%u stride=%" PRIu64,
+                             width_blocks, block_bytes, stride);
+         return false;
+      }
+   }
+
+   HANDLE dup = NULL;
+   if (!DuplicateHandle(GetCurrentProcess(), obj->export_handle, GetCurrentProcess(), &dup,
+                        0, FALSE, DUPLICATE_SAME_ACCESS)) {
+      unsigned long error = GetLastError();
+      win32_export_reject(screen, tex, ZINK_W32X_REASON_DUPLICATE_FAILED,
+                          "error=%lu", error);
+      return false;
+   }
+
+   whandle->handle = dup;
+   whandle->modifier = modifier;
+   whandle->offset = (unsigned)offset;
+   if (!obj->is_buffer)
+      whandle->stride = (unsigned)stride;
+
+   if (p_atomic_inc_return(&screen->w32x_export_count) == 1)
+      mesa_logi("zink: win32 export: res=%p target=%s format=%s %ux%ux%u stride=%" PRIu64
+                " rebind=%u",
+                (const void *)tex, util_str_tex_target(tex->target, true),
+                util_format_name(tex->format), tex->width0, tex->height0,
+                win32_export_depth(tex), stride, (unsigned)rebind);
+   return true;
+}
+#endif
+
 static bool
 zink_resource_get_handle(struct pipe_screen *pscreen,
                          struct pipe_context *context,
@@ -1941,6 +2436,10 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
 {
    if (tex->target == PIPE_BUFFER)
       tc_buffer_disable_cpu_storage(tex);
+#ifdef _WIN32
+   /* Windows 上句柄类型也交给导出判定：不是 NT 句柄的类型写原因拒绝 */
+   return win32_get_handle(pscreen, context, tex, whandle);
+#else
    if (whandle->type == WINSYS_HANDLE_TYPE_FD || whandle->type == WINSYS_HANDLE_TYPE_KMS) {
 #ifdef ZINK_USE_DMABUF
       while (whandle->plane && tex->next && !zink_resource_is_aux_plane(tex->next)) {
@@ -1951,7 +2450,6 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
       struct zink_screen *screen = zink_screen(pscreen);
       struct zink_resource_object *obj = res->obj;
 
-#if !defined(_WIN32)
       if (whandle->type == WINSYS_HANDLE_TYPE_KMS && screen->drm_fd == -1) {
          whandle->handle = -1;
       } else {
@@ -2001,18 +2499,6 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
 
          whandle->handle = fd;
       }
-#else
-      VkMemoryGetWin32HandleInfoKHR handle_info = {0};
-      HANDLE handle;
-      handle_info.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
-      //TODO: remove for wsi
-      handle_info.memory = zink_bo_get_mem(obj->bo);
-      handle_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
-      VkResult result = VKSCR(GetMemoryWin32HandleKHR)(screen->dev, &handle_info, &handle);
-      if (result != VK_SUCCESS)
-         return false;
-      whandle->handle = handle;
-#endif
       uint64_t value;
       zink_resource_get_param(pscreen, context, tex, 0, 0, 0, PIPE_RESOURCE_PARAM_MODIFIER, 0, &value);
       whandle->modifier = value;
@@ -2027,6 +2513,7 @@ zink_resource_get_handle(struct pipe_screen *pscreen,
 #endif
    }
    return true;
+#endif
 }
 
 static struct pipe_resource *
@@ -2095,6 +2582,10 @@ zink_resource_from_user_memory(struct pipe_screen *pscreen,
 struct zink_memory_object {
    struct pipe_memory_object b;
    struct winsys_handle whandle;
+#ifdef _WIN32
+   /* 原句柄类型：D3D11 的全局共享句柄不复制也不关闭，销毁与导入时按它区分 */
+   unsigned handle_type;
+#endif
 };
 
 static struct pipe_memory_object *
@@ -2104,19 +2595,37 @@ zink_memobj_create_from_handle(struct pipe_screen *pscreen, struct winsys_handle
    if (!memobj)
       return NULL;
    memcpy(&memobj->whandle, whandle, sizeof(struct winsys_handle));
+#ifdef _WIN32
+   memobj->handle_type = whandle->type;
+   /* 两种 D3D11 句柄留原类型：导入时按它选 VkExternalMemoryHandleTypeFlagBits，
+    * 全局共享句柄还要把原值交给驱动。其余类型归到内部的通用导入类型 */
+   if (!zink_win32_handle_is_d3d11_texture(whandle->type))
+      memobj->whandle.type = ZINK_EXTERNAL_MEMORY_HANDLE;
+#else
    memobj->whandle.type = ZINK_EXTERNAL_MEMORY_HANDLE;
+#endif
 
 #ifdef ZINK_USE_DMABUF
 
 #if !defined(_WIN32)
    memobj->whandle.handle = os_dupfd_cloexec(whandle->handle);
 #else
-   HANDLE source_target = GetCurrentProcess();
-   HANDLE out_handle;
+   /* 全局共享句柄是 32 位值，不持引用也不能复制：原值保存，销毁时不关。
+    * NT 句柄复制一份，由内存对象自己关 */
+   if (whandle->type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT) {
+      memobj->whandle.handle = whandle->handle;
+   } else {
+      HANDLE source_target = GetCurrentProcess();
+      HANDLE out_handle;
 
-   DuplicateHandle(source_target, whandle->handle, source_target, &out_handle, 0, false, DUPLICATE_SAME_ACCESS);
-   memobj->whandle.handle = out_handle;
-
+      if (!DuplicateHandle(source_target, whandle->handle, source_target, &out_handle, 0, false, DUPLICATE_SAME_ACCESS)) {
+         mesa_loge("ZINK: failed to DuplicateHandle winsys handle type %u with winerr: %08x\n",
+                   whandle->type, (int)GetLastError());
+         FREE(memobj);
+         return NULL;
+      }
+      memobj->whandle.handle = out_handle;
+   }
 #endif /* _WIN32 */
 #endif /* ZINK_USE_DMABUF */
 
@@ -2132,7 +2641,9 @@ zink_memobj_destroy(struct pipe_screen *pscreen, struct pipe_memory_object *pmem
 #if !defined(_WIN32)
    close(memobj->whandle.handle);
 #else
-   CloseHandle(memobj->whandle.handle);
+   /* 全局共享句柄不是进程句柄，不关闭；NT 句柄是 zink 自己复制的一份 */
+   if (memobj->handle_type != WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT)
+      CloseHandle(memobj->whandle.handle);
 #endif /* _WIN32 */
 #endif /* ZINK_USE_DMABUF */
 
@@ -2146,6 +2657,42 @@ zink_resource_from_memobj(struct pipe_screen *pscreen,
                           uint64_t offset)
 {
    struct zink_memory_object *memobj = (struct zink_memory_object *)pmemobj;
+
+#ifdef _WIN32
+   /* Vulkan 只给图像定义 D3D11 纹理的两种句柄，缓冲没有对应的句柄类型：写一行
+    * 原因后返回。外部缓冲属性查询的 externalMemoryFeatures 是驱动对这个句柄
+    * 类型与用途的答复（没有可导入的缓冲时全 0） */
+   if (templ->target == PIPE_BUFFER && zink_win32_handle_is_d3d11_texture(memobj->handle_type)) {
+      struct zink_screen *screen = zink_screen(pscreen);
+      VkExternalMemoryFeatureFlags features = 0;
+
+      if (VKSCR(GetPhysicalDeviceExternalBufferProperties)) {
+         VkPhysicalDeviceExternalBufferInfo info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO,
+            .pNext = NULL,
+            .flags = 0,
+            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .handleType = memobj->handle_type == WINSYS_HANDLE_TYPE_D3D11_TEXTURE_KMT ?
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_KMT_BIT :
+                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+         };
+         VkExternalBufferProperties props = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES,
+            .pNext = NULL,
+         };
+
+         VKSCR(GetPhysicalDeviceExternalBufferProperties)(screen->pdev, &info, &props);
+         features = props.externalMemoryProperties.externalMemoryFeatures;
+      }
+
+      mesa_loge("zink: cannot import %s as a pipe buffer: %u bytes, no format (buffer), "
+                "externalMemoryFeatures 0x%x: the handle type is defined for images "
+                "only, Vulkan has no buffer handle type for D3D11 textures\n",
+                zink_win32_handle_type_name(memobj->handle_type),
+                templ->width0, (unsigned)features);
+      return NULL;
+   }
+#endif
 
    struct pipe_resource *pres = resource_create(pscreen, templ, &memobj->whandle, 0, NULL, 0, NULL, NULL);
    if (pres) {

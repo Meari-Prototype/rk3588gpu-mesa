@@ -105,7 +105,16 @@ renderonly_get_handle(struct renderonly_scanout *scanout,
       return false;
 
    assert(handle->type == WINSYS_HANDLE_TYPE_KMS);
+#ifdef _WIN32
+   /* _WIN32：winsys_handle.handle 是 HANDLE（void*，见 winsys_handle.h），而
+    * renderonly_scanout::handle 是 GEM 句柄（uint32_t）。这里只做类型转换，
+    * 使代码能编译；Windows 不使用 renderonly 与 KMS 路径，句柄交换的实际语义
+    * 由 winsys_handle 的 WINSYS_HANDLE_TYPE_WDDM_ALLOCATION 承担。
+    */
+   handle->handle = (void *)(uintptr_t)scanout->handle;
+#else
    handle->handle = scanout->handle;
+#endif
    handle->stride = scanout->stride;
 
    return true;

@@ -201,9 +201,13 @@ emit_tls(struct panfrost_batch *batch,
                                               &dev->kmod.dev->props, dim),
    };
 
+   /* 线程栈块与共享内存块取不到（显存不足）时返回 0，调用方不派发这个内核；
+    * 取块失败的原因已由 panfrost_batch_get_temp_mem 写过（块名、字节数）。 */
    if (info.tls.size) {
       struct panfrost_bo *bo = panfrost_batch_get_scratchpad(
          batch, info.tls.size, dev->thread_tls_alloc, dev->core_id_range);
+      if (!bo)
+         return 0;
       info.tls.ptr = bo->ptr.gpu;
    }
 
@@ -212,6 +216,8 @@ emit_tls(struct panfrost_batch *batch,
                                               dev->core_id_range);
 
       struct panfrost_bo *bo = panfrost_batch_get_shared_memory(batch, size, 1);
+      if (!bo)
+         return 0;
 
       info.wls.ptr = bo->ptr.gpu;
    }
@@ -247,7 +253,23 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
                                  .y = grid.count[1],
                                  .z = grid.count[2]};
    uint64_t tsd = emit_tls(batch, shader, &dim);
-   assert(tsd);
+   if (!tsd) {
+      /* 拒绝写原因：对象（内核编号、批次）与取值（线程栈与共享内存的每线程 /
+       * 每工作组字节数）。细分链在第一个作业之前已取好线程栈块，正常走不到这里；
+       * 走到时只少这一个内核，不读空指针。 */
+      static unsigned fail_cnt;
+      const unsigned nfail = p_atomic_inc_return(&fail_cnt);
+
+      if (nfail <= 16 || (nfail % 64) == 0) {
+         mesa_loge("panfrost: batch #%llu: precompiled kernel %u NOT launched:"
+                   " its thread local storage (%u bytes per thread) or"
+                   " workgroup memory (%u bytes per workgroup) block could not"
+                   " be allocated (failure %u)",
+                   (unsigned long long)batch->seqnum, (unsigned)idx,
+                   shader->info.tls_size, shader->info.wls_size, nfail);
+      }
+      return;
+   }
 
    struct bifrost_precompiled_kernel_sysvals sysvals;
    sysvals.num_workgroups.x = grid.count[0];
@@ -346,11 +368,6 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Y), 0);
    cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_OFFSET_Z), 0);
 
-   /* Job size */
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), grid.count[0]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), grid.count[1]);
-   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), grid.count[2]);
-
    unsigned threads_per_wg =
       shader->local_size.x * shader->local_size.y * shader->local_size.z;
    unsigned max_thread_cnt = pan_compute_max_thread_count(
@@ -360,6 +377,31 @@ GENX(panfrost_launch_precomp)(struct panfrost_batch *batch,
    unsigned task_axis = MALI_TASK_AXIS_X;
    unsigned threads_per_task = threads_per_wg;
    unsigned task_increment = 0;
+
+   /* 工作组数在 GPU 内存里（panlib_dynamic_csf）：调用方已把它装进 JOB_SIZE_*，这里
+    * 不写；推常量里的 num_workgroups 按装好的值补（照 PanVK 的
+    * panvk_vX_cmd_precomp.c）。task 沿 X 轴、每 task 放一个核能同时运行的工作组数，
+    * 多出来的由 JOB_SIZE 截住（同上游 csf_launch_grid 的间接一支）。 */
+   if (grid.csf.dynamic_count) {
+      struct cs_index fau_addr = cs_reg64(b, 64);
+
+      cs_move64_to(b, fau_addr,
+                   push_uniforms.gpu +
+                      offsetof(struct bifrost_precompiled_kernel_sysvals,
+                               num_workgroups));
+      cs_store(b, cs_sr_reg_tuple(b, COMPUTE, JOB_SIZE_X, 3), fau_addr,
+               BITFIELD_MASK(3), 0);
+      cs_flush_stores(b);
+
+      cs_run_compute(b, MAX2(max_thread_cnt / threads_per_wg, 1), task_axis,
+                     cs_shader_res_sel(0, 0, 0, 0));
+      return;
+   }
+
+   /* Job size */
+   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_X), grid.count[0]);
+   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Y), grid.count[1]);
+   cs_move32_to(b, cs_sr_reg32(b, COMPUTE, JOB_SIZE_Z), grid.count[2]);
 
    for (unsigned i = 0; i < 3; i++) {
       if (threads_per_task * grid.count[i] >= max_thread_cnt) {

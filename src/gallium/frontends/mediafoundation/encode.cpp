@@ -37,6 +37,7 @@ CDX12EncHMFT::PrepareForEncode( IMFSample *pSample, LPDX12EncodeContext *ppDX12E
    HRESULT hr = S_OK;
    struct pipe_fence_handle *pPipeEncoderInputFenceHandle = nullptr;
    UINT64 pipeEncoderInputFenceHandleValue = 0u;
+   UINT64 inputReadyFenceValue = 0u;
    UINT unDiscontinuity = 0;
    LPDX12EncodeContext pDX12EncodeContext;
    UINT uiSubresourceIndex = 0;
@@ -135,7 +136,11 @@ CDX12EncHMFT::PrepareForEncode( IMFSample *pSample, LPDX12EncodeContext *ppDX12E
          CHECKHR_GOTO( spDeviceContext3.As( &spDeviceContext4 ), done );
 
          // This will signal the staging fence the d3d12 mesa backend is consuming
-         spDeviceContext4->Signal( m_spStagingFence11.Get(), m_CurrentSyncFenceValue );
+         CHECKHR_GOTO( spDeviceContext4->Signal( m_spStagingFence11.Get(), m_CurrentSyncFenceValue ), done );
+         // D3D11 的 Signal 排在立即上下文的命令批里，批没提交时这一笔不会上 GPU，D3D12 编码
+         // 队列等的那个值也就不会到达；这一批的提交权在应用一侧，这里补一次提交，让编码队列
+         // 等的等待真正覆盖这张纹理上的 D3D11 工作。
+         spDeviceContext3->Flush();
          debug_printf( "[dx12 hmft 0x%p] DX11 *shared* input sample\n", this );
       }
       else
@@ -174,7 +179,9 @@ CDX12EncHMFT::PrepareForEncode( IMFSample *pSample, LPDX12EncodeContext *ppDX12E
          // Since we're signaling from the D3D11 context on a shared fence, the signal
          // will happen after the d3d11 context copy is done.
          CHECKHR_GOTO( spDeviceContext3.As( &spDeviceContext4 ), done );
-         spDeviceContext4->Signal( m_spStagingFence11.Get(), m_CurrentSyncFenceValue );
+         CHECKHR_GOTO( spDeviceContext4->Signal( m_spStagingFence11.Get(), m_CurrentSyncFenceValue ), done );
+         // 提交带拷贝与 Signal 的这一批，理由同上面的直接打开路径。
+         spDeviceContext3->Flush();
       }
    }
    else
@@ -226,10 +233,18 @@ CDX12EncHMFT::PrepareForEncode( IMFSample *pSample, LPDX12EncodeContext *ppDX12E
    // against the vpblit output fence
    //
 
+   // 没有共享栅栏时编码器一侧不会排等待，编到的是输入面当时的任何内容，这一帧直接失败。
+   CHECKNULL_GOTO( m_pPipeFenceHandle, MF_E_UNEXPECTED, done );
+
+   // 本帧输入就绪的栅栏值。下面两处（编码器的输入栅栏，与开启两遍编码时读同一张输入面的
+   // 降采样 blit 的输入等待）都用它：等别的值时等待在写出输入之前就已达成，编进去的是旧
+   // 内容。
+   inputReadyFenceValue = m_CurrentSyncFenceValue;
+
    if( !m_pPipeVideoCodec->two_pass.enable || ( m_pPipeVideoCodec->two_pass.pow2_downscale_factor == 0 ) )
    {
       pPipeEncoderInputFenceHandle = m_pPipeFenceHandle;
-      pipeEncoderInputFenceHandleValue = m_CurrentSyncFenceValue;
+      pipeEncoderInputFenceHandleValue = inputReadyFenceValue;
    }
    else
    {   // ENCODE_WITH_TWO_PASS code block
@@ -251,8 +266,8 @@ CDX12EncHMFT::PrepareForEncode( IMFSample *pSample, LPDX12EncodeContext *ppDX12E
 
       struct pipe_vpp_desc vpblit_params = {};
 
-      vpblit_params.base.in_fence = m_pPipeFenceHandle;                       // input surface fence (driver input)
-      vpblit_params.base.in_fence_value = pipeEncoderInputFenceHandleValue;   // input surface fence value (driver input)
+      vpblit_params.base.in_fence = m_pPipeFenceHandle;     // 输入面栅栏（驱动输入）
+      vpblit_params.base.in_fence_value = inputReadyFenceValue;   // 输入面栅栏值（驱动输入）
 
       vpblit_params.base.out_fence = &pPipeEncoderInputFenceHandle;   // Output surface fence (driver output)
       pipeEncoderInputFenceHandleValue = 0u;   // pPipeEncoderInputFenceHandle is PIPE_FD_TYPE_NATIVE_SYNC so doesn't need the value

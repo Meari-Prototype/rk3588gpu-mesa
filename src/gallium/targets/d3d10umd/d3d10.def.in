@@ -1,4 +1,7 @@
 ; stdcall calling convention have @number suffix on 32 bits architecture for gcc
+; The D3D9 runtime (d3d9.dll) resolves "OpenAdapter" after loading this DLL
+; and walks the interface versions down to 0x2003.
+OpenAdapter@4
 OpenAdapter10@4
 OpenAdapter10_2@4
 D3DKMTAcquireKeyedMutex@4

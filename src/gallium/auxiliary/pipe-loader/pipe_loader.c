@@ -42,8 +42,13 @@
 #endif
 
 static int (*backends[])(struct pipe_loader_device **, int) = {
-#ifdef HAVE_LIBDRM
+#ifdef HAVE_PIPE_LOADER_DRM
    &pipe_loader_drm_probe,
+#endif
+#ifdef HAVE_PIPE_LOADER_WDDM
+   /* Windows 上没有 libdrm，设备来自 WDDM 适配器（pipe_loader_wddm.c）。放在 DRM
+    * 之后、软件设备之前：硬件设备排在前面，rusticl 先看到它。 */
+   &pipe_loader_wddm_probe,
 #endif
    &pipe_loader_sw_probe
 };
@@ -60,7 +65,8 @@ pipe_loader_probe(struct pipe_loader_device **devs, int ndev, bool with_zink)
    for (i = 0; i < ARRAY_SIZE(backends); i++)
       n += backends[i](&devs[n], MAX2(0, ndev - n));
 
-#if defined(HAVE_ZINK) && defined(HAVE_LIBDRM)
+   /* 条件与 backends[] 相同：pipe_loader_drm_zink_probe 只在 pipe_loader_drm.c 里定义。 */
+#if defined(HAVE_ZINK) && defined(HAVE_PIPE_LOADER_DRM)
    if (with_zink)
       n += pipe_loader_drm_zink_probe(&devs[n], MAX2(0, ndev - n));
 #endif
@@ -148,7 +154,7 @@ pipe_loader_get_driinfo_xml(const char *driver_name)
    unsigned driver_count = 0;
    const driOptionDescription *driver_driconf = NULL;
 
-#ifdef HAVE_LIBDRM
+#ifdef HAVE_PIPE_LOADER_DRM
    driver_driconf = pipe_loader_drm_get_driconf_by_name(driver_name,
                                                         &driver_count);
 #endif

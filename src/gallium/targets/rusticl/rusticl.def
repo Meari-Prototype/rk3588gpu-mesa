@@ -1,0 +1,12 @@
+; 文档：CMP-RCL-TGT
+; RusticlOpenCL.dll 的导出表，只在 Windows 上使用（meson.build 的 vs_module_defs）。
+; 三个名字与 rusticl.sym 一致：ICD 加载器先取 clGetExtensionFunctionAddress，再经它取
+; clIcdGetPlatformIDsKHR；clGetPlatformInfo 供不经加载器、直接载入 DLL 的调用方使用。
+; 名字不做修饰，三份实体（ARM64、x64、x86）导出的都是 C 名字（Rust 侧带 #[unsafe(no_mangle)]）。
+; x86 实体的入口按 stdcall 编，导出表里同样是不带 @N 修饰的名字（dumpbin /exports 实测
+; clGetPlatformInfo = _clGetPlatformInfo），加载器按这个名字取入口。
+; 除这三个之外一律不导出：链接器按本文件生成的导出表只含这三项，其余符号留在 DLL 内部。
+EXPORTS
+  clGetExtensionFunctionAddress
+  clGetPlatformInfo
+  clIcdGetPlatformIDsKHR

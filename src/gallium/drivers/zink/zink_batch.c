@@ -889,8 +889,27 @@ zink_end_batch(struct zink_context *ctx)
       ctx->swapchain = NULL;
    }
 
-   if (screen->device_lost)
+   if (screen->device_lost) {
+      /* 设备已丢失，这一批不再提交。仍按 submit_queue 的状态转换把它标成"已结束"：
+       * 取批号、清 usage.unflushed、唤醒等在 usage.flush 上的线程、置 fence.submitted；
+       * submit_count 不加，与 submit_queue 提交失败（goto end）一支相同。
+       * 不这样做时 unflushed 一直为真，flush_batch 随后换上新批，映射这一批写过的缓冲
+       * （例如取查询结果）会在 zink_batch_usage_unflushed_wait 的多上下文分支里无限等待。
+       * 完成判定不另作伪造：批号对应的时间线值永远不会到达，不更新 last_finished、
+       * 不置 fence.completed；zink_screen_timeline_wait 与 fence_wait 在 device_lost
+       * 时返回"已完成"是现有约定，等待方由此返回，结果按设备丢失处理。
+       * 上游同一位置直接返回，没有这一段（无参考）。
+       */
+      while (!bs->fence.batch_id)
+         bs->fence.batch_id = (uint32_t)p_atomic_inc_return(&screen->curr_batch);
+      bs->usage.usage = bs->fence.batch_id;
+      mtx_lock(&bs->usage.mtx);
+      bs->usage.unflushed = false;
+      cnd_broadcast(&bs->usage.flush);
+      mtx_unlock(&bs->usage.mtx);
+      p_atomic_set(&bs->fence.submitted, true);
       return;
+   }
 
    if (ctx->tc) {
       set_foreach(&bs->active_queries, entry)
@@ -942,6 +961,12 @@ zink_end_batch(struct zink_context *ctx)
             _mesa_set_add(ctx->need_barriers[i], res);
       }
 
+#ifdef _WIN32
+      /* Windows 上的可导出资源不是 dma-buf，没有 SYNC_FD：这里建出的信号量
+       * 没有消费者，也不合规范，因此只在 Windows 上跳过。其他平台仍然为
+       * 全部可导出资源建信号量。 */
+      if (res->obj->exportable_dmabuf)
+#endif
       for (; res; res = zink_resource(res->base.b.next)) {
          VkSemaphore sem = zink_create_exportable_semaphore(screen);
          if (sem) {

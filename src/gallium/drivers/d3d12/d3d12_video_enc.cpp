@@ -104,9 +104,16 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
    assert(pD3D12Enc->m_spD3D12VideoDevice);
    assert(pD3D12Enc->m_spEncodeCommandQueue);
 
+   HRESULT hr = S_OK;
+
+   /* 每次 flush 都重新记录关闭结果，前端在 flush 返回后同步取回 */
+   pD3D12Enc->m_lastFlushResult = S_OK;
+
    size_t current_pool_idx = d3d12_video_encoder_pool_current_index(pD3D12Enc);
    if (pD3D12Enc->m_inflightResourcesPool[current_pool_idx].encode_result & PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED) {
       debug_printf("WARNING: [d3d12_video_encoder] d3d12_video_encoder_flush - Frame submission %" PRIu64 " failed. Encoder lost, please recreate pipe_video_codec object \n", pD3D12Enc->m_fenceValue);
+      /* 该帧在此前的编码或复位中已经失败，本次没有关闭结果可取回 */
+      pD3D12Enc->m_lastFlushResult = E_FAIL;
       assert(false);
       return;
    }
@@ -145,7 +152,6 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
                     " on fenceValue: %" PRIu64 "\n",
                     pD3D12Enc->m_fenceValue);
 
-      HRESULT hr = S_OK;
 #ifdef MESA_DEBUG
       hr = pD3D12Enc->m_pD3D12Screen->dev->GetDeviceRemovedReason();
       if (hr != S_OK) {
@@ -169,13 +175,63 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
          goto flush_fail;
       }
 
+      hr = pD3D12Enc->m_spCopyCommandList->Close();
+      if (FAILED(hr)) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_flush - Can't close command list with HR %x\n", (unsigned)hr);
+         goto flush_fail;
+      }
+
+      /* 切片模式的每片复制列表同样在此关闭。本帧的片数由切片分支记下，
+         整帧模式为 0，没有这些列表。 */
+      auto &frame_metadata = pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)];
+      const size_t num_slice_copies = frame_metadata.m_numSliceReadbacks;
+      auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[current_pool_idx];
+      if (num_slice_copies > 0) {
+         for (size_t slice_idx = 0; slice_idx < num_slice_copies; slice_idx++) {
+            hr = pool_entry.m_spSliceCopyCommandLists[slice_idx]->Close();
+            if (FAILED(hr)) {
+               debug_printf("[d3d12_video_encoder] d3d12_video_encoder_flush - Can't close slice copy command list %" PRIu64
+                            " with HR %x\n", static_cast<uint64_t>(slice_idx), (unsigned)hr);
+               goto flush_fail;
+            }
+         }
+      }
+
       ID3D12CommandList *ppCommandLists[1] = { pD3D12Enc->m_spEncodeCommandList.Get() };
       pD3D12Enc->m_spEncodeCommandQueue->ExecuteCommandLists(1, ppCommandLists);
       pD3D12Enc->m_spEncodeCommandQueue->Signal(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
       ID3D12CommandList *ppCommandLists2[1] = { pD3D12Enc->m_spResolveCommandList.Get() };
       pD3D12Enc->m_spResolveCommandQueue->Wait(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
       pD3D12Enc->m_spResolveCommandQueue->ExecuteCommandLists(1, ppCommandLists2);
-      pD3D12Enc->m_spResolveCommandQueue->Signal(pD3D12Enc->m_spFence.Get(), pD3D12Enc->m_fenceValue);
+      pD3D12Enc->m_spResolveCommandQueue->Signal(pD3D12Enc->m_spResolveDoneFence.Get(), pD3D12Enc->m_fenceValue);
+
+      /* 切片模式先逐片读回：每片的复制列表等该片的编码栅栏之后再执行，
+         执行完发出该片的读回完成栅栏，前端据此取走已完成的片。
+         自动切片布局下驱动器不保证为每一片都发出通知，逐片等待可能永不返回，
+         因此这种布局改为等最后一片的编码栅栏，所有片的复制一起执行。 */
+      if (num_slice_copies > 0) {
+         const bool bAutoSliceLayout =
+            (frame_metadata.m_associatedEncodeConfig.m_encoderSliceConfigMode == D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_AUTO);
+         for (size_t slice_idx = 0; slice_idx < num_slice_copies; slice_idx++) {
+            ID3D12CommandList *ppSliceCopyList[1] = { pool_entry.m_spSliceCopyCommandLists[slice_idx].Get() };
+            if (bAutoSliceLayout) {
+               pD3D12Enc->m_spCopyCommandQueue->Wait(pD3D12Enc->m_spLastSliceFence.Get(), pD3D12Enc->m_LastSliceFenceValue);
+            } else {
+               pD3D12Enc->m_spCopyCommandQueue->Wait(frame_metadata.ppSubregionFences[slice_idx],
+                                                      frame_metadata.ppSubregionFenceValues[slice_idx]);
+            }
+            pD3D12Enc->m_spCopyCommandQueue->ExecuteCommandLists(1, ppSliceCopyList);
+            pD3D12Enc->m_spCopyCommandQueue->Signal(frame_metadata.pspSliceCopyDoneFences[slice_idx].Get(),
+                                                    frame_metadata.ppSliceCopyDoneFenceValues[slice_idx]);
+         }
+      }
+
+      ID3D12CommandList *ppCommandLists3[1] = { pD3D12Enc->m_spCopyCommandList.Get() };
+      pD3D12Enc->m_spCopyCommandQueue->Wait(pD3D12Enc->m_spResolveDoneFence.Get(), pD3D12Enc->m_fenceValue);
+      pD3D12Enc->m_spCopyCommandQueue->ExecuteCommandLists(1, ppCommandLists3);
+      /* 帧完成栅栏改由复制队列发出：它覆盖编码、解析与码流读回复制。
+         前端在 end_frame 取到的 pAsyncFence 就是这个值，因此映射主机缓冲必然在复制之后。 */
+      pD3D12Enc->m_spCopyCommandQueue->Signal(pD3D12Enc->m_spFence.Get(), pD3D12Enc->m_fenceValue);
       
 #ifdef MESA_DEBUG
       // Validate device was not removed
@@ -197,9 +253,23 @@ d3d12_video_encoder_flush(struct pipe_video_codec *codec)
 
 flush_fail:
    debug_printf("[d3d12_video_encoder] d3d12_video_encoder_flush failed for fenceValue: %" PRIu64 "\n", pD3D12Enc->m_fenceValue);
+   /* 保存关闭失败的结果，供前端在 flush 返回后同步取回。关闭失败时没有提交命令列表，
+      也没有发出 Signal，该帧的完成栅栏不会完成，因此清除待提交标记，
+      使销毁路径不在这个栅栏上等待。 */
+   pD3D12Enc->m_lastFlushResult = hr;
+   pD3D12Enc->m_bPendingWorkNotFlushed = false;
    pD3D12Enc->m_inflightResourcesPool[current_pool_idx].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
    pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
    assert(false);
+}
+
+HRESULT
+d3d12_video_encoder_get_last_flush_result(struct pipe_video_codec *codec)
+{
+   struct d3d12_video_encoder *pD3D12Enc = (struct d3d12_video_encoder *) codec;
+   assert(pD3D12Enc);
+
+   return pD3D12Enc->m_lastFlushResult;
 }
 
 bool
@@ -233,6 +303,26 @@ d3d12_video_encoder_sync_completion(struct pipe_video_codec *codec,
          goto sync_with_token_fail;
       }
 
+      /* 复制列表的分配器同样只能在完成栅栏（落在读回之后）之后复位 */
+      debug_printf("[d3d12_video_encoder] d3d12_video_encoder_sync_completion - resetting ID3D12CommandAllocator %p...\n",
+      pool_entry.m_spCopyCommandAllocator.Get());
+      hr = pool_entry.m_spCopyCommandAllocator->Reset();
+      if(FAILED(hr)) {
+         debug_printf("failed with %x.\n", (unsigned)hr);
+         goto sync_with_token_fail;
+      }
+
+      /* 切片模式的每片复制分配器也在同一个完成栅栏之后复位 */
+      for (auto &spSliceCopyAllocator : pool_entry.m_spSliceCopyCommandAllocators) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_sync_completion - resetting slice copy ID3D12CommandAllocator %p...\n",
+                      spSliceCopyAllocator.Get());
+         hr = spSliceCopyAllocator->Reset();
+         if (FAILED(hr)) {
+            debug_printf("failed with %x.\n", (unsigned)hr);
+            goto sync_with_token_fail;
+         }
+      }
+
       // Release references granted on end_frame for this inflight operations
       pool_entry.m_spEncoder.Reset();
       pool_entry.m_spEncoderHeap.Reset();
@@ -264,6 +354,21 @@ sync_with_token_fail:
    return false;
 }
 
+/* 释放在途槽位里的内部 DEFAULT 码流缓冲。调用点在 flush 与 sync_completion
+   之后：池槽位的完成栅栏落在读回之后，未提交的帧（关闭失败）从来没有 GPU 访问过
+   这些缓冲，因此两种情况都可以直接释放。 */
+static void
+d3d12_video_encoder_release_bitstream_shadow_buffers(struct d3d12_video_encoder *pD3D12Enc)
+{
+   for (auto &pool_entry : pD3D12Enc->m_inflightResourcesPool) {
+      for (auto &shadow : pool_entry.m_spBitstreamShadowBuffers) {
+         if (shadow != nullptr)
+            pD3D12Enc->m_screen->resource_destroy(pD3D12Enc->m_screen, shadow);
+         shadow = nullptr;
+      }
+   }
+}
+
 /**
  * Destroys a d3d12_video_encoder
  * Call destroy_XX for applicable XX nested member types before deallocating
@@ -289,6 +394,8 @@ d3d12_video_encoder_destroy(struct pipe_video_codec *codec)
    if (pD3D12Enc->m_SliceHeaderRepackBuffer)
       pD3D12Enc->m_screen->resource_destroy(pD3D12Enc->m_screen, pD3D12Enc->m_SliceHeaderRepackBuffer);
 
+   d3d12_video_encoder_release_bitstream_shadow_buffers(pD3D12Enc);
+
    struct d3d12_context* ctx = d3d12_context(pD3D12Enc->base.context);
    if (ctx->priority_manager)
    {
@@ -299,6 +406,13 @@ d3d12_video_encoder_destroy(struct pipe_video_codec *codec)
       }
 
       if (ctx->priority_manager->unregister_work_queue(ctx->priority_manager, pD3D12Enc->m_spResolveCommandQueue.Get()) != 0)
+      {
+         debug_printf("D3D12: Failed to unregister command queue with frontend priority manager\n");
+         assert(false);
+      }
+
+      if (pD3D12Enc->m_spCopyCommandQueue &&
+          ctx->priority_manager->unregister_work_queue(ctx->priority_manager, pD3D12Enc->m_spCopyCommandQueue.Get()) != 0)
       {
          debug_printf("D3D12: Failed to unregister command queue with frontend priority manager\n");
          assert(false);
@@ -2384,6 +2498,18 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       return false;
    }
 
+   /* 视频编码命令列表没有复制操作，码流的读回复制需要一条 COPY 队列。
+      这条队列只用于把内部 DEFAULT 码流缓冲复制到主机交来的缓冲。 */
+   D3D12_COMMAND_QUEUE_DESC copyQueueDesc = { D3D12_COMMAND_LIST_TYPE_COPY };
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommandQueue(&copyQueueDesc,
+      IID_PPV_ARGS(pD3D12Enc->m_spCopyCommandQueue.GetAddressOf()));
+   if (FAILED(hr)) {
+      debug_printf("[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateCommandQueue "
+                      "failed with HR %x\n",
+                      (unsigned)hr);
+      return false;
+   }
+
    hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spFence));
    if (FAILED(hr)) {
       debug_printf(
@@ -2401,6 +2527,15 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
    }
 
    hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&pD3D12Enc->m_spLastSliceFence));
+   if (FAILED(hr)) {
+      debug_printf(
+         "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
+         (unsigned)hr);
+      return false;
+   }
+
+   /* 解析完成栅栏只有复制队列等待，不与 m_spLastSliceFence 兼用 */
+   hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pD3D12Enc->m_spResolveDoneFence));
    if (FAILED(hr)) {
       debug_printf(
          "[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateFence failed with HR %x\n",
@@ -2426,6 +2561,17 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
       hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommandAllocator(
          D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE,
          IID_PPV_ARGS(inputResource.m_spResolveCommandAllocator.GetAddressOf()));
+      if (FAILED(hr)) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to "
+                        "CreateCommandAllocator failed with HR %x\n",
+                        (unsigned)hr);
+         return false;
+      }
+
+      // Create associated command allocator for the bitstream readback copy
+      hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommandAllocator(
+         D3D12_COMMAND_LIST_TYPE_COPY,
+         IID_PPV_ARGS(inputResource.m_spCopyCommandAllocator.GetAddressOf()));
       if (FAILED(hr)) {
          debug_printf("[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to "
                         "CreateCommandAllocator failed with HR %x\n",
@@ -2476,6 +2622,18 @@ d3d12_video_encoder_create_command_objects(struct d3d12_video_encoder *pD3D12Enc
 
    // Cache ID3D12VideoEncodeCommandList4 interface for ResolveEncoderOutputMetadata1 optimization
    pD3D12Enc->m_spResolveCommandList->QueryInterface(IID_PPV_ARGS(pD3D12Enc->m_spResolveCommandList4.GetAddressOf()));
+
+   hr = spD3D12Device4->CreateCommandList1(0,
+                        D3D12_COMMAND_LIST_TYPE_COPY,
+                        D3D12_COMMAND_LIST_FLAG_NONE,
+                        IID_PPV_ARGS(pD3D12Enc->m_spCopyCommandList.GetAddressOf()));
+
+   if (FAILED(hr)) {
+      debug_printf("[d3d12_video_encoder] d3d12_video_encoder_create_command_objects - Call to CreateCommandList "
+                      "failed with HR %x\n",
+                      (unsigned)hr);
+      return false;
+   }
 
    return true;
 }
@@ -2640,6 +2798,14 @@ d3d12_video_encoder_create_encoder(struct pipe_context *context, const struct pi
          goto failed;
       }
 
+      // Register queue with priority manager
+      if (pD3D12Ctx->priority_manager->register_work_queue(pD3D12Ctx->priority_manager, pD3D12Enc->m_spCopyCommandQueue.Get()) != 0)
+      {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_create_encoder - Failure on "
+                      "pipe_priority_manager::register_work_queue\n");
+         goto failed;
+      }
+
    }
 
    // Cache max slices cap
@@ -2754,6 +2920,67 @@ d3d12_video_encoder_prepare_output_buffers(struct d3d12_video_encoder *pD3D12Enc
       if (FAILED(hr)) {
          debug_printf("CreateCommittedResource failed with HR %x\n", (unsigned)hr);
          return false;
+      }
+   }
+
+   /* 解析目标建在 DEFAULT 堆、初始 COMMON：解析列表把它隐式提升到
+      VIDEO_ENCODE_WRITE，执行完衰减回 COMMON，再由复制列表作 COPY_SOURCE。
+      这份目标与主机回读缓冲同尺寸；它按元数据槽位管理，重新创建发生在
+      begin_frame 等过该池槽位的读回完成栅栏之后。 */
+   if ((pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget == nullptr) ||
+       (GetDesc(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.Get()).Width <
+        pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].bufferSize)) {
+      D3D12_HEAP_PROPERTIES Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+      CD3DX12_RESOURCE_DESC resolvedMetadataTargetDesc = CD3DX12_RESOURCE_DESC::Buffer(
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].bufferSize);
+
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.Reset();
+      HRESULT hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommittedResource(
+         &Properties,
+         D3D12_HEAP_FLAG_NONE,
+         &resolvedMetadataTargetDesc,
+         D3D12_RESOURCE_STATE_COMMON,
+         nullptr,
+         IID_PPV_ARGS(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.GetAddressOf()));
+
+      if (FAILED(hr)) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_prepare_output_buffers - failed to create "
+                      "resolved metadata target of %" PRIu64 " bytes in DEFAULT heap with HR %x\n",
+                      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].bufferSize,
+                      (unsigned)hr);
+         return false;
+      }
+   }
+
+   /* 帧 PSNR 的解析目标建在 DEFAULT 堆、初始 COMMON：前端交来的 PSNR 缓冲是
+      回读缓冲，解析不能直接写它。解析列表只写这份目标，随后由复制列表把同样的
+      字节复制到前端那份缓冲。目标按元数据槽位管理，重新创建发生在 begin_frame
+      等过该池槽位的读回完成栅栏之后。 */
+   if (pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource != nullptr) {
+      uint64_t psnrTargetSize = align64(pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource->base.b.width0, 4u);
+
+      if ((pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spFramePsnrTarget == nullptr) ||
+          (pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_FramePsnrTargetSize < psnrTargetSize)) {
+         D3D12_HEAP_PROPERTIES Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+         CD3DX12_RESOURCE_DESC psnrTargetDesc = CD3DX12_RESOURCE_DESC::Buffer(psnrTargetSize);
+
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spFramePsnrTarget.Reset();
+         HRESULT hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommittedResource(
+            &Properties,
+            D3D12_HEAP_FLAG_NONE,
+            &psnrTargetDesc,
+            D3D12_RESOURCE_STATE_COMMON,
+            nullptr,
+            IID_PPV_ARGS(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spFramePsnrTarget.GetAddressOf()));
+
+         if (FAILED(hr)) {
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_prepare_output_buffers - failed to create "
+                         "frame PSNR target of %" PRIu64 " bytes in DEFAULT heap with HR %x\n",
+                         psnrTargetSize, (unsigned)hr);
+            return false;
+         }
+
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_FramePsnrTargetSize = psnrTargetSize;
       }
    }
 
@@ -2955,6 +3182,15 @@ d3d12_video_encoder_begin_frame(struct pipe_video_codec * codec,
       goto fail;
    }
 
+   /* 复制列表用本槽位的分配器复位；上面的复用等待落在读回完成点之后 */
+   hr = pD3D12Enc->m_spCopyCommandList->Reset(pD3D12Enc->m_inflightResourcesPool[current_pool_index].m_spCopyCommandAllocator.Get(), nullptr);
+   if (FAILED(hr)) {
+      debug_printf(
+         "[d3d12_video_encoder] d3d12_video_encoder_flush - resetting ID3D12GraphicsCommandList failed with HR %x\n",
+         (unsigned)hr);
+      goto fail;
+   }
+
    pD3D12Enc->m_inflightResourcesPool[current_pool_index].m_InputSurfaceFence = d3d12_fence(picture->in_fence);
    pD3D12Enc->m_inflightResourcesPool[current_pool_index].m_InputSurfaceFenceValue = picture->in_fence_value;
    pD3D12Enc->m_inflightResourcesPool[current_pool_index].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_OK;
@@ -3089,7 +3325,9 @@ d3d12_video_encoder_get_slice_bitstream_data(struct pipe_video_codec *codec,
       }
 #endif
 
-      bool wait_res = d3d12_fence_finish(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionPipeFences[slice_idx].get(), OS_TIMEOUT_INFINITE);
+      /* 等该片的读回完成栅栏：它发信号时该片的码流、大小与偏移才已经复制到
+         主机缓冲。编码通知栅栏早于这次复制，不能作为映射主机缓冲的依据。 */
+      bool wait_res = d3d12_fence_finish(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSliceCopyDonePipeFences[slice_idx].get(), OS_TIMEOUT_INFINITE);
       if (!wait_res) {
          debug_printf("Error: d3d12_video_encoder_get_slice_bitstream_data for Encode GPU command for fence %" PRIu64 " failed on d3d12_video_encoder_ensure_fence_finished\n",
                         requested_metadata_fence);
@@ -3321,6 +3559,221 @@ d3d12_video_encoder_encode_bitstream(struct pipe_video_codec * codec,
                                              feedback);
 }
 
+/* 取本片用的内部 DEFAULT 码流缓冲，大小同主机交来的这一片缓冲。
+   宽度够就复用；需要更大的缓冲时才重建，此时该池槽位的上一帧已经过了读回完成点。 */
+static bool
+d3d12_video_encoder_ensure_bitstream_shadow_buffer(struct d3d12_video_encoder *pD3D12Enc,
+                                                   struct pipe_resource **pShadow,
+                                                   unsigned int size)
+{
+   if (*pShadow != nullptr && (*pShadow)->width0 >= size)
+      return true;
+
+   if (*pShadow != nullptr) {
+      pD3D12Enc->m_screen->resource_destroy(pD3D12Enc->m_screen, *pShadow);
+      *pShadow = nullptr;
+   }
+
+   struct pipe_resource templ = {};
+   templ.target = PIPE_BUFFER;
+   templ.usage = PIPE_USAGE_DEFAULT;
+   templ.format = PIPE_FORMAT_R8_UINT;
+   templ.width0 = size;
+   templ.height0 = 1;
+   templ.depth0 = 1;
+   templ.array_size = 1;
+
+   *pShadow = pD3D12Enc->m_screen->resource_create(pD3D12Enc->m_screen, &templ);
+   if (*pShadow == nullptr) {
+      debug_printf("[d3d12_video_encoder] failed to create internal DEFAULT bitstream buffer of %u bytes\n", size);
+      return false;
+   }
+
+   return true;
+}
+
+/* 在给定的复制列表上记录一次读回复制：源是内部 DEFAULT 目标，目标是主机缓冲。
+   两条缓冲在 ExecuteCommandLists 边界上都是 COMMON，复制把它们隐式提升为
+   COPY_SOURCE 与 COPY_DEST；主机缓冲位于回读堆，只允许隐式提升为 COPY_DEST。 */
+static void
+d3d12_video_encoder_record_readback_copy(ID3D12GraphicsCommandList *pCopyList,
+                                         ID3D12Resource *pSrc,
+                                         uint64_t src_offset,
+                                         ID3D12Resource *pDst,
+                                         uint64_t dst_offset,
+                                         uint64_t size)
+{
+   pCopyList->CopyBufferRegion(pDst, dst_offset, pSrc, src_offset, size);
+}
+
+/* 把内部 DEFAULT 码流的全部字节复制到主机交来的缓冲。
+   有效长度要在执行之后才知道，因此按两份缓冲的较小者整份复制；主机只读反馈报告的长度。
+   缓冲区在 ExecuteCommandLists 结束时衰减到 COMMON，复制把它从 COMMON 隐式提升为
+   COPY_SOURCE；主机缓冲是 READBACK 堆，只能隐式提升为 COPY_DEST，不能显式转换。 */
+static void
+d3d12_video_encoder_copy_bitstream_to_host_buffer(struct d3d12_video_encoder *pD3D12Enc,
+                                                 ID3D12GraphicsCommandList *pCopyList,
+                                                 struct pipe_resource *shadow,
+                                                 struct pipe_resource *destination)
+{
+   uint64_t src_offset = 0u;
+   uint64_t dst_offset = 0u;
+   ID3D12Resource *pSrc = d3d12_resource_underlying(d3d12_resource(shadow), &src_offset);
+   ID3D12Resource *pDst = d3d12_resource_underlying(d3d12_resource(destination), &dst_offset);
+   uint64_t copy_size = shadow->width0 < destination->width0 ? shadow->width0 : destination->width0;
+
+   d3d12_video_encoder_record_readback_copy(pCopyList, pSrc, src_offset, pDst, dst_offset, copy_size);
+
+   debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Copying %" PRIu64
+                " bytes of bitstream from internal DEFAULT buffer %p to host buffer %p for fenceValue: %" PRIu64 "\n",
+                copy_size, pSrc, pDst, pD3D12Enc->m_fenceValue);
+}
+
+/* 记录本帧第 slice_idx 片的读回复制：码流和该片的大小、偏移报告。
+   EncodeFrame 只写内部 DEFAULT 目标，这里把目标的内容复制到该片的主机缓冲。
+   后置头部模式下码流取自暂存目标，否则取自内部码流缓冲。 */
+static void
+d3d12_video_encoder_record_slice_readback(struct d3d12_video_encoder *pD3D12Enc,
+                                         size_t metadata_slot,
+                                         uint32_t slice_idx,
+                                         ID3D12GraphicsCommandList *pCopyList)
+{
+   auto &slot = pD3D12Enc->m_spEncodedFrameMetadata[metadata_slot];
+   auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)];
+
+   if (slot.postEncodeHeadersNeeded) {
+      ID3D12Resource *pSrc = slot.spStagingBitstreamTargets[slice_idx].Get();
+      ID3D12Resource *pDst = slot.spStagingBitstreams[slice_idx].Get();
+      uint64_t copy_size = std::min(GetDesc(pSrc).Width, GetDesc(pDst).Width);
+
+      d3d12_video_encoder_record_readback_copy(pCopyList, pSrc, 0u, pDst, 0u, copy_size);
+
+      debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Copying %" PRIu64
+                   " bytes of post encode header bitstream from DEFAULT target %p to host buffer %p for fenceValue: %" PRIu64 "\n",
+                   copy_size, pSrc, pDst, pD3D12Enc->m_fenceValue);
+   } else {
+      d3d12_video_encoder_copy_bitstream_to_host_buffer(pD3D12Enc, pCopyList,
+                                                       pool_entry.m_spBitstreamShadowBuffers[slice_idx],
+                                                       &pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx]->base.b);
+   }
+
+   /* 大小与偏移报告只有切片模式才有各自的输出目标 */
+   if (slice_idx < slot.m_numSliceReadbacks) {
+      ID3D12Resource *pSizesDst = slot.pspSubregionSizes[slice_idx].Get();
+      ID3D12Resource *pOffsetsDst = slot.pspSubregionOffsets[slice_idx].Get();
+      uint64_t sizes_copy = std::min(GetDesc(slot.pspSubregionSizesTargets[slice_idx].Get()).Width, GetDesc(pSizesDst).Width);
+      uint64_t offsets_copy = std::min(GetDesc(slot.pspSubregionOffsetsTargets[slice_idx].Get()).Width, GetDesc(pOffsetsDst).Width);
+
+      d3d12_video_encoder_record_readback_copy(pCopyList, slot.pspSubregionSizesTargets[slice_idx].Get(), 0u, pSizesDst, 0u, sizes_copy);
+      d3d12_video_encoder_record_readback_copy(pCopyList, slot.pspSubregionOffsetsTargets[slice_idx].Get(), 0u, pOffsetsDst, 0u, offsets_copy);
+
+      debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Copying slice %u reports: %"
+                   PRIu64 " bytes of sizes and %" PRIu64 " bytes of offsets from DEFAULT targets to host buffers for fenceValue: %" PRIu64 "\n",
+                   slice_idx, sizes_copy, offsets_copy, pD3D12Enc->m_fenceValue);
+   }
+}
+
+/* 创建（按需）一片的大小或偏移输出报告目标：DEFAULT 堆、初始 COMMON。
+   编码器只写这份目标，执行后由该片的复制列表复制到前端交来的回读资源。
+   重新创建发生在池槽位过了上一帧的读回完成栅栏之后。 */
+static HRESULT
+d3d12_video_encoder_ensure_subregion_report_target(ID3D12Device *pDevice,
+                                                   ComPtr<ID3D12Resource> &target,
+                                                   uint64_t size)
+{
+   if ((target != nullptr) && (GetDesc(target.Get()).Width >= size))
+      return S_OK;
+
+   target.Reset();
+   D3D12_HEAP_PROPERTIES Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+   CD3DX12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(size);
+   return pDevice->CreateCommittedResource(&Properties,
+                                           D3D12_HEAP_FLAG_NONE,
+                                           &desc,
+                                           D3D12_RESOURCE_STATE_COMMON,
+                                           nullptr,
+                                           IID_PPV_ARGS(target.GetAddressOf()));
+}
+
+/* 按本帧片数补齐池槽位的每片复制列表与分配器，并把它们复位。
+   池槽位在 begin_frame 已经等过上一帧的读回完成栅栏，或从未使用过，
+   因此这里的复位不会碰到仍在 GPU 上执行的列表。 */
+static bool
+d3d12_video_encoder_ensure_slice_copy_objects(struct d3d12_video_encoder *pD3D12Enc,
+                                              size_t pool_index,
+                                              uint32_t num_slices)
+{
+   auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[pool_index];
+   HRESULT hr = S_OK;
+
+   if (pool_entry.m_spSliceCopyCommandLists.size() < num_slices) {
+      ComPtr<ID3D12Device4> spD3D12Device4;
+      hr = pD3D12Enc->m_pD3D12Screen->dev->QueryInterface(IID_PPV_ARGS(spD3D12Device4.GetAddressOf()));
+      if (FAILED(hr) || !spD3D12Device4) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_ensure_slice_copy_objects - QueryInterface for "
+                      "ID3D12Device4 failed with HR %x\n", (unsigned)hr);
+         return false;
+      }
+
+      while (pool_entry.m_spSliceCopyCommandLists.size() < num_slices) {
+         ComPtr<ID3D12CommandAllocator> spAllocator;
+         ComPtr<ID3D12GraphicsCommandList> spList;
+
+         hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommandAllocator(
+            D3D12_COMMAND_LIST_TYPE_COPY,
+            IID_PPV_ARGS(spAllocator.GetAddressOf()));
+         if (FAILED(hr)) {
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_ensure_slice_copy_objects - Call to "
+                         "CreateCommandAllocator failed with HR %x for slice %" PRIu64 "\n",
+                         (unsigned)hr, static_cast<uint64_t>(pool_entry.m_spSliceCopyCommandLists.size()));
+            return false;
+         }
+
+         hr = spD3D12Device4->CreateCommandList1(0,
+                                                 D3D12_COMMAND_LIST_TYPE_COPY,
+                                                 D3D12_COMMAND_LIST_FLAG_NONE,
+                                                 IID_PPV_ARGS(spList.GetAddressOf()));
+         if (FAILED(hr)) {
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_ensure_slice_copy_objects - Call to "
+                         "CreateCommandList failed with HR %x for slice %" PRIu64 "\n",
+                         (unsigned)hr, static_cast<uint64_t>(pool_entry.m_spSliceCopyCommandLists.size()));
+            return false;
+         }
+
+         pool_entry.m_spSliceCopyCommandAllocators.push_back(spAllocator);
+         pool_entry.m_spSliceCopyCommandLists.push_back(spList);
+      }
+   }
+
+   for (uint32_t slice_idx = 0; slice_idx < num_slices; slice_idx++) {
+      hr = pool_entry.m_spSliceCopyCommandLists[slice_idx]->Reset(pool_entry.m_spSliceCopyCommandAllocators[slice_idx].Get(), nullptr);
+      if (FAILED(hr)) {
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_ensure_slice_copy_objects - resetting ID3D12GraphicsCommandList "
+                      "failed with HR %x for slice %u\n", (unsigned)hr, slice_idx);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/* 把内部 DEFAULT 解析目标里的解析结果整份复制到主机交来的 READBACK 缓冲。
+   字节数取解析缓冲的大小：本驱动只报一帧一片，此时是 72 字节公共元数据加
+   24 字节子区域，共 96 字节。解析目标在解析列表执行完衰减到 COMMON，复制
+   把它隐式提升为 COPY_SOURCE；回读缓冲只能作 COPY_DEST，不能显式转换。 */
+static void
+d3d12_video_encoder_copy_resolved_metadata_to_host_buffer(struct d3d12_video_encoder *pD3D12Enc,
+                                                          ID3D12Resource *pResolveTarget,
+                                                          ID3D12Resource *pHostBuffer,
+                                                          uint64_t size)
+{
+   pD3D12Enc->m_spCopyCommandList->CopyBufferRegion(pHostBuffer, 0, pResolveTarget, 0, size);
+
+   debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Copying %" PRIu64
+                " bytes of resolved metadata from DEFAULT target %p to host READBACK buffer %p for fenceValue: %" PRIu64 "\n",
+                size, pResolveTarget, pHostBuffer, pD3D12Enc->m_fenceValue);
+}
+
 void
 d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                                           struct pipe_video_buffer *source,
@@ -3408,8 +3861,49 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
       pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx] = (struct d3d12_resource *) slice_destinations[slice_idx];
    }
 
+   /* 为 EncodeFrame 准备内部的 DEFAULT 码流缓冲，主机交来的缓冲改为复制目标。
+      非 IO 一致的视频引擎要求压缩码流位于 DEFAULT 堆，主机交来的 READBACK 堆会被运行时拒绝。
+      单缓冲切片模式下各片共用主机缓冲，也共用第一份内部缓冲，每片各持一次引用。 */
+   {
+      auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)];
+      if (pool_entry.m_spBitstreamShadowBuffers.size() < num_slice_objects)
+         pool_entry.m_spBitstreamShadowBuffers.resize(num_slice_objects, NULL);
+
+      for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
+         struct pipe_resource **pShadow = &pool_entry.m_spBitstreamShadowBuffers[slice_idx];
+         struct d3d12_resource *pHostBuffer = pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx];
+
+         if ((slice_idx > 0) && (pHostBuffer == pD3D12Enc->m_pOutputBitstreamBuffers[0])) {
+            if (*pShadow != pool_entry.m_spBitstreamShadowBuffers[0]) {
+               if (*pShadow != nullptr)
+                  pD3D12Enc->m_screen->resource_destroy(pD3D12Enc->m_screen, *pShadow);
+               *pShadow = nullptr;
+               pipe_resource_reference(pShadow, pool_entry.m_spBitstreamShadowBuffers[0]);
+            }
+            continue;
+         }
+
+         if (!d3d12_video_encoder_ensure_bitstream_shadow_buffer(pD3D12Enc, pShadow, pHostBuffer->base.b.width0)) {
+            pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            assert(false);
+            return;
+         }
+      }
+   }
+
    // Make permanently resident for video use - batch promote all slice buffers
    d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, pD3D12Enc->m_pOutputBitstreamBuffers.data(), num_slice_objects, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
+
+   // Make permanently resident for video use - internal DEFAULT bitstream buffers
+   for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
+      auto &shadows = pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].m_spBitstreamShadowBuffers;
+      if ((slice_idx > 0) && (shadows[slice_idx] == shadows[0]))
+         continue;
+
+      struct d3d12_resource *pShadowRes = d3d12_resource(shadows[slice_idx]);
+      d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pShadowRes, 1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
+   }
 
    // Make permanently resident for video use
    d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pInputVideoBuffer->texture, 1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
@@ -3453,9 +3947,10 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
    if (!pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].postEncodeHeadersNeeded)
    {
 
-      // Headers are written before encode execution, have EncodeFrame write directly into the pipe destination buffer
+      // Headers are written before encode execution, have EncodeFrame write into the internal DEFAULT bitstream buffers
       for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
-         pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx] = d3d12_resource_resource(pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx]);
+         pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx] =
+            d3d12_resource_resource(d3d12_resource(pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].m_spBitstreamShadowBuffers[slice_idx]));
       }
 
       // It can happen that codecs like H264/HEVC don't write pre-headers for all frames (ie. reuse previous PPS)
@@ -3481,13 +3976,13 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
 
          pD3D12Enc->base.context->buffer_subdata(
             pD3D12Enc->base.context,         // context
-            &pD3D12Enc->m_pOutputBitstreamBuffers[0/*first slice buffer*/]->base.b, // dst buffer
+            pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].m_spBitstreamShadowBuffers[0/*first slice buffer*/], // dst buffer
             PIPE_MAP_WRITE,                  // usage PIPE_MAP_x
             0,                               // offset
             static_cast<unsigned int>(pD3D12Enc->m_BitstreamHeadersBuffer.size()),
             pD3D12Enc->m_BitstreamHeadersBuffer.data());
 
-         if (!d3d12_buffer_maps_directly(&pD3D12Enc->m_pOutputBitstreamBuffers[0/*first slice buffer*/]->base.b)) // If the buffer maps directly, the buffer_subdata is synchronous on unmap, no need to flush
+         if (!d3d12_buffer_maps_directly(pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].m_spBitstreamShadowBuffers[0/*first slice buffer*/])) // If the buffer maps directly, the buffer_subdata is synchronous on unmap, no need to flush
          {
             // If the destination buffer doesn't map directly (eg. DEFAULT usage), we need to flush
             // and set a fence to ensure the upload is finished before EncodeFrame reads from it
@@ -3533,9 +4028,42 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
             }
          }
 
-         // Headers are written after execution, have EncodeFrame write into a staging buffer
-         // and then get_feedback will pack the finalized bitstream and copy into comp_bit_destinations[0 /*first slice*/]
-         pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx] = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreams[slice_idx].Get();
+         /* 暂存码流的主机缓冲只作复制目标；EncodeFrame 写的是同样大小的 DEFAULT 目标。
+            非 IO 一致的视频引擎不接受编码输出落在回读堆。
+            单缓冲切片模式下各片共用第 0 片的主机缓冲，目标也同样共用。 */
+         if (pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets.size() < num_slice_objects)
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets.resize(num_slice_objects, nullptr);
+
+         if ((slice_idx > 0) && !pD3D12Enc->supports_sliced_fences.bits.multiple_buffers_required) {
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[slice_idx] =
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[0];
+         } else if ((pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[slice_idx] == nullptr) ||
+             (GetDesc(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[slice_idx].Get()).Width < pD3D12Enc->m_MaxOutputBitstreamSize)) {
+            D3D12_HEAP_PROPERTIES Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_DEFAULT);
+            CD3DX12_RESOURCE_DESC stagingTargetDesc = CD3DX12_RESOURCE_DESC::Buffer(pD3D12Enc->m_MaxOutputBitstreamSize);
+            HRESULT hr = pD3D12Enc->m_pD3D12Screen->dev->CreateCommittedResource(
+               &Properties,
+               D3D12_HEAP_FLAG_NONE,
+               &stagingTargetDesc,
+               D3D12_RESOURCE_STATE_COMMON,
+               nullptr,
+               IID_PPV_ARGS(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[slice_idx].GetAddressOf()));
+
+            if (FAILED(hr)) {
+               debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - failed to create post encode "
+                            "bitstream staging target of %u bytes in DEFAULT heap with HR %x\n",
+                            pD3D12Enc->m_MaxOutputBitstreamSize, (unsigned)hr);
+               pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               pD3D12Enc->m_spEncodedFrameMetadata[d3d12_video_encoder_metadata_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               assert(false);
+               return;
+            }
+         }
+
+         /* 头部在执行之后才生成：EncodeFrame 写内部的 DEFAULT 暂存目标，
+            复制列表把内容复制到主机暂存缓冲，get_feedback 再从那份缓冲打包
+            最终码流并写回 comp_bit_destinations 的第 0 片。 */
+         pD3D12Enc->m_pOutputBufferD3D12Resources[slice_idx] = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spStagingBitstreamTargets[slice_idx].Get();
       }
    }
 
@@ -3919,7 +4447,17 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
          optionalMetadataFlags |= D3D12_VIDEO_ENCODER_OPTIONAL_METADATA_ENABLE_FLAG_FRAME_PSNR;
          d3d12_promote_to_permanent_residency(pD3D12Enc->m_pD3D12Screen, &pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource,
                                               1, pD3D12Enc->m_spResidencyFence.Get(), &pD3D12Enc->m_ResidencyFenceValue);
-         d12_gpu_stats_psnr = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource);
+         /* 解析写内部 DEFAULT 目标，不写前端交来的回读缓冲：那类堆不能作解析输出。
+            解析完由复制列表把同样的字节复制到那份缓冲，前端仍按原缓冲取用。 */
+         d12_gpu_stats_psnr = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spFramePsnrTarget.Get();
+         if (d12_gpu_stats_psnr == nullptr) {
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - frame PSNR target is missing, "
+                         "frame PSNR statistics cannot be produced\n");
+            pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            assert(false);
+            return;
+         }
       }
 
       D3D12_VIDEO_ENCODER_FRAME_ANALYSIS FrameAnalysis = {};
@@ -4058,6 +4596,11 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
       pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppResolvedSubregionSizes.clear();
       pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppResolvedSubregionOffsets.clear();
       pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionBitstreamsBaseOffsets.clear();
+      /* 每片读回完成栅栏的包装只对本帧有效；栅栏对象本身保留在元数据槽位
+         中，因为前端可能还握着它们的引用。整帧模式下本帧不按片读回。 */
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSliceCopyDonePipeFences.clear();
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSliceCopyDoneFenceValues.clear();
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_numSliceReadbacks = 0;
 
       D3D12_VIDEO_ENCODER_COMPRESSED_BITSTREAM1 bitstreamArgs = { };
       if (num_slice_objects > 1)
@@ -4107,8 +4650,27 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
          pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFences.resize(num_slice_objects, NULL);
          pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppResolvedSubregionSizes.resize(num_slice_objects, 0u);
          pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppResolvedSubregionOffsets.resize(num_slice_objects, 0u);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionSizesTargets.resize(num_slice_objects, NULL);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionOffsetsTargets.resize(num_slice_objects, NULL);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionSizesTargets.resize(num_slice_objects, {});
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionOffsetsTargets.resize(num_slice_objects, {});
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSliceCopyDoneFences.resize(num_slice_objects, NULL);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSliceCopyDonePipeFences.resize(num_slice_objects);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSliceCopyDoneFenceValues.resize(num_slice_objects, pD3D12Enc->m_fenceValue);
+         pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_numSliceReadbacks = num_slice_objects;
          D3D12_HEAP_PROPERTIES Properties = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
          [[maybe_unused]] HRESULT hr = S_OK;
+
+         /* 每片一条复制列表与分配器，与每片的读回完成栅栏配套 */
+         if (!d3d12_video_encoder_ensure_slice_copy_objects(pD3D12Enc, d3d12_video_encoder_pool_current_index(pD3D12Enc), num_slice_objects)) {
+            debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - failed to prepare %u slice copy "
+                         "command lists\n", num_slice_objects);
+            pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+            assert(false);
+            return;
+         }
+
          // pD3D12Enc->m_pSlicedEncodingExtraBarriers.resize(num_slice_objects);
          for (uint32_t i = 0; i < num_slice_objects;i++)
          {
@@ -4142,6 +4704,38 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
 
             pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionSizes[i] = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionSizes[i].Get();
 
+            /* 输出报告目标供 EncodeFrame 写入；上面的 pspSubregion* 只作复制目标 */
+            hr = d3d12_video_encoder_ensure_subregion_report_target(
+               pD3D12Enc->m_pD3D12Screen->dev,
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionOffsetsTargets[i],
+               num_slice_objects * sizeof(UINT64));
+            if (FAILED(hr)) {
+               debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - failed to create subregion "
+                            "offsets target for slice %u with HR %x\n", i, (unsigned)hr);
+               pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               assert(false);
+               return;
+            }
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionOffsetsTargets[i] =
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionOffsetsTargets[i].Get();
+
+            hr = d3d12_video_encoder_ensure_subregion_report_target(
+               pD3D12Enc->m_pD3D12Screen->dev,
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionSizesTargets[i],
+               num_slice_objects * sizeof(UINT64));
+            if (FAILED(hr)) {
+               debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - failed to create subregion "
+                            "sizes target for slice %u with HR %x\n", i, (unsigned)hr);
+               pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               assert(false);
+               return;
+            }
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionSizesTargets[i] =
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionSizesTargets[i].Get();
+
+            hr = S_OK;
             if (pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i] == nullptr)
                hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i]));
             pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFences[i] = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i].Get();
@@ -4150,7 +4744,25 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                d3d12_create_fence_raw(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSubregionFences[i].Get(),
                                       pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFenceValues[i]));
 
-            d3d12_fence_reference((struct d3d12_fence **)&slice_fences[i], pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionPipeFences[i].get());
+            /* 交给前端的 slice fence 是该片读回完成的栅栏，不是编码通知栅栏：
+               栅栏发信号时该片的码流、大小与偏移都已经复制到主机缓冲。 */
+            hr = S_OK;
+            if (pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSliceCopyDoneFences[i] == nullptr)
+               hr = pD3D12Enc->m_pD3D12Screen->dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSliceCopyDoneFences[i]));
+            if (FAILED(hr)) {
+               debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - failed to create slice copy "
+                            "done fence for slice %u with HR %x\n", i, (unsigned)hr);
+               pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].encode_result = PIPE_VIDEO_FEEDBACK_METADATA_ENCODE_FLAG_FAILED;
+               assert(false);
+               return;
+            }
+
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSliceCopyDonePipeFences[i].reset(
+               d3d12_create_fence_raw(pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pspSliceCopyDoneFences[i].Get(),
+                                      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSliceCopyDoneFenceValues[i]));
+
+            d3d12_fence_reference((struct d3d12_fence **)&slice_fences[i], pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSliceCopyDonePipeFences[i].get());
          }
 
          pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionBitstreamsBaseOffsets.resize(num_slice_objects, 0u);
@@ -4166,14 +4778,16 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
                pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionBitstreamsBaseOffsets[slice_idx] += static_cast<uint64_t>(nal.buffer.size());
 
          // D3D12_VIDEO_ENCODER_SUBREGION_COMPRESSED_BITSTREAM
+         // 大小与偏移数组交给编码器的是 DEFAULT 目标；上面的 pspSubregion* 主机资源
+         // 只作该片复制列表的目标，由 get_slice_bitstream_data 在该片的读回完成栅栏之后映射
          bitstreamArgs.SubregionOutputBuffers =
          {
             slicedEncodeBufferMode,
             num_slice_objects,
             pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].pSubregionBitstreamsBaseOffsets.data(),
             pD3D12Enc->m_pOutputBufferD3D12Resources.data(),
-            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionSizes.data(),
-            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionOffsets.data(),
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionSizesTargets.data(),
+            pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionOffsetsTargets.data(),
             pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFences.data(),
             pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].ppSubregionFenceValues.data()
          };
@@ -4274,7 +4888,7 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
 
       const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS1 outputMetadataCmd = {
          /*If offset were to change, has to be aligned to pD3D12Enc->m_currentEncodeCapabilities.m_ResourceRequirementsCaps.EncoderMetadataBufferAccessAlignment*/
-         { pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spBuffer.Get(), 0 },
+         { pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.Get(), 0 },
          // ID3D12Resource *pOutputQPMap;
          d12_gpu_stats_qp_map,
          // ID3D12Resource *pOutputSATDMap;
@@ -4417,7 +5031,7 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
 
       const D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS outputMetadataCmd = {
          /*If offset were to change, has to be aligned to pD3D12Enc->m_currentEncodeCapabilities.m_ResourceRequirementsCaps.EncoderMetadataBufferAccessAlignment*/
-         { pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spBuffer.Get(), 0 }
+         { pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.Get(), 0 }
       };
          
       pD3D12Enc->m_spResolveCommandList->ResolveEncoderOutputMetadata(&inputMetadataCmd, &outputMetadataCmd);
@@ -4454,6 +5068,68 @@ d3d12_video_encoder_encode_bitstream_impl(struct pipe_video_codec *codec,
       pD3D12Enc->m_spResolveCommandList->ResourceBarrier(_countof(rgRevertResolveMetadataStateTransitions),
                                                    rgRevertResolveMetadataStateTransitions);
    }
+
+   /* 编码已录制进编码列表、解析已录制进解析列表，现在录制码流与统计的读回复制。
+      整帧模式的复制落在通用复制列表上，flush 让它在解析完成栅栏之后执行；
+      切片模式每片记录到各自的复制列表，flush 让每片只等该片的编码栅栏，
+      执行完发出该片的读回完成栅栏。本帧的完成栅栏由复制队列在全部复制之后发出，
+      因此前端等到的 pAsyncFence 已覆盖最后一次读回。 */
+   {
+      auto &slot = pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot];
+      auto &pool_entry = pD3D12Enc->m_inflightResourcesPool[d3d12_video_encoder_pool_current_index(pD3D12Enc)];
+      const bool bSlicedReadbacks = (num_slice_objects > 1) && (slot.m_numSliceReadbacks == num_slice_objects);
+
+      if (bSlicedReadbacks) {
+         /* 单缓冲切片模式下同一份内部缓冲由各片共有，后一片的读回包含前面各片的字节，
+            因此每片都复制整份，不能跳过 */
+         for (uint32_t slice_idx = 0; slice_idx < num_slice_objects; slice_idx++)
+            d3d12_video_encoder_record_slice_readback(pD3D12Enc, current_metadata_slot, slice_idx,
+                                                     pool_entry.m_spSliceCopyCommandLists[slice_idx].Get());
+      } else if (slot.postEncodeHeadersNeeded) {
+         d3d12_video_encoder_record_slice_readback(pD3D12Enc, current_metadata_slot, 0,
+                                                   pD3D12Enc->m_spCopyCommandList.Get());
+      } else {
+         auto &shadows = pool_entry.m_spBitstreamShadowBuffers;
+         for (uint32_t slice_idx = 0; slice_idx < num_slice_objects;slice_idx++) {
+            if ((slice_idx > 0) && (shadows[slice_idx] == shadows[0]))
+               continue;   // 单缓冲切片模式共用第一份内部缓冲，只复制一次
+
+            d3d12_video_encoder_copy_bitstream_to_host_buffer(pD3D12Enc,
+                                                             pD3D12Enc->m_spCopyCommandList.Get(),
+                                                             shadows[slice_idx],
+                                                             &pD3D12Enc->m_pOutputBitstreamBuffers[slice_idx]->base.b);
+         }
+      }
+
+      /* 帧 PSNR 的复制落在通用复制列表上：它与解析元数据一样只在整帧完成点之前需要。
+         没有 CommandList4 的旧路径不产出帧 PSNR，因此没有可复制的目标。 */
+      if ((slot.m_spFramePsnrTarget != nullptr) && pD3D12Enc->m_spEncodeCommandList4 && pD3D12Enc->m_spResolveCommandList4 &&
+          (pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource != nullptr)) {
+         ID3D12Resource *pPsnrHost = d3d12_resource_resource(pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource);
+         uint64_t psnr_host_offset = 0u;
+         ID3D12Resource *pPsnrHostUnderlying = d3d12_resource_underlying(pD3D12Enc->m_currentEncodeConfig.m_GPUPSNRAllocationStatsResource, &psnr_host_offset);
+         uint64_t psnr_copy = std::min(GetDesc(slot.m_spFramePsnrTarget.Get()).Width, GetDesc(pPsnrHostUnderlying).Width);
+
+         d3d12_video_encoder_record_readback_copy(pD3D12Enc->m_spCopyCommandList.Get(),
+                                                 slot.m_spFramePsnrTarget.Get(), 0u,
+                                                 pPsnrHostUnderlying, psnr_host_offset, psnr_copy);
+
+         debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream_impl - Copying %" PRIu64
+                      " bytes of frame PSNR from DEFAULT target %p to host buffer %p for fenceValue: %" PRIu64 "\n",
+                      psnr_copy, slot.m_spFramePsnrTarget.Get(), pPsnrHost, pD3D12Enc->m_fenceValue);
+      }
+   }
+
+   /* 解析元数据同样先写内部 DEFAULT 目标，再由同一条复制列表读回到主机的
+      回读缓冲。解析列表与复制列表的先后由 flush 中的解析完成栅栏衔接，本帧的
+      完成栅栏由复制队列在两者之后发出，get_feedback 的栅栏等待与映射因此
+      都落在解析结果可读之后。 */
+   d3d12_video_encoder_copy_resolved_metadata_to_host_buffer(
+      pD3D12Enc,
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].m_spResolvedMetadataTarget.Get(),
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].spBuffer.Get(),
+      pD3D12Enc->m_spEncodedFrameMetadata[current_metadata_slot].bufferSize);
+
    debug_printf("[d3d12_video_encoder] d3d12_video_encoder_encode_bitstream finalized for fenceValue: %" PRIu64 "\n",
                  pD3D12Enc->m_fenceValue);
 }

@@ -4577,8 +4577,23 @@ zink_flush_resource(struct pipe_context *pctx,
          zink_resource_reference(&ctx->needs_present, res);
       }
       ctx->swapchain = res;
-   } else if (res->dmabuf)
-      res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
+   } else {
+      /* flush_resource 之后资源交给外部使用方（OpenCL 的 GL 共享经 st_interop 调这里，
+       * 随后建 GLsync）。挂在帧缓冲上、还没进批次的清除要在这里落进批次：PIPE_FLUSH_DEFERRED
+       * 不应用挂起的清除，批次里没有别的命令时 GLsync 取的是上一个批次的栅栏，外部
+       * 使用方等到它时清除还没做 */
+      unsigned clears_before = ctx->clears_enabled;
+      flush_pending_clears(ctx, res, 0, INT32_MAX);
+      if (clears_before != ctx->clears_enabled) {
+         static uint32_t logged;
+         if (p_atomic_inc_return(&logged) == 1)
+            mesa_logi("zink: flush_resource: res=%p %ux%u had pending framebuffer clears, "
+                      "applied before the external use (later cases are not logged)",
+                      (const void *)pres, pres->width0, pres->height0);
+      }
+      if (res->dmabuf)
+         res->queue = VK_QUEUE_FAMILY_FOREIGN_EXT;
+   }
 }
 
 static struct pipe_stream_output_target *

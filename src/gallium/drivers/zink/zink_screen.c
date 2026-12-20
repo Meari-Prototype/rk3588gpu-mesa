@@ -67,6 +67,15 @@ bool zink_tracing = false;
 
 #if DETECT_OS_WINDOWS
 #include <io.h>
+/* 盘上缓存的驱动标识取模块文件的最后写入时间（util/disk_cache_os.c 的
+ * disk_cache_get_function_identifier），失败时写一行 GetLastError 的取值。 */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #define VK_LIBNAME "vulkan-1.dll"
 #else
 #include <unistd.h>
@@ -294,6 +303,14 @@ get_video_mem(struct zink_screen *screen)
  * This disk cache also gets used by zink itself for storing its output from NIR
  * -> SPIRV translation.
  */
+#ifdef ENABLE_SHADER_CACHE
+#if DETECT_OS_WINDOWS
+/* 取不到模块标识的原因行只写第一次，之后只递增计数：每建一个屏都尝试一次，同一
+ * 原因重复写满日志没有用处。 */
+static unsigned identifier_failure_count;
+#endif
+#endif
+
 static bool
 disk_cache_init(struct zink_screen *screen)
 {
@@ -311,6 +328,29 @@ disk_cache_init(struct zink_screen *screen)
    unsigned build_id_len = build_id_length(note);
    assert(note && build_id_len <= BUILD_ID_EXPECTED_HASH_LENGTH);
    _mesa_blake3_update(&ctx, build_id_data(note), build_id_len);
+#elif DETECT_OS_WINDOWS
+   /* Windows 的 PE 文件没有 ELF build-id：计入 disk_cache_init 所在模块文件的最
+    * 后写入时间，换驱动包后旧条目不命中。disk_cache_get_function_identifier 用
+    * mesa_sha1 上下文，先求出摘要再计入 BLAKE3。取不到模块标识时不打开缓存，
+    * 着色器仍然编译。 */
+   struct mesa_sha1 identifier_ctx;
+   uint8_t identifier[SHA1_DIGEST_LENGTH];
+   unsigned long win_error = 0;
+
+   _mesa_sha1_init(&identifier_ctx);
+   if (!disk_cache_get_function_identifier(disk_cache_init, &identifier_ctx)) {
+      win_error = GetLastError();
+      if (identifier_failure_count++ == 0) {
+         mesa_logw("zink: disk cache not opened for screen %p: the last write "
+                   "time of the module that contains disk_cache_init is "
+                   "unavailable (GetLastError = %lu); shaders on this screen are "
+                   "not cached",
+                   (void *)screen, win_error);
+      }
+      return true;
+   }
+   _mesa_sha1_final(&identifier_ctx, identifier);
+   _mesa_blake3_update(&ctx, identifier, sizeof(identifier));
 #endif
 
    /* Hash in the Vulkan pipeline cache UUID to identify the combination of
@@ -760,6 +800,52 @@ zink_init_screen_caps(struct zink_screen *screen)
    caps->native_fence_fd =
       screen->instance_info->have_KHR_external_semaphore_capabilities &&
       screen->info.have_KHR_external_semaphore_fd;
+#ifdef _WIN32
+   /* D3D 的监视栅栏按 D3D12_FENCE_BIT 导入（D3D11 与 D3D12 的栅栏在内核里是
+    * 同一种对象，Vulkan 只有这一种句柄类型）。导入出来的信号量必须是时间线
+    * 信号量，同一句柄类型对二值信号量与时间线信号量的答案可以不同，因此查询时
+    * 把 VkSemaphoreTypeCreateInfo 挂在 VkPhysicalDeviceExternalSemaphoreInfo 上。
+    * 结果只写一行：入口按这项能力判定，写一行便于对照设备实际报的值。 */
+   {
+      const char *why = "the device has no VK_KHR_external_semaphore_win32";
+      VkExternalSemaphoreFeatureFlags features = 0;
+
+      caps->timeline_semaphore_import = false;
+      if (screen->info.have_KHR_external_semaphore_win32) {
+         if (!VKSCR(GetPhysicalDeviceExternalSemaphoreProperties)) {
+            why = "the instance has no vkGetPhysicalDeviceExternalSemaphoreProperties";
+         } else {
+            const VkSemaphoreTypeCreateInfo tci = {
+               VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+               NULL,
+               VK_SEMAPHORE_TYPE_TIMELINE,
+               0
+            };
+            const VkPhysicalDeviceExternalSemaphoreInfo esi = {
+               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO,
+               &tci,
+               VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE_BIT,
+            };
+            VkExternalSemaphoreProperties esp = {
+               VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES,
+               NULL,
+            };
+
+            VKSCR(GetPhysicalDeviceExternalSemaphoreProperties)(screen->pdev, &esi, &esp);
+            features = esp.externalSemaphoreFeatures;
+            if (features & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) {
+               caps->timeline_semaphore_import = true;
+               why = "importable";
+            } else {
+               why = "externalSemaphoreFeatures has no IMPORTABLE bit";
+            }
+         }
+      }
+      mesa_logi("zink: D3D fence import as timeline semaphore is %s: %s "
+                "(handle type D3D12_FENCE_BIT, externalSemaphoreFeatures 0x%x)",
+                caps->timeline_semaphore_import ? "on" : "off", why, features);
+   }
+#endif
    caps->resource_from_user_memory = screen->info.have_EXT_external_memory_host;
 
    caps->surface_reinterpret_blocks =
@@ -1520,10 +1606,45 @@ zink_set_damage_region(struct pipe_screen *pscreen, struct pipe_resource *pres, 
                      damage.height != res->base.b.height0;
 }
 
+#ifdef _WIN32
+#include "zink_export_win32.h"
+
+/* 屏销毁时汇总 GL 对象导出的计数（见 zink_resource.c 的 resource_get_handle）：
+ * 每种原因只有第一次写过日志，这一行给出全部次数。没有导出过、也没有拒绝过时
+ * 不写。有拒绝时按错误级别写，只有成功导出时按信息级别写 */
+static void
+log_win32_export_counts(const struct zink_screen *screen)
+{
+   char reasons[512] = "";
+   size_t len = 0;
+   unsigned rejected = 0;
+
+   for (unsigned i = 0; i < ZINK_W32X_REASON_COUNT; i++) {
+      unsigned n = screen->w32x_reject_count[i];
+      if (!n)
+         continue;
+      rejected += n;
+      int w = snprintf(reasons + len, sizeof(reasons) - len, " %s=%u",
+                       zink_w32x_reason_name((enum zink_w32x_reason)i), n);
+      if (w > 0)
+         len = MIN2(len + (size_t)w, sizeof(reasons) - 1);
+   }
+   if (!rejected && !screen->w32x_export_count)
+      return;
+   mesa_log(rejected ? MESA_LOG_ERROR : MESA_LOG_INFO, MESA_LOG_TAG,
+            "zink: win32 export summary: screen=%p exported=%u rejected=%u%s",
+            (const void *)screen, screen->w32x_export_count, rejected, reasons);
+}
+#endif
+
 static void
 zink_destroy_screen(struct pipe_screen *pscreen)
 {
    struct zink_screen *screen = zink_screen(pscreen);
+
+#ifdef _WIN32
+   log_win32_export_counts(screen);
+#endif
 
    if (!screen->device_lost && screen->queue) {
       // Multiple screens can share a queue, so we need to lock queue_lock even

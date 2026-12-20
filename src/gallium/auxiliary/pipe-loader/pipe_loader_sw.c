@@ -33,6 +33,7 @@
 
 #include "util/detect_os.h"
 #include "util/os_file.h"
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "sw/dri/dri_sw_winsys.h"
 #include "sw/kms-dri/kms_dri_sw_winsys.h"
@@ -333,18 +334,30 @@ pipe_loader_sw_release(struct pipe_loader_device **dev)
    pipe_loader_base_release(dev);
 }
 
+#if defined(HAVE_DRI) && defined(HAVE_ZINK)
+static const driOptionDescription zink_driconf[] = {
+      #include "gallium/drivers/zink/driinfo_zink.h"
+};
+#endif
+
 static const struct driOptionDescription *
 pipe_loader_sw_get_driconf(struct pipe_loader_device *dev, unsigned *count)
 {
+#if defined(HAVE_DRI) && defined(HAVE_ZINK)
+   /* 软件设备在 GALLIUM_DRIVER=zink 时由 sw_screen_create_vk 建 zink 屏幕（没有 DRM
+    * 设备的系统上 EGL surfaceless 平台走这条路径），zink 建屏时按名字查自己的配置项；
+    * 这里不登记，driQueryOptionb 就会断言，不带断言的构建则读到无效的槽位。只在取值
+    * 为 zink 时登记：这组定义里有 mesa_glthread_driver 的缺省值，不能带给别的软件驱动。 */
+   if (!strcmp(debug_get_option("GALLIUM_DRIVER", ""), "zink")) {
+      *count = ARRAY_SIZE(zink_driconf);
+      return zink_driconf;
+   }
+#endif
    *count = 0;
    return NULL;
 }
 
 #if defined(HAVE_DRI) && defined(HAVE_ZINK)
-static const driOptionDescription zink_driconf[] = {
-      #include "gallium/drivers/zink/driinfo_zink.h"
-};
-
 static const struct driOptionDescription *
 pipe_loader_vk_get_driconf(struct pipe_loader_device *dev, unsigned *count)
 {

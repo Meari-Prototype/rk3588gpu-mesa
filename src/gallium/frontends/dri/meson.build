@@ -32,7 +32,9 @@ if with_dri
   files_libdri += files('drisw.c')
 endif
 
-if with_dri2
+# dri_util.c、drisw.c 与 kopper.c 引用 dri2.c 里的函数；Linux 来宾档的 DRI 平台不是 drm
+# （没有 with_dri2），也要编它，其中用 libdrm 的部分由 HAVE_LIBDRM 守卫。
+if with_dri2 or with_panthor_linux_guest
   files_libdri += files('dri2.c')
 endif
 

@@ -22,6 +22,8 @@
  */
 
 #include <strmif.h>
+#include <string.h>
+#include <vector>
 #include "../hmft_entrypoints.h"
 #include <gtest/gtest.h>
 #include "hmft_test_helpers.h"
@@ -176,6 +178,44 @@ done:
    return hr;
 }
 
+HRESULT
+CreateD3D11Manager( IMFDXGIDeviceManager **ppMgr, ID3D11Device **ppDevice, ID3D11DeviceContext **ppContext )
+{
+   HRESULT hr = S_OK;
+   UINT resetToken = 0;
+   D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_11_0;
+   ComPtr<ID3D11Device> spDevice;
+   ComPtr<ID3D11DeviceContext> spContext;
+   ComPtr<ID3D11Multithread> spMultithread;
+
+   CHECKHR_GOTO( D3D11CreateDevice( nullptr,
+                                    D3D_DRIVER_TYPE_HARDWARE,
+                                    nullptr,
+                                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                    nullptr,
+                                    0,
+                                    D3D11_SDK_VERSION,
+                                    &spDevice,
+                                    &featureLevel,
+                                    &spContext ),
+                 done );
+
+   // MFT 在它自己的线程上向立即上下文排拷贝与 Signal。
+   CHECKHR_GOTO( spContext.As( &spMultithread ), done );
+   spMultithread->SetMultithreadProtected( TRUE );
+
+   CHECKHR_GOTO( MFCreateDXGIDeviceManager( &resetToken, ppMgr ), done );
+   CHECKHR_GOTO( ( *ppMgr )->ResetDevice( spDevice.Get(), resetToken ), done );
+
+   if( ppDevice )
+      *ppDevice = spDevice.Detach();
+   if( ppContext )
+      *ppContext = spContext.Detach();
+
+done:
+   return hr;
+}
+
 IMFMediaType *
 CreateVideoMT( ULONG32 Width, ULONG32 Height, DWORD fourCC, BOOL interlaced, ULONG32 frNum, ULONG32 frDenom, UINT32 bitRate )
 {
@@ -289,6 +329,137 @@ CFrameGenerator::GenerateSoftwareFrame( IMFSample **pFrame, bool *endOfStream )
 
    spInSample->SetSampleTime( ( m_uiFrameCount * 10000000i64 ) / m_uiNum );
    spInSample->SetSampleDuration( 10000000i64 / m_uiNum );
+   m_uiFrameCount++;
+
+   *pFrame = spInSample.Detach();
+done:
+   return hr;
+}
+
+HRESULT
+CFrameGenerator::GenerateGPUFrame( ID3D11Device *pDevice,
+                                   ID3D11DeviceContext *pContext,
+                                   IMFSample **pFrame,
+                                   bool *endOfStream )
+{
+   HRESULT hr = S_OK;
+   const uint32_t pitch = m_uiWidth;
+   const uint32_t lumaLength = pitch * m_uiHeight;
+   const uint32_t chromaLength = pitch * ( m_uiHeight / 2 );
+   const uint32_t inLength = lumaLength + chromaLength;
+   ComPtr<ID3D11Texture2D> spTexture;
+   ComPtr<IMFMediaBuffer> spInBuffer;
+   ComPtr<IMFSample> spInSample;
+   D3D11_TEXTURE2D_DESC desc = {};
+   std::vector<uint8_t> pattern;
+   uint32_t offsetX = m_uiOffsetX;
+   uint32_t offsetY = m_uiOffsetY;
+
+   const uint8_t yellowY = 210;
+   const uint8_t yellowU = 16;
+   const uint8_t yellowV = 146;
+
+   const uint8_t tealY = 93;
+   const uint8_t tealU = 146;
+   const uint8_t tealV = 71;
+
+   const uint32_t boxWidth = 40;
+   const uint32_t boxHeight = 80;
+
+   *endOfStream = false;
+   if( m_uiFrameCount >= m_maxFrameCount )
+   {
+      *endOfStream = true;
+      return hr;
+   }
+
+   desc.Width = m_uiWidth;
+   desc.Height = m_uiHeight;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.Format = DXGI_FORMAT_NV12;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+   CHECKHR_GOTO( pDevice->CreateTexture2D( &desc, nullptr, &spTexture ), done );
+
+   // 与 GenerateSoftwareFrame 同一图样：平黄底，每帧右移 8 像素的青色方块。
+   pattern.assign( inLength, 0 );
+   {
+      uint8_t *pNV12 = pattern.data();
+      memset( pNV12, yellowY, lumaLength );
+      pNV12 += lumaLength;
+      for( uint32_t i = 0; i < m_uiHeight / 2; i++ )
+      {
+         for( uint32_t j = 0; j < pitch; j += 2 )
+         {
+            pNV12[i * pitch + j] = yellowU;
+            pNV12[i * pitch + j + 1] = yellowV;
+         }
+      }
+
+      pNV12 = pattern.data() + offsetY * pitch + offsetX;
+      for( uint32_t i = 0; i < boxHeight; i++ )
+      {
+         memset( pNV12 + i * pitch, tealY, boxWidth );
+      }
+
+      pNV12 = pattern.data() + lumaLength + ( offsetY / 2 ) * pitch + offsetX;
+      for( uint32_t i = 0; i < boxHeight / 2; i++ )
+      {
+         for( uint32_t j = 0; j < boxWidth; j += 2 )
+         {
+            pNV12[i * pitch + j] = tealU;
+            pNV12[i * pitch + j + 1] = tealV;
+         }
+      }
+
+      m_uiOffsetX += 8;
+      if( m_uiOffsetX >= m_uiWidth - boxWidth )
+      {
+         m_uiOffsetX = 0;
+      }
+   }
+   // 经 STAGING 纹理上传，与录屏管线交出帧的做法相同，交出之前 Flush 让这一帧已在 GPU 上。
+   {
+      D3D11_TEXTURE2D_DESC stagingDesc = desc;
+      D3D11_MAPPED_SUBRESOURCE map = {};
+      ComPtr<ID3D11Texture2D> spStaging;
+
+      stagingDesc.Usage = D3D11_USAGE_STAGING;
+      stagingDesc.BindFlags = 0;
+      stagingDesc.MiscFlags = 0;
+      stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+      CHECKHR_GOTO( pDevice->CreateTexture2D( &stagingDesc, nullptr, &spStaging ), done );
+      CHECKHR_GOTO( pContext->Map( spStaging.Get(), 0, D3D11_MAP_WRITE, 0, &map ), done );
+      for( uint32_t row = 0; row < m_uiHeight; row++ )
+      {
+         memcpy( (uint8_t *) map.pData + row * map.RowPitch, pattern.data() + row * pitch, pitch );
+      }
+      // D3D11 映射 NV12 时色度平面紧跟亮度各行，起点是 RowPitch * Height。
+      for( uint32_t row = 0; row < m_uiHeight / 2; row++ )
+      {
+         memcpy( (uint8_t *) map.pData + map.RowPitch * ( m_uiHeight + row ),
+                 pattern.data() + lumaLength + row * pitch,
+                 pitch );
+      }
+      pContext->Unmap( spStaging.Get(), 0 );
+      pContext->CopyResource( spTexture.Get(), spStaging.Get() );
+      pContext->Flush();
+   }
+
+   CHECKHR_GOTO( MFCreateDXGISurfaceBuffer( __uuidof( ID3D11Texture2D ), spTexture.Get(), 0, FALSE, &spInBuffer ), done );
+   {
+      ComPtr<IMF2DBuffer> sp2DBuffer;
+      DWORD contiguousLength = 0;
+      CHECKHR_GOTO( spInBuffer.As( &sp2DBuffer ), done );
+      CHECKHR_GOTO( sp2DBuffer->GetContiguousLength( &contiguousLength ), done );
+      CHECKHR_GOTO( spInBuffer->SetCurrentLength( contiguousLength ), done );
+   }
+   CHECKHR_GOTO( MFCreateSample( &spInSample ), done );
+   CHECKHR_GOTO( spInSample->AddBuffer( spInBuffer.Get() ), done );
+   CHECKHR_GOTO( spInSample->SetSampleTime( ( m_uiFrameCount * 10000000i64 ) / m_uiNum ), done );
+   CHECKHR_GOTO( spInSample->SetSampleDuration( 10000000i64 / m_uiNum ), done );
    m_uiFrameCount++;
 
    *pFrame = spInSample.Detach();

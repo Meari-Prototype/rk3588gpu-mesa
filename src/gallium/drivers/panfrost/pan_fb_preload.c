@@ -60,6 +60,20 @@ enum pan_preload_resource_table {
    PAN_BLIT_NUM_RESOURCE_TABLES
 };
 
+#ifdef _WIN32
+/* MS ABI（MSVC 与 clang-cl）下枚举是 int，枚举位域按有符号处理：nir_type_float32
+ * （160）从 8 位字段读回是 -96，4 位的 loc 中 FRAG_RESULT_DATA4 及以上读回为负数。
+ * 该 ABI 在声明类型的大小变化（bool）时另起一个存储单元，会在这些按原始字节求哈希
+ * 的键里留下填充。全部用 unsigned 位域时，布局与 GCC/Clang 的 SysV ABI 相同，是单个
+ * 32 位单元，也没有符号扩展。下面的 rsd 键按同一规则写。 */
+struct pan_preload_surface {
+   unsigned loc     : 4; /* gl_frag_result */
+   unsigned type    : 8; /* nir_alu_type */
+   unsigned dim     : 3; /* enum mali_texture_dimension */
+   unsigned array   : 1;
+   unsigned samples : 5;
+};
+#else
 struct pan_preload_surface {
    gl_frag_result loc              : 4;
    nir_alu_type type               : 8;
@@ -67,6 +81,7 @@ struct pan_preload_surface {
    bool array                      : 1;
    unsigned samples                : 5;
 };
+#endif
 
 struct pan_preload_shader_key {
    struct pan_preload_surface surfaces[8];
@@ -83,10 +98,17 @@ struct pan_preload_shader_data {
 struct pan_preload_rsd_key {
    struct {
       enum pipe_format format;
+#ifdef _WIN32
+      unsigned type    : 8; /* nir_alu_type */
+      unsigned samples : 5;
+      unsigned dim     : 3; /* enum mali_texture_dimension */
+      unsigned array   : 1;
+#else
       nir_alu_type type               : 8;
       unsigned samples                : 5;
       enum mali_texture_dimension dim : 3;
       bool array                      : 1;
+#endif
    } rts[8], z, s;
 };
 
@@ -314,7 +336,7 @@ pan_preload_get_blend_shaders(struct pan_fb_preload_cache *cache,
             },
       };
 
-      pthread_mutex_lock(&cache->blend_shader_cache->lock);
+      simple_mtx_lock(&cache->blend_shader_cache->lock);
       struct pan_blend_shader *b = GENX(pan_blend_get_shader_locked)(
          cache->blend_shader_cache, &blend_state,
          preload_shader->blend_types[i], nir_type_float32, /* unused */
@@ -322,7 +344,7 @@ pan_preload_get_blend_shaders(struct pan_fb_preload_cache *cache,
 
       assert(b->work_reg_count <= 4);
       blend_shaders[i] = b->address;
-      pthread_mutex_unlock(&cache->blend_shader_cache->lock);
+      simple_mtx_unlock(&cache->blend_shader_cache->lock);
    }
 }
 #endif
@@ -375,7 +397,7 @@ static const struct pan_preload_shader_data *
 pan_preload_get_shader(struct pan_fb_preload_cache *cache,
                        const struct pan_preload_shader_key *key)
 {
-   pthread_mutex_lock(&cache->shaders.lock);
+   simple_mtx_lock(&cache->shaders.lock);
    struct hash_entry *he =
       _mesa_hash_table_search(cache->shaders.preload, key);
    struct pan_preload_shader_data *shader = he ? he->data : NULL;
@@ -482,12 +504,38 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
       tex->is_array = key->surfaces[i].array;
       tex->sampler_dim = sampler_dim;
 
+      /* 分层渲染：多层的附件按硬件给的层号取该层。层号是帧缓冲描述符的
+       * frame_argument（pan_emit_fbd 按层号填，编译器从 r62 读），数组坐标相对
+       * 视图的起始层。层数为 1 时 array 为假，坐标仍取插值输入，保持不变。
+       * 整数取像素（txf_ms）用整数坐标；浮点取样（txl）用浮点坐标。 */
+      nir_def *coords;
+      unsigned coords_count;
+
+      if (key->surfaces[i].array) {
+         unsigned dim = key->surfaces[i].dim ?: 3;
+         nir_def *layer = nir_load_layer_id(&b);
+         nir_def *comps[4];
+
+         assert(dim <= 3);
+         for (unsigned c = 0; c < dim; c++) {
+            nir_def *comp = nir_channel(&b, coord, c);
+
+            comps[c] = ms ? nir_f2i32(&b, comp) : comp;
+         }
+         comps[dim] = ms ? layer : nir_i2f32(&b, layer);
+
+         coords = nir_vec(&b, comps, dim + 1);
+         coords_count = dim + 1;
+      } else {
+         coords = ms ? nir_f2i32(&b, coord) : coord;
+         coords_count = coord_comps;
+      }
+
       if (ms) {
          tex->op = nir_texop_txf_ms;
 
-         tex->src[0] =
-            nir_tex_src_for_ssa(nir_tex_src_coord, nir_f2i32(&b, coord));
-         tex->coord_components = coord_comps;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coords);
+         tex->coord_components = coords_count;
 
          tex->src[1] =
             nir_tex_src_for_ssa(nir_tex_src_ms_index, nir_load_sample_id(&b));
@@ -496,8 +544,8 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
       } else {
          tex->op = nir_texop_txl;
 
-         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
-         tex->coord_components = coord_comps;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coords);
+         tex->coord_components = coords_count;
       }
 
       nir_def_init(&tex->instr, &tex->def, 4, 32);
@@ -568,7 +616,7 @@ pan_preload_get_shader(struct pan_fb_preload_cache *cache,
    _mesa_hash_table_insert(cache->shaders.preload, &shader->key, shader);
 
 out:
-   pthread_mutex_unlock(&cache->shaders.lock);
+   simple_mtx_unlock(&cache->shaders.lock);
    return shader;
 }
 
@@ -651,7 +699,7 @@ pan_preload_get_rsd(struct pan_fb_preload_cache *cache,
       rsd_key.rts[i].array = preload_key.surfaces[i].array;
    }
 
-   pthread_mutex_lock(&cache->rsds.lock);
+   simple_mtx_lock(&cache->rsds.lock);
    struct hash_entry *he =
       _mesa_hash_table_search(cache->rsds.rsds, &rsd_key);
    struct pan_preload_rsd_data *rsd = he ? he->data : NULL;
@@ -690,7 +738,7 @@ pan_preload_get_rsd(struct pan_fb_preload_cache *cache,
    _mesa_hash_table_insert(cache->rsds.rsds, &rsd->key, rsd);
 
 out:
-   pthread_mutex_unlock(&cache->rsds.lock);
+   simple_mtx_unlock(&cache->rsds.lock);
    return rsd->address;
 }
 #endif
@@ -928,6 +976,10 @@ pan_preload_emit_textures(struct pan_pool *pool, const struct pan_fb_info *fb,
          GENX(pan_texture_estimate_payload_size)(views[i]);
       struct pan_ptr surfaces = pan_pool_alloc_aligned(pool, payload_size, 64);
 
+      /* 与上面的描述符数组同一口径：池分配失败（显存不足）时不写，返回 0 */
+      if (!surfaces.cpu)
+         return 0;
+
       GENX(pan_sampled_texture_emit)(views[i], texture, &surfaces);
    }
 
@@ -1078,6 +1130,12 @@ pan_preload_emit_dcd(struct pan_fb_preload_cache *cache, struct pan_pool *pool,
     * resource table as a whole must be 64-byte aligned.
     */
    T = pan_pool_alloc_aligned(pool, nr_tables * pan_size(RESOURCE), 64);
+
+   /* 与下面的着色器程序、混合描述符同一口径 */
+   if (!T.cpu) {
+      mesa_loge("pan_pool_alloc_aligned failed");
+      return;
+   }
    memset(T.cpu, 0, nr_tables * pan_size(RESOURCE));
 
    pan_make_resource_table(T, PAN_BLIT_TABLE_TEXTURE, textures, tex_count);
@@ -1401,12 +1459,12 @@ GENX(pan_fb_preload_cache_init)(
    cache->gpu_variant = gpu_variant;
    cache->shaders.preload = pan_preload_shader_key_table_create(NULL);
    cache->shaders.pool = bin_pool;
-   pthread_mutex_init(&cache->shaders.lock, NULL);
+   simple_mtx_init(&cache->shaders.lock, mtx_plain);
    pan_preload_prefill_preload_shader_cache(cache);
 
    cache->rsds.pool = desc_pool;
    cache->rsds.rsds = pan_preload_rsd_key_table_create(NULL);
-   pthread_mutex_init(&cache->rsds.lock, NULL);
+   simple_mtx_init(&cache->rsds.lock, mtx_plain);
    cache->blend_shader_cache = blend_shader_cache;
 }
 
@@ -1414,7 +1472,7 @@ void
 GENX(pan_fb_preload_cache_cleanup)(struct pan_fb_preload_cache *cache)
 {
    _mesa_hash_table_destroy(cache->shaders.preload, NULL);
-   pthread_mutex_destroy(&cache->shaders.lock);
+   simple_mtx_destroy(&cache->shaders.lock);
    _mesa_hash_table_destroy(cache->rsds.rsds, NULL);
-   pthread_mutex_destroy(&cache->rsds.lock);
+   simple_mtx_destroy(&cache->rsds.lock);
 }

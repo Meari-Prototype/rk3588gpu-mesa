@@ -7,6 +7,7 @@
 #define __PAN_FB_PRELOAD_H
 
 #include "util/format/u_format.h"
+#include "util/simple_mtx.h"
 #include "pan_desc.h"
 #include "pan_pool.h"
 #include "pan_util.h"
@@ -22,12 +23,12 @@ struct pan_fb_preload_cache {
    struct {
       struct pan_pool *pool;
       struct hash_table *preload;
-      pthread_mutex_t lock;
+      simple_mtx_t lock;
    } shaders;
    struct {
       struct pan_pool *pool;
       struct hash_table *rsds;
-      pthread_mutex_t lock;
+      simple_mtx_t lock;
    } rsds;
    struct pan_blend_shader_cache *blend_shader_cache;
 };

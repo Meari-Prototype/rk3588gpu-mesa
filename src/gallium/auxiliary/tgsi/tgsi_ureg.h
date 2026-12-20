@@ -24,7 +24,8 @@
  * SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
  * 
  **************************************************************************/
-
+/* 本文件的 ureg_set_any_inout_decl_range 原型移植自 virtio-win-mesa 的
+ * tgsi_ureg.h。 */
 #ifndef TGSI_UREG_H
 #define TGSI_UREG_H
 
@@ -115,6 +116,18 @@ ureg_create_shader( struct ureg_program *,
 
 void
 ureg_set_next_shader_processor(struct ureg_program *ureg, unsigned processor);
+
+/* 移植自 virtio-win-mesa 的 tgsi_ureg.h。 */
+void
+ureg_set_any_inout_decl_range(struct ureg_program *ureg, bool enable);
+
+/* rk3588gpu-win：构造中途超出容量（立即数、输入输出与系统值的个数）或令牌缓冲
+ * 分配失败时，ureg 改用内部的错误令牌，这之后的输出都作废。在 ureg_finalize、
+ * ureg_get_tokens 之前查询：为真时不要再取令牌（ureg_get_tokens 仍会返回指向
+ * 静态错误令牌的指针，不能交给 ureg_free_tokens）。
+ */
+bool
+ureg_has_error(const struct ureg_program *ureg);
 
 /* Alternately, return the built token stream and hand ownership of
  * that memory to the caller:

@@ -142,8 +142,14 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
        * region at the end of the buffer while keeping alignment. */
       offset = ROUND_DOWN_TO(aligned - sz, alignment);
 
+#ifdef _WIN32
+      /* rk3588gpu-win：Windows 没有 mprotect，Lock2 映射能否 VirtualProtect
+       * 未核；调试路径不设保护页，只留 0xbb 填充与贴尾放置 */
+      mesa_logw_once("PAN_DBG_OVERFLOW: no guard page on Windows");
+#else
       if (mprotect(bo->ptr.cpu + aligned, PAN_GUARD_SIZE, PROT_NONE) == -1)
          mesa_loge("mprotect failed: %s", strerror(errno));
+#endif
 
       pool->transient_bo = NULL;
    }
@@ -168,9 +174,15 @@ panfrost_pool_alloc_aligned(struct panfrost_pool *pool, size_t sz,
 
    struct panfrost_device *dev = bo->dev;
 
-   /* The first 32MB are reserved, so pick a dumb address from there. */
+   /* The first 32MB are reserved, so pick a dumb address from there.
+    * Windows 的 CRT 没有 random()；这个只供调试的故障注入开关用 rand() 即可。
+    */
    if (dev->fault_injection_rate &&
+#ifdef _WIN32
+       !(rand() % dev->fault_injection_rate)) {
+#else
        !(random() % dev->fault_injection_rate)) {
+#endif
       ret.gpu =
          0x1a7af00ull & ~((uint64_t)util_next_power_of_two(alignment) - 1);
    }
