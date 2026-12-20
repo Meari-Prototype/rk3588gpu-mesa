@@ -61,14 +61,14 @@ struct va_src_info {
    bool halfswizzle  : 1;
    bool widen        : 1;
    bool combine      : 1;
-   enum va_size size : 2;
+   BI_BF(enum va_size) size : 2; /* rk3588gpu-win：BI_BF 见 bifrost.h（MSVC ABI 下 VA_SIZE_32/64 会变负） */
 } __attribute__((packed));
 
 struct va_opcode_info {
    uint64_t exact;
    struct va_src_info srcs[4];
    uint8_t type_size         : 8;
-   enum va_unit unit         : 3;
+   BI_BF(enum va_unit) unit  : 3; /* rk3588gpu-win：同上，VA_UNIT_LS..NONE */
    unsigned nr_srcs          : 3;
    unsigned nr_staging_srcs  : 2;
    unsigned nr_staging_dests : 2;

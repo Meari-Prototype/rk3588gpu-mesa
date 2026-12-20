@@ -45,6 +45,7 @@
                               AFBC_FORMAT_MOD_SPARSE),                         \
                                                                                \
       DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,                            \
+      DRM_FORMAT_MOD_ARM_INTERLEAVED_64K,                                      \
       DRM_FORMAT_MOD_LINEAR,                                                   \
                                                                                \
       DRM_FORMAT_MOD_ARM_AFRC(                                                 \
@@ -101,6 +102,10 @@ pan_format_get_plane_blocksize(enum pipe_format format, unsigned plane_idx)
    case PIPE_FORMAT_R10_G10B10_420_UNORM:
    case PIPE_FORMAT_R10_G10B10_422_UNORM:
       return plane_idx ? 10 : 5;
+   /* 10 位两平面视频格式：平面 0 是每像素 2 字节的 X6R10_UNORM，平面 1 是每像素
+    * 4 字节的 X6R10X6G10_UNORM。 */
+   case PIPE_FORMAT_X6G10_X6B10X6R10_420_UNORM:
+      return plane_idx ? 4 : 2;
    case PIPE_FORMAT_R8_G8_B8_420_UNORM:
    case PIPE_FORMAT_R8_B8_G8_420_UNORM:
       return 1;
@@ -188,6 +193,11 @@ pan_blendable_format_table(unsigned arch)
 }
 
 #define pan_pipe_format_v4 pan_pipe_format_v5
+/* rk3588gpu-win：MSVC ABI 下 C++ 会给全局变量名加修饰（Itanium ABI 不会），C++ 单元测试（panfrost_tests）按 C++ 名字找就链接
+ * 不上；声明成 extern "C"。 */
+#ifdef __cplusplus
+extern "C" {
+#endif
 extern const struct pan_format pan_pipe_format_v5[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v6[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v7[PIPE_FORMAT_COUNT];
@@ -195,6 +205,9 @@ extern const struct pan_format pan_pipe_format_v9[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v10[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v12[PIPE_FORMAT_COUNT];
 extern const struct pan_format pan_pipe_format_v13[PIPE_FORMAT_COUNT];
+#ifdef __cplusplus
+}
+#endif
 
 static inline const struct pan_format *
 pan_format_table(unsigned arch)

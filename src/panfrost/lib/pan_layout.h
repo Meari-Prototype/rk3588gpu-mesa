@@ -137,6 +137,14 @@ struct pan_image_layout_constraints {
    /* Row pitch in bytes. Non-zero if layout is explicit. */
    uint32_t wsi_row_pitch_B;
 
+   /* Array (layer) pitch in bytes. Non-zero if the layer stride is explicit:
+    * the caller fixes where each array layer starts instead of letting the
+    * natural layout decide. pan_image_layout_init() honors this value only when
+    * the layout is already explicit (wsi_row_pitch_B != 0), and rejects it if it
+    * does not cover a natural layer or is not aligned to a slice boundary.
+    */
+   uint64_t wsi_array_stride_B;
+
    union {
       struct {
          /* Minimal alignment for a row of ordered blocks. Used to implement sparse
@@ -252,6 +260,22 @@ pan_u_interleaved_tile_size_el(enum pipe_format format)
          .width = 16 / util_format_get_blockwidth(format),
          .height = 16 / util_format_get_blockheight(format),
       };
+   }
+}
+
+/* 64 KiB 交错布局一块的宽高（纹素块），只按块字节数取，压缩与否不影响。块字节数
+ * 不是 1、2、4、8、16 时回 0 尺寸（上游此处是 UNREACHABLE），由调用方据此拒绝。 */
+static inline struct pan_image_block_size
+pan_interleaved_64k_tile_size_el(enum pipe_format format)
+{
+   switch (util_format_get_blocksize(format)) {
+   case 1: return (struct pan_image_block_size){256, 256};
+   case 2: return (struct pan_image_block_size){256, 128};
+   case 4: return (struct pan_image_block_size){128, 128};
+   case 8: return (struct pan_image_block_size){128, 64};
+   case 16: return (struct pan_image_block_size){64, 64};
+   default:
+      return (struct pan_image_block_size){0, 0};
    }
 }
 

@@ -14,8 +14,20 @@
  * 64-bit sources into a collect, ensuring the register constraints will be
  * respected by RA. This could be optimized, but this is deferred for now.
  */
+
+/*
+ * 写出这个 SSA 值的指令。表只有 count 项，按进入本趟时的 ssa_alloc 分配；本趟
+ * 插入的 COLLECT 与 SPLIT 写出的临时值编号不小于 count，不在表里，返回 NULL。
+ */
+static bi_instr *
+split_producer(bi_instr **lut, unsigned count, bi_index idx)
+{
+   return idx.value < count ? lut[idx.value] : NULL;
+}
+
 static void
-lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
+lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr **lut,
+                unsigned count)
 {
    /* Skip sources that are already split properly */
    bi_index offset_fau = I->src[s];
@@ -30,9 +42,10 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
    bi_index* src_a = &I->src[s];
    bi_index* src_b = &I->src[s + 1];
    if (bi_is_ssa(*src_a) && bi_is_ssa(*src_b)) {
-      bi_instr* src_ins_a = lut[src_a->value];
-      bi_instr* src_ins_b = lut[src_b->value];
-      if (src_ins_a->op == BI_OPCODE_SPLIT_I32 && src_ins_a == src_ins_b)
+      bi_instr *src_ins_a = split_producer(lut, count, *src_a);
+      bi_instr *src_ins_b = split_producer(lut, count, *src_b);
+      if (src_ins_a != NULL && src_ins_a->op == BI_OPCODE_SPLIT_I32 &&
+          src_ins_a == src_ins_b)
          return;
    }
 
@@ -60,10 +73,19 @@ va_lower_split_64bit(bi_context *ctx)
    if (!lut)
       return;
 
-   /* Record producers */
+   /* Record producers
+    *
+    * 表按 SSA 值编号取下标，只记 SSA 目的（类型为 BI_INDEX_NORMAL）。分配寄存器
+    * 时 SSA 预溢出之后还要再运行一遍本趟，这时溢出进线程栈的 phi 的目的是线程栈
+    * 里的字（bi_index_as_mem：类型为 BI_INDEX_FAU、memory 为真、value 是线程
+    * 栈里的字节偏移），不是 SSA 值。按字节偏移记表时，偏移不小于 count 就写到
+    * 表外，踩坏紧挨着的堆块；偏移小于 count 时又把别的值的写出指令盖成这个 phi。
+    * 空目的的编号是 0，同样不记。
+    */
    bi_foreach_block(ctx, block) {
       bi_foreach_instr_in_block(block, I) {
-         bi_foreach_dest(I, d) {
+         bi_foreach_ssa_dest(I, d) {
+            assert(I->dest[d].value < count);
             lut[I->dest[d].value] = I;
          }
       }
@@ -77,7 +99,7 @@ va_lower_split_64bit(bi_context *ctx)
          struct va_src_info info = va_src_info(I->op, s);
 
          if (info.size == VA_SIZE_64)
-            lower_split_src(ctx, I, s, lut);
+            lower_split_src(ctx, I, s, lut, count);
       }
    }
 

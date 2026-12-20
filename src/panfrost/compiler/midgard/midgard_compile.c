@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-#include <err.h>
+#ifndef _WIN32
+#include <err.h> /* rk3588gpu-win：BSD 头，Windows 没有；本文件也没用到 err()/warn() */
+#endif
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -368,8 +370,10 @@ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
     */
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
-   if (nir->info.stage == MESA_SHADER_VERTEX)
+   if (nir->info.stage == MESA_SHADER_VERTEX) {
+      pan_nir_lower_vertex_id_zero_base(nir);
       NIR_PASS(_, nir, pan_nir_lower_vertex_id);
+   }
 
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);

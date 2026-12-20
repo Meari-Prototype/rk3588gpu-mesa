@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <inttypes.h>
+
 #include "pan_layout.h"
 #include "util/log.h"
 #include "util/macros.h"
@@ -81,14 +83,19 @@ pan_image_layout_init(
       layout_constraints = *explicit_layout_constraints;
 
    const bool use_explicit_layout = layout_constraints.wsi_row_pitch_B != 0;
+   const bool use_explicit_array_stride =
+      use_explicit_layout && layout_constraints.wsi_array_stride_B != 0;
 
    /* Explicit stride only work with non-mipmap, non-array, single-sample
-    * 2D image without CRC.
+    * 2D image without CRC. An explicit array stride (wsi_array_stride_B) lifts
+    * the single-array restriction so that multi-layer arrays can be imported at
+    * a caller-chosen layer pitch; the rest of the constraints still hold.
     */
    if (use_explicit_layout &&
        (props->extent_px.depth > 1 || props->nr_samples > 1 ||
-        props->array_size > 1 || props->dim != MALI_TEXTURE_DIMENSION_2D ||
-        props->nr_slices > 1 || props->crc))
+        props->dim != MALI_TEXTURE_DIMENSION_2D ||
+        props->nr_slices > 1 || props->crc ||
+        (props->array_size > 1 && !use_explicit_array_stride)))
       return false;
 
    if (plane_idx >= util_format_get_num_planes(props->format))
@@ -144,12 +151,50 @@ pan_image_layout_init(
 
    if (layout_constraints.array_align_B) {
       layout->array_stride_B =
-         ALIGN_POT(layout->array_stride_B, layout_constraints.array_align_B);
+         ALIGN_POT(layout->array_stride_B,
+                   (uint64_t)layout_constraints.array_align_B);
+   }
+
+   /* 调用方给了显式层距时按它落位：每层起点由显式层距决定，不再用自然层距。
+    * 核显式层距不小于自然层大小（否则相邻层重叠）且落在层起点对齐上（否则第 1
+    * 层之后的层起点未对齐），不满足按不可信输入拒绝。自然层大小即上面按 64 B
+    * 取整、再按 array_align 取整的 array_stride_B。 */
+   if (use_explicit_array_stride) {
+      const uint32_t slice_align_B = pan_image_slice_align(props->modifier);
+
+      if (layout_constraints.wsi_array_stride_B < layout->array_stride_B ||
+          layout_constraints.wsi_array_stride_B % slice_align_B)
+         return false;
+
+      layout->array_stride_B = layout_constraints.wsi_array_stride_B;
    }
 
    if (use_explicit_layout) {
-      layout->data_size_B =
+      /* 显式布局按调用方的偏移与行距落位。单层时总大小就是一层的自然字节数，与
+       * 旧口径逐字节相同；多层把每层按（可能显式的）层距首尾相接，最后一层取到它
+       * 自己的自然大小，不含尾部填充。 */
+      uint64_t layer_bytes_B =
          layout_constraints.offset_B - explicit_layout_constraints->offset_B;
+
+      /* 显式层距来自调用方，没有上界。层数为 0、或"层数 - 1"乘层距再加一层的
+       * 自然大小超出 64 位时，总大小会回绕成小值并通过调用方的 BO 大小核对，
+       * 按不可信输入拒绝。 */
+      if (props->array_size == 0 ||
+          (props->array_size > 1 &&
+           layout->array_stride_B >
+              (UINT64_MAX - layer_bytes_B) / (props->array_size - 1))) {
+         mesa_loge("explicit layout refused (object=image field=%s "
+                   "array_size=%u array_stride_B=0x%" PRIx64
+                   " layer_bytes_B=0x%" PRIx64 "): the total size does not "
+                   "fit in 64 bits",
+                   props->array_size == 0 ? "array_size" : "wsi_array_stride_B",
+                   props->array_size, layout->array_stride_B, layer_bytes_B);
+         return false;
+      }
+
+      layout->data_size_B =
+         (uint64_t)(props->array_size - 1) * layout->array_stride_B +
+         layer_bytes_B;
    } else {
       /* Native images start from offset 0, and the planar plane offset has
        * been at least 4K page aligned below. So the base level slice offset

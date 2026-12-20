@@ -100,12 +100,77 @@ struct pan_ubo_push {
 unsigned pan_lookup_pushed_ubo(struct pan_ubo_push *push, unsigned ubo,
                                unsigned offs);
 
+/*
+ * 寄存器溢出的细分统计（Bifrost 与 Valhall 的编译器填写，Midgard 全为 0）。
+ * 字段都是 uint32_t，写成一张表：结构体、statsfull 的那一行、重放工具的 CSV 列
+ * 与单测的逐项比较都从这张表生成，加一项只改这里。
+ *
+ * 寄存器不够时编译器把值存进线程栈（存）、用到时再读回（取）。存与取有两个来源：
+ * 分配之前在 SSA 形式上做的预溢出，与分配失败后一轮溢出一个值的逐次溢出。
+ * "循环深度"是存或取所在的块被几层循环包着。
+ *
+ *   demand              预溢出之前估出的寄存器需求；关掉预溢出时不估，为 0
+ *   ssa_spills、ssa_fills    预溢出插入、留在生成的代码里的存、取
+ *   remats              预溢出里不取回、改为到场重算的次数（不访问线程栈）
+ *   lcra_spills、lcra_fills  逐次溢出插入的存、取
+ *   lcra_rounds         逐次溢出的轮数，每轮溢出一个值
+ *   ra32_ok             只用 32 个寄存器的那次试分配是否成功（1 或 0）
+ *   spills_d0、_d1、_d2  存按循环深度 0、1、2 及以上分三档
+ *   fills_d0、_d1、_d2   取按同样三档
+ *   dead_fills          预溢出插入的取里，取回的值没有人用、出 SSA 之后被当作
+ *                       死代码删掉的条数；它们计入编译统计的填充次数，但不在
+ *                       生成的代码里，也不计入溢出代价
+ *   phi_stores、phi_loads   预溢出把 phi 放进线程栈后，为 phi 插入的存、取；
+ *                       它们不计入编译统计的溢出与填充次数，但计入溢出代价
+ *   cost_ssa、cost_lcra、cost_phi  溢出代价里上述三类各占多少
+ *   cost_tls            溢出代价里着色器自身的线程栈访存（不是溢出）占多少
+ *   lcra_refills        逐次溢出的取里，同一个块中前面已经取过同一个值、其间
+ *                       没有再写它的次数（这些取可以复用前一次取回的值）
+ *   loop_entry_spilled  预溢出在循环头入口处，循环里用到却没能留在寄存器里的
+ *                       值的个数，各循环相加
+ *   passes              调度与寄存器分配按几种做法编了几遍：缺省一遍没有走进
+ *                       逐次溢出时为 1，走进了时是做法的种数（含中途放弃的）
+ *   chosen_config       留下的是第几种做法，0 是缺省，下标见 bifrost_compile.c
+ *                       bi_alloc_configs
+ *   default_cost        按缺省的做法编的那一遍的溢出代价。留下的就是这一遍时
+ *                       等于溢出代价；留下别的一遍时，那一遍线程数更多，或线程
+ *                       数相同（都是 1）而溢出代价不高于 default_cost。代价超过
+ *                       UINT32_MAX 时记 UINT32_MAX
+ *
+ * 恒等式：
+ *   ssa_spills + lcra_spills = spills_d0 + spills_d1 + spills_d2 = 编译统计的
+ *   溢出次数；
+ *   ssa_fills + lcra_fills + dead_fills = fills_d0 + fills_d1 + fills_d2 +
+ *   dead_fills = 编译统计的填充次数；
+ *   cost_ssa + cost_lcra + cost_phi + cost_tls = 溢出代价。
+ */
+#define PAN_SPILL_STATS_FIELDS(X)                                              \
+   X(demand) X(ssa_spills) X(ssa_fills) X(remats) X(lcra_spills)               \
+   X(lcra_fills) X(lcra_rounds) X(ra32_ok) X(spills_d0) X(spills_d1)           \
+   X(spills_d2) X(fills_d0) X(fills_d1) X(fills_d2) X(dead_fills)              \
+   X(phi_stores) X(phi_loads) X(cost_ssa) X(cost_lcra) X(cost_phi)             \
+   X(cost_tls) X(lcra_refills) X(loop_entry_spilled) X(passes)                 \
+   X(chosen_config) X(default_cost)
+
+struct pan_spill_stats {
+#define X(field) uint32_t field;
+   PAN_SPILL_STATS_FIELDS(X)
+#undef X
+};
+
 struct pan_compile_inputs {
    unsigned gpu_id;
    uint32_t gpu_variant;
    bool is_blend, is_blit;
    bool no_idvs;
    uint32_t view_mask;
+
+   /* rk3588gpu-win：强制采样数大于 1 且绑了颜色渲染目标。为真时
+    * pan_nir_lower_fs_outputs 在算出写渲染目标用的覆盖掩码之后、ATEST 之前，
+    * 把它改成"非零则全 1"：帧缓冲描述符这时 sample_count 为 1、sample_pattern
+    * 为 N 采样图样，单采样目标只在覆盖掩码的第 0 号采样位被置上时写入（由开发板
+    * 实测推断）。着色器自己写覆盖（oMask）时不做，保留客户端的语义。 */
+   bool widen_fs_coverage;
 
    nir_variable_mode robust2_modes;
    /* Whether or not descriptor accesses should add additional robustness
@@ -140,6 +205,16 @@ struct pan_compile_inputs {
          bool use_ld_var_buf;
       } valhall;
    };
+
+   /* 溢出细分统计的输出缓冲，可以为 NULL（驱动不取）。不为 NULL 时指向两项：
+    * [0] 与 pan_shader_info 的 stats 对应，[1] 与 stats_idvs_varying 对应；
+    * pan_shader_compile 先把两项清零再填。
+    *
+    * 不放进 pan_shader_info：预编译内核按 pan_shader_info 当时的布局整块写在
+    * 产物文件里（bifrost_compile.h 的 struct bifrost_precompiled_kernel_info），
+    * 构建可以用预先生成、随仓库存放的一份产物；pan_shader_info 的大小一变，驱动
+    * 就从错位处读工作组大小与二进制字节数。 */
+   struct pan_spill_stats *spill_stats;
 };
 
 struct pan_shader_varying {
@@ -208,6 +283,13 @@ struct midgard_shader_info {
    };
 };
 
+/*
+ * 预编译内核的产物文件按本结构体的布局整块存放它（见 bifrost_compile.h 的
+ * struct bifrost_precompiled_kernel_info），构建可以用预先生成、随仓库存放的一份
+ * 产物（-Dpan-precomp-dir）。增删字段、改字段的类型或次序之后要重新生成那份产物，
+ * 否则驱动读预编译内核时越界；单测 panvk_precomp_info 核对两者一致。只给工具与
+ * 单测看的编译信息放在 pan_compile_inputs 的输出缓冲里，不放在这里。
+ */
 struct pan_shader_info {
    mesa_shader_stage stage;
    unsigned work_reg_count;

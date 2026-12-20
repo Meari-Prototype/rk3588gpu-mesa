@@ -5,6 +5,9 @@
 
 #include "pan_compiler.h"
 #include "pan_nir.h"
+#include "pan_nir_dump.h"
+
+#include "util/blob.h"
 
 #include "bifrost/bifrost_compile.h"
 #include "bifrost/bifrost/disassemble.h"
@@ -297,6 +300,18 @@ pan_shader_compile(nir_shader *s, struct pan_compile_inputs *inputs,
    unsigned arch = pan_arch(inputs->gpu_id);
 
    memset(info, 0, sizeof(*info));
+   if (inputs->spill_stats)
+      memset(inputs->spill_stats, 0, 2 * sizeof(*inputs->spill_stats));
+
+   /* 着色器转储：序列化要在编译之前做，编译会改 NIR。二进制从 binary 当前的
+    * 末尾起算，调用者传进来的缓冲里已有内容时不计入 */
+   const char *dump_dir = pan_nir_dump_dir();
+   const size_t dump_bin_start = binary->size;
+   struct blob dump;
+   if (dump_dir) {
+      blob_init(&dump);
+      pan_nir_dump_serialize(&dump, s, inputs);
+   }
 
    NIR_PASS(_, s, nir_inline_sysval, nir_intrinsic_load_printf_buffer_size,
             PAN_PRINTF_BUFFER_SIZE - 8);
@@ -307,6 +322,13 @@ pan_shader_compile(nir_shader *s, struct pan_compile_inputs *inputs,
    } else {
       midgard_compile_shader_nir(s, inputs, binary, info);
       pan_shader_update_info(info, s, inputs);
+   }
+
+   if (dump_dir) {
+      pan_nir_dump_save(dump_dir, &dump, s,
+                        (const uint8_t *)binary->data + dump_bin_start,
+                        binary->size - dump_bin_start, info);
+      blob_finish(&dump);
    }
 }
 

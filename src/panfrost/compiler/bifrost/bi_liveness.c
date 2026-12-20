@@ -39,6 +39,13 @@ bi_compute_liveness_ssa(bi_context *ctx)
       block->ssa_live_in = rzalloc_array(block, BITSET_WORD, words);
       block->ssa_live_out = rzalloc_array(block, BITSET_WORD, words);
 
+      /* ssa_max_live 与活跃集合一样从头求：只取决于现在的程序。不清零时它是
+       * 此前每一次活跃性分析里的最大值，含优化之前的程序与 bi_validate（只在
+       * 调试构建里运行）的那几次，SSA 预溢出按它定循环头收不收路过的值，编译
+       * 结果就随构建类型与 BIFROST_MESA_DEBUG=novalidate 而变。迭代里各块的
+       * 活跃集合只增不减，最后一次访问一个块时的最大值就是不动点上的最大值 */
+      block->ssa_max_live = 0;
+
       bi_worklist_push_head(&worklist, block);
    }
 

@@ -43,7 +43,8 @@ libpanfrost_valhall_disasm = static_library(
   build_by_default : false,
 )
 
-if with_tests
+# rk3588gpu-win：test-disassembler.c 用 POSIX 的 open_memstream，Windows 上不编（测试本身不改）
+if with_tests and host_machine.system() != 'windows'
   test(
     'valhall_disasm',
     executable(
@@ -58,7 +59,9 @@ if with_tests
     suite : ['panfrost'],
     args : files('test/assembler-cases.txt'),
   )
+endif
 
+if with_tests
   test(
     'valhall_asm',
     prog_python,

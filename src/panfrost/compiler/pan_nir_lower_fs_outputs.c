@@ -88,7 +88,8 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
 }
 
 bool
-pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
+pan_nir_lower_fs_outputs_widen(nir_shader *shader, bool skip_atest,
+                               bool widen_coverage)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
@@ -127,6 +128,20 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
                              nir_load_sample_mask(b));
    } else {
       coverage = nir_load_cumulative_coverage_pan(b);
+
+      /* rk3588gpu-win：强制采样数大于 1 且绑了颜色渲染目标时，帧缓冲
+       * 描述符的 sample_count 是 1、sample_pattern 是 N 采样图样。单采样目标
+       * 只在覆盖掩码的第 0 号采样位被置上时写入（由开发板实测推断），D3D 要求
+       * 任一采样被覆盖就写这个像素。这里把默认覆盖掩码改成"非零则全 1"，第 0
+       * 号采样位因此一定置上；为零时仍为零，不复活被 ATEST 丢弃的像素。着色器
+       * 自己写覆盖（oMask）时走上一支，不加宽，保留客户端的语义。片元着色器读
+       * SV_Coverage 用的是 load_sample_mask_in（r61），不经过这里。 */
+      if (widen_coverage) {
+         /* b32csel 的条件按"非零为真"解释（后端用 MUX 的 INT_ZERO 模式，
+          * 与零比较），所以直接把覆盖掩码本身当条件。 */
+         coverage = nir_b32csel(b, coverage, nir_imm_int(b, 0xFFFF),
+                                nir_imm_int(b, 0));
+      }
    }
 
    /* From the OpenGL 4.6 core specification:
@@ -200,4 +215,11 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
    }
 
    return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
+/* rk3588gpu-win：不加宽覆盖掩码的入口，给 PanVK 与单测用。 */
+bool
+pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest)
+{
+   return pan_nir_lower_fs_outputs_widen(shader, skip_atest, false);
 }

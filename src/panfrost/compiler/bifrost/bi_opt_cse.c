@@ -82,7 +82,11 @@ instrs_equal(const void *_i1, const void *_i2)
    /* Explicitly skip destinations */
 
    bi_foreach_src(i1, s) {
-      bi_index s1 = i1->src[s], s2 = i2->src[s];
+      /* kill_ssa 是活跃性分析的标注，不是指令的语义。不去掉时，调试构建里
+       * bi_validate 做过活跃性分析之后，一个值的最后一次读与前一次读不相等，
+       * 两条相同的指令合并不了 */
+      bi_index s1 = bi_index_without_kill(i1->src[s]);
+      bi_index s2 = bi_index_without_kill(i2->src[s]);
 
       if (memcmp(&s1, &s2, sizeof(s1)) != 0)
          return false;

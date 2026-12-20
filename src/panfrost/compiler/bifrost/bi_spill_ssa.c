@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "c99_alloca.h" /* rk3588gpu-win：alloca（Windows 在 <malloc.h>；x64 上碰巧经 SSE 头带进来，ARM64 没有） */
 #include "util/bitset.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
@@ -17,6 +18,11 @@
 
 /* allow at least this many temporaries for spilling */
 #define MIN_TEMPS_FOR_SPILL 4
+
+/* 求循环头的入口集合时至多试做这么多遍，见 choose_loop_entry_sets。语料上
+ * 1、2、4、8 遍的溢出代价合计是 993580、991310、987510、987510：第 4 遍之后
+ * 不再有新的值要排除 */
+#define LOOP_ENTRY_DRY_RUNS 4
 
 /*
  * An implementation of "Register Spilling and Live-Range Splitting for SSA-Form
@@ -157,6 +163,59 @@ struct spill_block {
    struct next_uses next_use_out;
 };
 
+/*
+ * 着色器里的各个循环：headers[i] 是第 i 个循环的头，blocks[i] 是这个循环的块
+ * 位图。
+ */
+struct spill_loops {
+   unsigned count;
+   bi_block **headers;
+   BITSET_WORD **blocks;
+
+   /* 每个块的循环深度（bi_calc_block_loop_depths），下标是 bi_block::index */
+   uint32_t *depth;
+};
+
+/* 要先求出支配关系（bi_calc_dominance） */
+static struct spill_loops
+find_spill_loops(bi_context *ctx, void *memctx)
+{
+   struct spill_loops loops = {0};
+
+   bi_foreach_block(ctx, block)
+      loops.count += block->loop_header;
+
+   loops.depth = bi_calc_block_loop_depths(ctx, memctx);
+   loops.headers = rzalloc_array(memctx, bi_block *, loops.count);
+   loops.blocks = rzalloc_array(memctx, BITSET_WORD *, loops.count);
+
+   unsigned n = 0;
+
+   bi_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+
+      loops.headers[n] = header;
+      loops.blocks[n] = BITSET_RZALLOC(memctx, ctx->num_blocks);
+      bi_find_loop_blocks(ctx, header, loops.blocks[n]);
+      n++;
+   }
+
+   return loops;
+}
+
+/* 以 header 为头的循环是第几个 */
+static unsigned
+spill_loop_index(const struct spill_loops *loops, const bi_block *header)
+{
+   for (unsigned i = 0; i < loops->count; ++i) {
+      if (loops->headers[i] == header)
+         return i;
+   }
+
+   UNREACHABLE("not a loop header");
+}
+
 struct spill_ctx {
    void *memctx;
    bi_context *shader;
@@ -205,10 +264,16 @@ struct spill_ctx {
    /* count of spilled bytes */
    uint32_t spill_bytes;
 
-   /* mapping of registers to spill locations */
+   /* mapping of registers to spill locations，下标是 slot_rep 给出的代表 */
    uint32_t *spill_map;
-   /* and the reverse */
-   uint32_t *mem_map;
+
+   /* 合用线程栈同一段的值分成组：slot_rep[v] 是 v 所在组的代表，slot_next[v]
+    * 把同组的值串成一条链（以 ~0 结束，链头是代表）。见 coalesce_phi_slots */
+   uint32_t *slot_rep;
+   uint32_t *slot_next;
+
+   /* 每个值的定义指令在它所在块里的序号 */
+   uint32_t *def_pos;
    /* used to mark if a location has been stored to already. */
    BITSET_WORD *spill_map_store;
 
@@ -220,10 +285,33 @@ struct spill_ctx {
 
    /* architecture */
    unsigned arch;
+
+   /* 着色器里的各个循环 */
+   const struct spill_loops *loops;
+
+   /* 试做：只走一遍选值的过程，不改程序，用来求 entry_veto */
+   bool dry_run;
+
+   /* 试做用的时钟：每处理一个循环头、每读一个值加一 */
+   uint32_t *clock;
+
+   /* last_read[v] 是值 v 最近一次被读时的时钟，没有读过为 0 */
+   uint32_t *last_read;
+
+   /* entry_clock[i] 是这一遍处理第 i 个循环的头时的时钟；entry_taken[i] 是
+    * 这一遍它的入口集合收的值 */
+   uint32_t *entry_clock;
+   BITSET_WORD **entry_taken;
+
+   /* entry_veto[i] 是第 i 个循环的头的入口集合不收的值；entry_lost[i] 是这
+    * 一遍试做里进了第 i 个循环、没等到读就离开寄存器的值，一遍做完后由
+    * confirm_entry_vetoes 筛进 entry_veto */
+   BITSET_WORD **entry_veto;
+   BITSET_WORD **entry_lost;
 };
 
 static inline struct spill_block *
-spill_block(struct spill_ctx *ctx, bi_block *block)
+spill_block(const struct spill_ctx *ctx, bi_block *block)
 {
    return &ctx->blocks[block->index];
 }
@@ -277,36 +365,44 @@ static bool bi_idx_is_memory(bi_index idx) {
    return idx.memory;
 }
 
+/* 一个值在线程栈里占几个 32 位字：它占几个寄存器就占几个字。预溢出自己造的
+ * 临时值（给 phi 备的源）没有登记宽度，都是一个寄存器 */
+static unsigned
+spill_words(const struct spill_ctx *ctx, unsigned node)
+{
+   return MAX2(ctx->size[node], 1);
+}
+
 static bi_index
 bi_index_as_mem(bi_index idx, struct spill_ctx *ctx)
 {
    assert(idx.type == BI_INDEX_NORMAL);
    idx.type = BI_INDEX_FAU;
-   unsigned val = idx.value;
 
-   assert(val < ctx->spill_max);
+   assert(idx.value < ctx->spill_max);
+
+   /* 同一组的值合用一段，段记在代表名下；同组的值一样宽 */
+   const unsigned val = ctx->slot_rep[idx.value];
+
+   assert(spill_words(ctx, val) == spill_words(ctx, idx.value));
+
    if (ctx->spill_map[val] == 0xFFFFFFFFU) {
-      uint32_t remap = ctx->spill_bytes;
-      ctx->spill_bytes += 4;
+      /* 每组值按宽度分一段，存与取都按整个值做。段按 4、8 或 16 字节
+       * 对齐：Valhall 的线程栈访存不能跨 16 字节的边界，与 bi_spill_register
+       * 对齐相同。一次访存至多 128 位。
+       */
+      const unsigned words = spill_words(ctx, val);
+      const unsigned align = words == 1 ? 4 : words == 2 ? 8 : 16;
+
+      assert(words <= 4 && "value too wide to spill in one access");
+
+      uint32_t remap = ALIGN_POT(ctx->spill_bytes, align);
+      ctx->spill_bytes = remap + 4 * words;
       ctx->spill_map[val] = remap;
-      unsigned i = (remap - ctx->spill_base)/4;
-      assert(i < ctx->spill_max);
-      ctx->mem_map[i] = val;
    }
    idx.value = ctx->spill_map[val];
    idx.memory = true;
    return idx;
-}
-
-static unsigned
-chase_mem_index(bi_index ref, struct spill_ctx *ctx)
-{
-   unsigned val = ref.value;
-   if (bi_idx_is_memory(ref)) {
-      unsigned i = (val - ctx->spill_base)/4;
-      return ctx->mem_map[i];
-   }
-   return val;
 }
 
 static bi_index
@@ -421,12 +517,18 @@ static void
 insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
 {
    assert(node < ctx->spill_max);
+
+   if (ctx->dry_run)
+      return;
+
    if (!ctx->remat[node] && !BITSET_TEST(ctx->spill_map_store, node)) {
       bi_index idx = reconstruct_index(ctx, node);
       bi_index mem = bi_index_as_mem(idx, ctx);
-      unsigned bits = 32;
+      /* 占几个寄存器就存几个字：只存第一个字的话，其余的寄存器其实一直
+       * 占着，溢出没有腾出记在账上的那么多寄存器 */
+      unsigned bits = 32 * spill_words(ctx, node);
 
-      bi_store_tl(b, bits, idx, mem.value);
+      bi_store_tl(b, bits, idx, mem.value, BI_TL_SPILL_SSA);
 
       b->shader->spills++;
       /* We only need the extra registers reserved if we actually spilled
@@ -442,18 +544,52 @@ static void
 insert_reload(struct spill_ctx *ctx, bi_block *block, bi_cursor cursor,
               unsigned node)
 {
+   if (ctx->dry_run)
+      return;
+
    bi_builder b = bi_init_builder(ctx->shader, cursor);
    bi_index idx = reconstruct_index(ctx, node);
 
-   /* Reloading breaks SSA, but we're leaving SSA anyway */
+   /* 取回定义成值原来的名字，一个值因此有几处定义。要不要给各次取回起新
+    * 名字由调用方定（bi_repair_ssa），见 bi_register_allocate */
    assert(node < ctx->spill_max);
    if (ctx->remat[node]) {
       remat_to(&b, idx, ctx, node);
+      b.shader->spill_stats.remats++;
    } else {
       bi_index mem = bi_index_as_mem(idx, ctx);
-      unsigned bits = 32;
-      bi_load_tl(&b, bits, idx, mem.value);
+      unsigned bits = 32 * spill_words(ctx, node);
+      bi_load_tl(&b, bits, idx, mem.value, BI_TL_SPILL_SSA);
       b.shader->fills++;
+   }
+}
+
+/* 值 v 被读了一次（指令的源，或目的在寄存器里的 phi 的源） */
+static void
+note_read(struct spill_ctx *ctx, unsigned v)
+{
+   ctx->last_read[v] = ++*ctx->clock;
+}
+
+/*
+ * 值 v 在当前块里离开了寄存器：被 limit 挤出去，没有进这个块的入口集合，或
+ * 只作为目的在线程栈里的 phi 的源。对每个含当前块、入口集合收了 v 的循环，
+ * v 从进这个循环到现在没有被读过时，它在循环头占的寄存器白占了：各条进入
+ * 边（含回边）都要把它放进寄存器，下一遍这个循环头不再收它。
+ */
+static void
+note_lost(struct spill_ctx *ctx, unsigned v)
+{
+   if (!ctx->dry_run)
+      return;
+
+   for (unsigned i = 0; i < ctx->loops->count; ++i) {
+      if (!BITSET_TEST(ctx->loops->blocks[i], ctx->block->index) ||
+          !BITSET_TEST(ctx->entry_taken[i], v) ||
+          ctx->last_read[v] > ctx->entry_clock[i])
+         continue;
+
+      BITSET_SET(ctx->entry_lost[i], v);
    }
 }
 
@@ -550,29 +686,36 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
 
       unsigned s = bi_predecessor_index(succ, pred);
 
-      /* Copy immediate/uniform phi sources to memory variables at the start of
-       * the program, where pressure is zero and hence the copy is legal.
+      /* 常量与 FAU 的源保持原样，bi_out_of_ssa 在边上把它直接存进目的。边上
+       * 拷贝本来就要一个临时寄存器，先在函数开头存进线程栈、到边上再取
+       * 出来只是多一次取。
+       */
+      if (!bi_idx_is_memory(I->src[s]) &&
+          (I->src[s].type == BI_INDEX_CONSTANT ||
+           I->src[s].type == BI_INDEX_FAU))
+         continue;
+
+      /* Copy the remaining non-SSA phi sources (preloaded registers) to
+       * memory variables at the start of the program, where pressure is zero
+       * and hence the copy is legal. 到边上时寄存器里可能已经是别的内容。
        */
       if (I->src[s].type != BI_INDEX_NORMAL) {
-         assert(I->src[s].type == BI_INDEX_CONSTANT ||
-                I->src[s].type == BI_INDEX_REGISTER ||
-                I->src[s].type == BI_INDEX_FAU);
+         assert(I->src[s].type == BI_INDEX_REGISTER);
 
          bi_index gpr = bi_temp(ctx->shader);
          unsigned bits = 32;
 
          assert(gpr.type == BI_INDEX_NORMAL);
-         if (ctx->arch >= 9 && I->src[s].type == BI_INDEX_CONSTANT) {
-            /* MOV of immediate needs lowering on Valhall */
-            bi_index zero = bi_fau(BIR_FAU_IMMEDIATE | 0, false);
-            bi_iadd_imm_i32_to(&b, gpr, zero, I->src[s].value);
-         } else
-            bi_mov_i32_to(&b, gpr, I->src[s]);
+         bi_mov_i32_to(&b, gpr, I->src[s]);
          bi_index mem = bi_index_as_mem(gpr, ctx);
-         bi_store_tl(&b, bits, gpr, mem.value);
+         bi_store_tl(&b, bits, gpr, mem.value, BI_TL_SPILL_PHI);
          I->src[s] = mem;
          continue;
       }
+
+      /* phi 与它的源都只占一个寄存器，见 bi_spill_ssa 里 sizes 的求法 */
+      assert(spill_words(ctx, I->src[s].value) == 1 &&
+             "phi source wider than one register");
 
       bool spilled = false;
       for (unsigned i = 0; i < sp->nS_exit; ++i) {
@@ -597,7 +740,8 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
          unsigned bits = 32;
 
          remat_to(&b, tmp, ctx, node);
-         bi_store_tl(&b, bits, tmp, bi_index_as_mem(idx, ctx).value);
+         bi_store_tl(&b, bits, tmp, bi_index_as_mem(idx, ctx).value,
+                     BI_TL_SPILL_PHI);
       }
 
       /* Use the spilled version */
@@ -618,13 +762,11 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
          }
       }
 
-      /* We handle spilling phi destinations separately */
-      bi_foreach_phi_in_block(succ, phi) {
-         if (chase_mem_index(phi->dest[0], ctx) == v) {
-            spilled = true;
-            break;
-         }
-      }
+      /* We handle spilling phi destinations separately：succ 自己的 phi 的
+       * 目的由边上的拷贝写（目的在线程栈里时），或在 succ 里才被存 */
+      if (ctx->ssa_def_blocks[v] == succ &&
+          ctx->ssa_defs[v]->op == BI_OPCODE_PHI)
+         spilled = true;
 
       if (spilled)
          continue;
@@ -750,6 +892,49 @@ calculate_local_next_use(struct spill_ctx *ctx, struct util_dynarray *out)
 }
 
 /*
+ * 当前块是循环头，loop_block 是这个循环的块。值 node 沿每条从循环外进入的
+ * 边到达时是否已经在寄存器里：在前驱的 W_exit 里；node 是本块的 phi 时看它
+ * 在这条边上的源，源是常量、FAU 时算在（边上现做）。从循环外进入的前驱都排
+ * 在循环头之前，已经处理过。
+ */
+static bool
+in_register_on_loop_entry(struct spill_ctx *ctx, const BITSET_WORD *loop_block,
+                          unsigned node)
+{
+   bi_instr *def = ctx->ssa_defs[node];
+   const bool is_phi = def && def->op == BI_OPCODE_PHI &&
+                       ctx->ssa_def_blocks[node] == ctx->block;
+
+   bi_foreach_predecessor(ctx->block, pred) {
+      if (BITSET_TEST(loop_block, (*pred)->index))
+         continue;
+
+      unsigned v = node;
+
+      if (is_phi) {
+         const bi_index src =
+            def->src[bi_predecessor_index(ctx->block, *pred)];
+
+         if (src.type != BI_INDEX_NORMAL)
+            continue;
+
+         v = src.value;
+      }
+
+      const struct spill_block *sp = spill_block(ctx, *pred);
+      bool found = false;
+
+      for (unsigned i = 0; i < sp->nW_exit && !found; ++i)
+         found = sp->W_exit[i] == v;
+
+      if (!found)
+         return false;
+   }
+
+   return true;
+}
+
+/*
  * Let I_B be the set of live-in variables plus the set of variables defined
  * by phis. Then W_entry will contain variables
  * - I_B & <variables used in the loop>
@@ -782,8 +967,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    uint32_t n_ca = 0;
 
    uint32_t max_loop_pressure = 0;
-   BITSET_WORD *loop_block = BITSET_RZALLOC(NULL, ctx->shader->num_blocks);
-   bi_find_loop_blocks(ctx->shader, ctx->block, loop_block);
+   const unsigned loop = spill_loop_index(ctx->loops, ctx->block);
+   const BITSET_WORD *loop_block = ctx->loops->blocks[loop];
+   const BITSET_WORD *veto = ctx->entry_veto[loop];
+
+   ctx->entry_clock[loop] = ++*ctx->clock;
 
    bi_foreach_block(ctx->shader, block) {
       if (BITSET_TEST(loop_block, block->index)) {
@@ -805,8 +993,6 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
          }
       }
    }
-
-   ralloc_free(loop_block);
 
    /* Sort by next-use distance. */
    util_qsort_r(candidates, n_ca, sizeof(struct candidate), cmp_dist, ctx);
@@ -838,18 +1024,33 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    else
       n_ca = n_ca_loop;
 
-   /* Take as much as we can. */
+   /* Take as much as we can. 试做里进了循环、没等到读就离开寄存器的值不收 */
    for (unsigned i = 0; i < n_ca; ++i) {
       unsigned node = candidates[i].node;
       unsigned comps = node_size(ctx, node);
 
+      if (BITSET_TEST(veto, node))
+         continue;
+
+      /* 只是路过循环的值，进循环时不在寄存器里的不收：收了要在进入的边上
+       * 取回，而循环里并不读它 */
+      if (i >= n_ca_loop && !in_register_on_loop_entry(ctx, loop_block, node))
+         continue;
+
       if ((ctx->nW + comps) <= ctx->k) {
          insert_W(ctx, node);
          sb->W_entry[sb->nW_entry++] = node;
+         BITSET_SET(ctx->entry_taken[loop], node);
       }
    }
 
    assert(ctx->nW <= ctx->k && "invariant");
+
+   /* 统计：循环里用到、却没能留在寄存器里的值。它们进了循环还要取回或重算 */
+   for (unsigned i = 0; i < n_ca_loop && !ctx->dry_run; ++i) {
+      if (!BITSET_TEST(ctx->W, candidates[i].node))
+         ctx->shader->spill_stats.loop_entry_spilled++;
+   }
 
    free(candidates);
    free(flag_mem);
@@ -968,6 +1169,26 @@ compute_w_entry(struct spill_ctx *ctx)
 }
 
 /*
+ * 当前块的 phi 的源：phi 的目的在寄存器里时，源在边上要在寄存器里，算读到；
+ * 目的在线程栈里时源不必在寄存器里，算离开了寄存器。要在 compute_w_entry
+ * 之后调用（那时才知道哪些 phi 的目的在寄存器里）。
+ */
+static void
+note_phi_sources(struct spill_ctx *ctx)
+{
+   bi_foreach_phi_in_block(ctx->block, phi) {
+      const bool in_reg = BITSET_TEST(ctx->W, phi->dest[0].value);
+
+      bi_foreach_ssa_src(phi, s) {
+         if (in_reg)
+            note_read(ctx, phi->src[s].value);
+         else
+            note_lost(ctx, phi->src[s].value);
+      }
+   }
+}
+
+/*
  * We initialize S with the union of S at the exit of (forward edge)
  * predecessors and the complement of W, intersected with the live-in set. The
  * former propagates S forward. The latter ensures we spill along the edge when
@@ -990,8 +1211,10 @@ compute_s_entry(struct spill_ctx *ctx)
    }
 
    BITSET_FOREACH_SET(v, ctx->block->ssa_live_in, ctx->n_alloc) {
-      if (!BITSET_TEST(ctx->W, v))
+      if (!BITSET_TEST(ctx->W, v)) {
          BITSET_SET(ctx->S, v);
+         note_lost(ctx, v);
+      }
    }
 
    /* Copy ctx->S to S_entry for later look-ups with coupling code */
@@ -1210,6 +1433,7 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
          }
 
          remove_W(ctx, v);
+         note_lost(ctx, v);
 
          /* We keep going in case we can pack in a scalar */
       }
@@ -1289,9 +1513,8 @@ min_algorithm(struct spill_ctx *ctx)
        * Phi sources are handled later.
        */
       if (I->op == BI_OPCODE_PHI) {
-         if (!BITSET_TEST(ctx->W, I->dest[0].value)) {
+         if (!BITSET_TEST(ctx->W, I->dest[0].value) && !ctx->dry_run)
             I->dest[0] = bi_index_as_mem(I->dest[0], ctx);
-         }
 
          ctx->ip += instr_cycles(I);
          continue;
@@ -1305,6 +1528,10 @@ min_algorithm(struct spill_ctx *ctx)
 
       bi_foreach_ssa_src(I, s) {
          unsigned node = I->src[s].value;
+
+         /* 读到了：它在循环头占的寄存器没有白占 */
+         note_read(ctx, node);
+
          if (BITSET_TEST(ctx->W, node))
             continue;
 
@@ -1419,10 +1646,380 @@ record_ssa_defs(bi_context *ctx, bi_instr **defs, bi_block **blocks)
    }
 }
 
+/* y 在 phi 值 x 的定义处（x 所在块的各条进入的边上）是否还要用 */
+static bool
+value_used_at_phi_def(const struct spill_ctx *ctx, unsigned x, unsigned y)
+{
+   bi_block *block = ctx->ssa_def_blocks[x];
+
+   /* y 在块的入口活着。ssa_live_in 含本块 phi 的目的，同块的另一个 phi 也
+    * 落在这里 */
+   if (BITSET_TEST(block->ssa_live_in, y))
+      return true;
+
+   /* y 是同块另一个 phi 的源：那条边上 y 还要被读（取回，或拷进另一个 phi 的
+    * 目的），而同一条边上 x 的段也要被写 */
+   bi_foreach_phi_in_block(block, phi) {
+      if (phi == ctx->ssa_defs[x])
+         continue;
+
+      bi_foreach_ssa_src(phi, s) {
+         if (phi->src[s].value == y)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/*
+ * 两个值的活跃范围是否相交（保守：拿不准时答"相交"）。
+ *
+ * 严格的 SSA 形式下，两个值相交当且仅当定义在前（定义支配另一个的定义）的
+ * 那个值在另一个的定义处还活着。phi 的定义处是它所在块的各条进入的边：另
+ * 一个值在块入口活着、或在这些边上还要用（是同块别的 phi 的源），都算相交。
+ * 同一条指令的几个目的、同一个块的两个 phi 算相交。
+ */
+static bool
+spill_values_interfere(const struct spill_ctx *ctx, unsigned a, unsigned b)
+{
+   bi_instr *da = ctx->ssa_defs[a], *db = ctx->ssa_defs[b];
+
+   if (!da || !db || da == db)
+      return true;
+
+   if (da->op == BI_OPCODE_PHI && value_used_at_phi_def(ctx, a, b))
+      return true;
+
+   if (db->op == BI_OPCODE_PHI && value_used_at_phi_def(ctx, b, a))
+      return true;
+
+   bi_block *ba = ctx->ssa_def_blocks[a], *bb = ctx->ssa_def_blocks[b];
+   bool a_first;
+
+   if (ba == bb) {
+      /* 同块的两个 phi 已经在上面答了"相交"；phi 排在块的最前面 */
+      a_first = ctx->def_pos[a] < ctx->def_pos[b];
+   } else if (bi_block_dominates(ba, bb)) {
+      a_first = true;
+   } else if (bi_block_dominates(bb, ba)) {
+      a_first = false;
+   } else {
+      /* 两处定义互不支配：一个值活着的地方都被它的定义支配，两者没有公共
+       * 点 */
+      return false;
+   }
+
+   if (!a_first) {
+      SWAP(a, b);
+      SWAP(da, db);
+      SWAP(ba, bb);
+   }
+
+   /* a 定义在前。b 是 phi 时，a 在 b 的定义处是否活着已经由
+    * value_used_at_phi_def 答过 */
+   if (db->op == BI_OPCODE_PHI)
+      return false;
+
+   /* a 在 b 的定义之后是否还活着：活出这个块，或块里 b 的定义之后还有读 */
+   if (BITSET_TEST(bb->ssa_live_out, a))
+      return true;
+
+   for (bi_instr *I = bi_next_op(db); &I->link != &bb->instructions;
+        I = bi_next_op(I)) {
+      bi_foreach_ssa_src(I, s) {
+         if (I->src[s].value == a)
+            return true;
+      }
+   }
+
+   return false;
+}
+
+/* 一个 phi 的（目的，源）对，与这条边所在的循环深度 */
+struct slot_candidate {
+   uint32_t dest, src;
+   uint32_t depth;
+   uint32_t seq;
+};
+
+static int
+cmp_slot_candidate(const void *left_, const void *right_)
+{
+   const struct slot_candidate *left = left_, *right = right_;
+
+   if (left->depth != right->depth)
+      return left->depth > right->depth ? -1 : 1;
+
+   return (left->seq > right->seq) - (left->seq < right->seq);
+}
+
+/*
+ * 让 phi 的目的与它的源合用线程栈里的同一段。
+ *
+ * 一个 phi 被放进线程栈时，每条进入的边上要把源的段拷进目的的段（一取一存，
+ * bi_out_of_ssa 的 bi_lower_memory_phis）循环头上的 phi 在回边上每一轮各做
+ * 一次。目的与源合用一段时这条拷贝不用做：循环携带、每轮只更新一次的值（累
+ * 加器）在线程栈里就只剩"用之前取、算完之后存"两次访存。
+ *
+ * 条件是合用一段的值两两活跃范围不相交（spill_values_interfere）。此时合用
+ * 是对的，论证如下。预溢出对一个值 v 的段的读写只有这几种：
+ *
+ * - 存（insert_spill）全程序只有一条，在 v 的定义之后、v 还活着的地方，并
+ *   且 v 的定义每执行一次，其后读 v 的段之前必定执行到它（放在定义之后，或
+ *   定义所在块里稍后的位置，或 phi 所在块的末尾）。
+ * - phi 的目的在线程栈里时，各条进入的边上写它的段：这是 v 的定义处。
+ * - 取回（insert_reload）与边上读 phi 的源的段：都在 v 活着的地方。
+ *
+ * 设某次读 v 的段时，段里最后写进去的是同组另一个值 u。写的那一点 q 上 u
+ * 活着或正被定义。从 q 到读的那一点 v 没有被重新定义（否则 v 的存会在其间
+ * 再执行一次，最后写的就是 v），而读的那一点 v 活着，所以 v 在 q 也活着。
+ * u 在 q 活着时两者在 q 同时活着；q 是 u 的定义处（phi 的边）时，v 在这条边
+ * 上还要用。两种情形 spill_values_interfere 都答"相交"，与同组的条件矛盾。
+ *
+ * 不参加合用的值：
+ *
+ * - 可重算的值。它不经 insert_spill；作为线程栈里的 phi 的源时，它的段在函数
+ *   开头写一次（insert_coupling_code），那里它并不活着，上面的论证不适用。
+ * - 宽度不同的值：一段的宽度是固定的。
+ *
+ * 合用只改段的位置，不改哪些值被溢出、在哪里存取。候选是每个 phi 的（目的，
+ * 源）对，按边所在的循环深度从深到浅试（深处的拷贝执行得最多），一对能并
+ * 就并：两组的值两两不相交时并成一组。
+ */
+static void
+coalesce_phi_slots(const struct spill_ctx *ctx)
+{
+   const struct spill_loops *loops = ctx->loops;
+   bi_context *shader = ctx->shader;
+   struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+   uint32_t seq = 0;
+
+   bi_foreach_block(shader, block) {
+      uint32_t pos = 0;
+
+      bi_foreach_instr_in_block(block, I) {
+         bi_foreach_ssa_dest(I, d)
+            ctx->def_pos[I->dest[d].value] = pos;
+
+         pos++;
+      }
+   }
+
+   bi_foreach_block(shader, block) {
+      bi_foreach_phi_in_block(block, phi) {
+         if (phi->dest[0].type != BI_INDEX_NORMAL)
+            continue;
+
+         bi_foreach_predecessor(block, pred) {
+            const bi_index src = phi->src[bi_predecessor_index(block, *pred)];
+
+            if (src.type != BI_INDEX_NORMAL)
+               continue;
+
+            const bi_block *edge = bi_edge_to_block(*pred, block);
+
+            struct slot_candidate c = {
+               .dest = phi->dest[0].value,
+               .src = src.value,
+               .depth = loops->depth[edge->index],
+               .seq = seq++,
+            };
+
+            util_dynarray_append(&cands, c);
+         }
+      }
+   }
+
+   qsort(util_dynarray_begin(&cands),
+         util_dynarray_num_elements(&cands, struct slot_candidate),
+         sizeof(struct slot_candidate), cmp_slot_candidate);
+
+   util_dynarray_foreach(&cands, struct slot_candidate, c) {
+      const uint32_t ra = ctx->slot_rep[c->dest], rb = ctx->slot_rep[c->src];
+
+      if (ra == rb)
+         continue;
+
+      if (ctx->remat[c->dest] || ctx->remat[c->src] ||
+          spill_words(ctx, c->dest) != spill_words(ctx, c->src))
+         continue;
+
+      bool ok = true;
+
+      for (uint32_t x = ra; x != ~0u && ok; x = ctx->slot_next[x]) {
+         for (uint32_t y = rb; y != ~0u && ok; y = ctx->slot_next[y])
+            ok = !spill_values_interfere(ctx, x, y);
+      }
+
+      if (!ok)
+         continue;
+
+      /* 把 rb 一组接到 ra 一组的链尾，代表都改成 ra */
+      uint32_t tail = ra;
+
+      while (ctx->slot_next[tail] != ~0u)
+         tail = ctx->slot_next[tail];
+
+      ctx->slot_next[tail] = rb;
+
+      for (uint32_t y = rb; y != ~0u; y = ctx->slot_next[y])
+         ctx->slot_rep[y] = ra;
+   }
+
+   util_dynarray_fini(&cands);
+}
+
+/*
+ * 一遍试做之后，把"进了循环、没等到读就离开寄存器"的值（entry_lost）里值得
+ * 排除的筛进 entry_veto，返回有没有新加的。
+ *
+ * 循环头的入口集合收一个值 v，就要求 v 沿每条进入的边到达时在寄存器里。v
+ * 进循环之后没等到读就被挤出去时，收不收它在循环里的访存分两种情形：
+ *
+ * - 回边上 v（v 是循环头的 phi 时是它在回边上的源）本来就在寄存器里：收它，
+ *   每轮是"挤出去时存一次、读之前取一次"；不收，每轮是"读之前取一次、源定
+ *   义之后存一次"。一样多。不收还要在进入循环的边上多存一次、循环之后多取
+ *   一次，所以照旧收。
+ * - 回边上它不在寄存器里：收它，回边上每轮还要多取一次。不收省掉这一次，
+ *   排除。
+ */
+static bool
+confirm_entry_vetoes(const struct spill_ctx *ctx)
+{
+   const struct spill_loops *loops = ctx->loops;
+   bool progress = false;
+
+   for (unsigned l = 0; l < loops->count; ++l) {
+      bi_block *header = loops->headers[l];
+      unsigned v;
+
+      BITSET_FOREACH_SET(v, ctx->entry_lost[l], ctx->n_alloc) {
+         bi_instr *def = ctx->ssa_defs[v];
+         const bool is_phi = def && def->op == BI_OPCODE_PHI &&
+                             ctx->ssa_def_blocks[v] == header;
+         bool reloaded_on_back_edge = false;
+
+         bi_foreach_predecessor(header, pred) {
+            if (!BITSET_TEST(loops->blocks[l], (*pred)->index))
+               continue;
+
+            unsigned node = v;
+
+            if (is_phi) {
+               const bi_index src =
+                  def->src[bi_predecessor_index(header, *pred)];
+
+               if (src.type != BI_INDEX_NORMAL)
+                  continue;
+
+               node = src.value;
+            }
+
+            const struct spill_block *sp = spill_block(ctx, *pred);
+            bool in_reg = false;
+
+            for (unsigned i = 0; i < sp->nW_exit && !in_reg; ++i)
+               in_reg = sp->W_exit[i] == node;
+
+            reloaded_on_back_edge |= !in_reg;
+         }
+
+         if (reloaded_on_back_edge && !BITSET_TEST(ctx->entry_veto[l], v)) {
+            BITSET_SET(ctx->entry_veto[l], v);
+            progress = true;
+         }
+      }
+   }
+
+   return progress;
+}
+
+/*
+ * 逐块选值：求每个块的入口集合，再逐条指令按"最远下次使用"决定谁留在寄存
+ * 器里（min_algorithm）。dry_run 为假时随手插入存与取、把被溢出的 phi 的目的
+ * 改到线程栈；为真时只走选值的过程、不改程序，留下各块的 W_exit 与各循环的
+ * entry_lost。spill_bytes 是线程栈已经用到的字节数，返回这一遍之后的值。
+ */
+static unsigned
+spill_blocks(const struct spill_ctx *base, bool dry_run, unsigned spill_bytes)
+{
+   bi_context *shader = base->shader;
+   const unsigned n = base->spill_max;
+   uint32_t clock = 0;
+
+   memset(base->last_read, 0, sizeof(uint32_t) * n);
+
+   for (unsigned i = 0; i < base->loops->count; ++i) {
+      memset(base->entry_taken[i], 0, BITSET_BYTES(n));
+      memset(base->entry_lost[i], 0, BITSET_BYTES(n));
+   }
+
+   bi_foreach_block(shader, block) {
+      struct spill_block *sb = &base->blocks[block->index];
+
+      sb->nW_exit = sb->nW_entry = sb->nS_exit = sb->nS_entry = 0;
+   }
+
+   bi_foreach_block(shader, block) {
+      memset(base->W, 0, BITSET_BYTES(n));
+      memset(base->S, 0, BITSET_BYTES(n));
+
+      struct spill_ctx sctx = *base;
+
+      sctx.block = block;
+      sctx.dry_run = dry_run;
+      sctx.clock = &clock;
+      sctx.spill_bytes = spill_bytes;
+
+      compute_w_entry(&sctx);
+      note_phi_sources(&sctx);
+      compute_s_entry(&sctx);
+      min_algorithm(&sctx);
+      spill_bytes = MAX2(spill_bytes, sctx.spill_bytes);
+   }
+
+   return spill_bytes;
+}
+
+/*
+ * 定各循环头的入口集合不收哪些值（entry_veto）。
+ *
+ * 循环头的入口集合是在处理循环体之前定的：按下次使用的先后收循环里用到的
+ * 值，收到寄存器满。收进去的值沿每条进入的边（含回边）到达时都要在寄存器
+ * 里。循环体的压力高时，其中一些值进了循环、没等到读就被挤出去，到回边上
+ * 又不在寄存器里：回边上每一轮都要为它取一次，取回来下一轮又被挤出去。
+ *
+ * 这里先试做几遍选值（不改程序），把这样的值记下来（note_lost 与
+ * confirm_entry_vetoes），下一遍循环头不收它们：它们在循环头就在线程栈里，
+ * 到读之前才取。排除一个值会改变其后的选择，所以要重做；没有新的值要排除，
+ * 或做满 LOOP_ENTRY_DRY_RUNS 遍时停下。
+ *
+ * 正确性：入口集合取"入口处活着的值"的任何一个不超过上限的子集，预溢出的
+ * 结果都是对的——不在入口集合里的活值由 compute_s_entry 记成已溢出，各条边
+ * 上的存与取由 insert_coupling_code 按 W、S 补齐。这里只是从原来的集合里
+ * 去掉几个值。
+ */
+static void
+choose_loop_entry_sets(const struct spill_ctx *base)
+{
+   if (!base->loops->count)
+      return;
+
+   for (unsigned run = 0; run < LOOP_ENTRY_DRY_RUNS; ++run) {
+      spill_blocks(base, true, 0);
+
+      if (!confirm_entry_vetoes(base))
+         break;
+   }
+}
+
 /*
  * spill to keep the number of registers in use
  * below `k`
  * returns number of registers spilled
+ *
+ * 返回时程序不再是 SSA：每次取回（与到场重算）把值定义成它原来的名字。
  */
 
 unsigned
@@ -1457,29 +2054,31 @@ bi_spill_ssa(bi_context *ctx, unsigned k, unsigned spill_base)
       bi_foreach_ssa_dest(I, d) {
          idx = I->dest[d].value;
          assert(sizes[idx] == 0 && "SSA broken");
-         switch (I->op) {
-         case BI_OPCODE_PHI:
-            break;
-         default:
-            sizes[idx] = bi_count_write_registers(I, d);
-            break;
-         }
+         /* phi 也按这一条算，是一个寄存器 */
+         sizes[idx] = bi_count_write_registers(I, d);
       }
    }
-   /* now that we know the rest of the sizes, find the sizes for PHI nodes */
-   bi_foreach_block(ctx, block) {
-      bi_foreach_phi_in_block(block, I) {
-         if (I->dest[0].type != BI_INDEX_NORMAL)
-            continue;
-         unsigned idx = I->dest[0].value;
-         sizes[idx] = 1;
-         bi_foreach_ssa_src(I, s) {
-            sizes[idx] = MAX2(sizes[idx], sizes[I->src[s].value]);
-         }
-      }
+
+#ifndef NDEBUG
+   /* phi 只占一个寄存器：前端只建 32 位以内的 phi（bifrost_compile.c 的
+    * bi_emit_phi_deferred），预溢出在 bi_repair_ssa 之前运行，只见到这些 phi，
+    * 它们的源也只占一个寄存器。 */
+   bi_foreach_instr_global(ctx, I) {
+      if (I->op != BI_OPCODE_PHI)
+         continue;
+
+      bi_foreach_ssa_src(I, s)
+         assert(sizes[I->src[s].value] <= 1 &&
+                "phi source wider than one register");
    }
+#endif
    struct spill_block *blocks =
       rzalloc_array(memctx, struct spill_block, ctx->num_blocks);
+
+   /* Required for finding blocks belonging to loops. */
+   bi_calc_dominance(ctx);
+
+   const struct spill_loops loops = find_spill_loops(ctx, memctx);
 
    /* Step 1. Compute global next-use distances */
    global_next_use_distances(ctx, memctx, blocks);
@@ -1490,7 +2089,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k, unsigned spill_base)
    BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    uint32_t *spill_map = ralloc_array(memctx, uint32_t, n);
-   uint32_t *mem_map = ralloc_array(memctx, uint32_t, n);
+   uint32_t *slot_rep = ralloc_array(memctx, uint32_t, n);
+   uint32_t *slot_next = ralloc_array(memctx, uint32_t, n);
+   uint32_t *def_pos = rzalloc_array(memctx, uint32_t, n);
    BITSET_WORD *spill_map_store = BITSET_RZALLOC(memctx, n);
 
    bi_instr **ssa_defs = rzalloc_array(memctx, bi_instr *, n);
@@ -1499,67 +2100,68 @@ bi_spill_ssa(bi_context *ctx, unsigned k, unsigned spill_base)
 
    /* initialize to FFFFFFFF */
    memset(spill_map, 0xff, sizeof(uint32_t) * n);
-   memset(mem_map, 0xff, sizeof(uint32_t) * n);
+   memset(slot_next, 0xff, sizeof(uint32_t) * n);
 
-   /* Required for finding blocks belonging to loops. */
-   bi_calc_dominance(ctx);
+   for (unsigned i = 0; i < n; ++i)
+      slot_rep[i] = i;
 
-   bi_foreach_block(ctx, block) {
-      memset(W, 0, BITSET_BYTES(n));
-      memset(S, 0, BITSET_BYTES(n));
+   uint32_t *last_read = rzalloc_array(memctx, uint32_t, n);
+   uint32_t *entry_clock = rzalloc_array(memctx, uint32_t, loops.count);
+   BITSET_WORD **entry_taken =
+      rzalloc_array(memctx, BITSET_WORD *, loops.count);
+   BITSET_WORD **entry_veto =
+      rzalloc_array(memctx, BITSET_WORD *, loops.count);
+   BITSET_WORD **entry_lost =
+      rzalloc_array(memctx, BITSET_WORD *, loops.count);
 
-      struct spill_ctx sctx = {
-         .memctx = memctx,
-         .shader = ctx,
-         .n_alloc = ctx->ssa_alloc,
-         .remat = remat,
-         .next_uses = next_uses,
-         .block = block,
-         .blocks = blocks,
-         .k = k,
-         .W = W,
-         .S = S,
-         .size = sizes,
-         .spill_max = n,
-         .spill_base = spill_base,
-         .spill_map = spill_map,
-         .spill_bytes = spill_count,
-         .spill_map_store = spill_map_store,
-         .mem_map = mem_map,
-         .ssa_defs = ssa_defs,
-         .ssa_def_blocks = ssa_def_blocks,
-         .arch = ctx->arch,
-      };
-
-      compute_w_entry(&sctx);
-      compute_s_entry(&sctx);
-      min_algorithm(&sctx);
-      spill_count = MAX2(spill_count, sctx.spill_bytes);
+   for (unsigned i = 0; i < loops.count; ++i) {
+      entry_taken[i] = BITSET_RZALLOC(memctx, n);
+      entry_veto[i] = BITSET_RZALLOC(memctx, n);
+      entry_lost[i] = BITSET_RZALLOC(memctx, n);
    }
+
+   /* 各步共用的状态。逐块处理时另填 block，W、S 从空集开始 */
+   const struct spill_ctx base = {
+      .memctx = memctx,
+      .shader = ctx,
+      .n_alloc = ctx->ssa_alloc,
+      .remat = remat,
+      .next_uses = next_uses,
+      .blocks = blocks,
+      .k = k,
+      .W = W,
+      .S = S,
+      .size = sizes,
+      .spill_max = n,
+      .spill_base = spill_base,
+      .spill_map = spill_map,
+      .spill_map_store = spill_map_store,
+      .slot_rep = slot_rep,
+      .slot_next = slot_next,
+      .def_pos = def_pos,
+      .ssa_defs = ssa_defs,
+      .ssa_def_blocks = ssa_def_blocks,
+      .arch = ctx->arch,
+      .loops = &loops,
+      .last_read = last_read,
+      .entry_clock = entry_clock,
+      .entry_taken = entry_taken,
+      .entry_veto = entry_veto,
+      .entry_lost = entry_lost,
+   };
+
+   coalesce_phi_slots(&base);
+
+   /* Step 2. 先定各循环头的入口集合不收哪些值，再逐块选值、插入存与取 */
+   choose_loop_entry_sets(&base);
+   spill_count = spill_blocks(&base, false, spill_count);
 
    /* Now that all blocks are processed separately, stitch it together */
    bi_foreach_block(ctx, block) {
-      struct spill_ctx sctx = {
-         .memctx = memctx,
-         .shader = ctx,
-         .n_alloc = ctx->ssa_alloc,
-         .remat = remat,
-         .block = block,
-         .blocks = blocks,
-         .k = k,
-         .W = W,
-         .S = S,
-         .size = sizes,
-         .spill_max = n,
-         .spill_base = spill_base,
-         .spill_map = spill_map,
-         .spill_bytes = spill_count,
-         .spill_map_store = spill_map_store,
-         .mem_map = mem_map,
-         .ssa_defs = ssa_defs,
-         .ssa_def_blocks = ssa_def_blocks,
-         .arch = ctx->arch,
-      };
+      struct spill_ctx sctx = base;
+
+      sctx.block = block;
+      sctx.spill_bytes = spill_count;
 
       bi_foreach_predecessor(block, pred) {
          /* After spilling phi sources, insert coupling code */
@@ -1569,5 +2171,6 @@ bi_spill_ssa(bi_context *ctx, unsigned k, unsigned spill_base)
    }
 
    ralloc_free(memctx);
+
    return spill_count;
 }

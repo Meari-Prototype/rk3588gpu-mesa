@@ -15,6 +15,7 @@
 #include "pan_desc.h"
 #include "pan_format.h"
 #include "pan_image.h"
+#include "pan_min_lod.h"
 #include "pan_pool.h"
 #include "pan_util.h"
 
@@ -292,6 +293,25 @@ pan_clump_format(enum pipe_format format)
    }
 }
 
+static enum mali_clump_ordering
+modifier_clump_ordering(uint64_t modifier)
+{
+   switch (modifier) {
+   case DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED:
+      return MALI_CLUMP_ORDERING_TILED_U_INTERLEAVED;
+#if PAN_ARCH >= 10
+   case DRM_FORMAT_MOD_ARM_INTERLEAVED_64K:
+      return MALI_CLUMP_ORDERING_INTERLEAVED_64K;
+#endif
+   case DRM_FORMAT_MOD_LINEAR:
+      return MALI_CLUMP_ORDERING_LINEAR;
+   default:
+      /* 调用方只有线性、U 形交错与 64K 三个处理表项的平面发射函数（generic、astc、
+       * chroma 2p），调用前都已断言修饰符是这三种之一 */
+      UNREACHABLE("");
+   }
+}
+
 static enum mali_afbc_superblock_size
 translate_superblock_size(uint64_t modifier)
 {
@@ -391,6 +411,7 @@ emit_generic_plane(const struct pan_image_view *iview, int plane_idx,
    /* 3-planar formats must use Chroma 2p planes for the U V planes. */
    assert(plane_idx == 0 || desc->layout != UTIL_FORMAT_LAYOUT_PLANAR3);
    assert(props->modifier == DRM_FORMAT_MOD_LINEAR ||
+          props->modifier == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K ||
           props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
 
    get_linear_or_u_tiled_plane_props(iview, plane_idx, mip_level,
@@ -398,10 +419,7 @@ emit_generic_plane(const struct pan_image_view *iview, int plane_idx,
                                      &slice_stride, &plane_size);
 
    pan_cast_and_pack(payload, GENERIC_PLANE, cfg) {
-      cfg.clump_ordering =
-         props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED
-            ? MALI_CLUMP_ORDERING_TILED_U_INTERLEAVED
-            : MALI_CLUMP_ORDERING_LINEAR;
+      cfg.clump_ordering = modifier_clump_ordering(props->modifier);
       cfg.clump_format = pan_clump_format(iview->format);
       PLANE_SET_SIZE(cfg, plane_size);
       cfg.pointer = plane_addr;
@@ -434,6 +452,7 @@ emit_astc_plane(const struct pan_image_view *iview, int plane_idx,
 
    assert(desc->layout == UTIL_FORMAT_LAYOUT_ASTC && desc->block.depth == 1);
    assert(props->modifier == DRM_FORMAT_MOD_LINEAR ||
+          props->modifier == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K ||
           props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
 
    get_linear_or_u_tiled_plane_props(iview, plane_idx, mip_level,
@@ -441,10 +460,7 @@ emit_astc_plane(const struct pan_image_view *iview, int plane_idx,
                                      &slice_stride, &plane_size);
 
 #define ASTC_PLANE_SET_COMMON_PROPS()                                          \
-   cfg.clump_ordering =                                                        \
-      props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED          \
-         ? MALI_CLUMP_ORDERING_TILED_U_INTERLEAVED                             \
-         : MALI_CLUMP_ORDERING_LINEAR;                                         \
+   cfg.clump_ordering = modifier_clump_ordering(props->modifier);              \
    cfg.decode_hdr = iview->astc.hdr;                                           \
    cfg.decode_wide = wide;                                                     \
    PLANE_SET_SIZE(cfg, plane_size);                                            \
@@ -518,13 +534,11 @@ emit_linear_or_u_tiled_chroma_2p_plane(const struct pan_image_view *iview,
 
    assert(desc->layout == UTIL_FORMAT_LAYOUT_PLANAR3);
    assert(props->modifier == DRM_FORMAT_MOD_LINEAR ||
+          props->modifier == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K ||
           props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED);
 
    pan_cast_and_pack(payload, CHROMA_2P_PLANE, cfg) {
-      cfg.clump_ordering =
-         props->modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED
-            ? MALI_CLUMP_ORDERING_TILED_U_INTERLEAVED
-            : MALI_CLUMP_ORDERING_LINEAR;
+      cfg.clump_ordering = modifier_clump_ordering(props->modifier);
       cfg.clump_format = pan_clump_format(iview->format);
       PLANE_SET_SIZE(cfg, cplane1_size);
       cfg.pointer = cplane1_addr;
@@ -747,6 +761,21 @@ emit_afrc_chroma_2p_plane(const struct pan_image_view *iview,
                        u_minify(props->extent_px.height, mip_level));
       cfg.secondary_pointer = cplane2_addr;
    }
+}
+
+/* 64 KiB 交错布局的平面与线性、U 形交错共用一套字段（指针、行距、层距、大小），
+ * 只有 clump_ordering 不同（照上游） */
+#define emit_interleaved_64k_plane emit_linear_or_u_tiled_plane
+
+/* 三平面 YUV 才走到这里，照上游保留。它选不到 64K：pan_interleaved_64k_check 只收用途带
+ * standard_sparse_mapping_granularity 的图像，PanVK 只对稀疏驻留图像置这一位，
+ * 而稀疏驻留只收单一 aspect 的格式，多平面格式不报稀疏驻留。 */
+static void
+emit_interleaved_64k_chroma_2p_plane(const struct pan_image_view *iview,
+                                     unsigned mip_level,
+                                     unsigned layer_or_z_slice, void *payload)
+{
+   UNREACHABLE("not implemented");
 }
 #endif
 
@@ -1005,6 +1034,7 @@ PAN_TEX_EMIT_HELPER(linear)
 PAN_TEX_EMIT_HELPER(u_tiled)
 PAN_TEX_EMIT_HELPER(afbc)
 #if PAN_ARCH >= 10
+PAN_TEX_EMIT_HELPER(interleaved_64k)
 PAN_TEX_EMIT_HELPER(afrc)
 #endif
 
@@ -1214,6 +1244,26 @@ GENX(pan_sampled_texture_emit)(const struct pan_image_view *iview,
    struct pan_image_extent extent_px =
       pan_texture_get_extent(iview, props);
 
+   /* rk3588gpu-win：视图 mip 空间的下限越过最后一级时是 D3D11 的"空白集"
+    * （规范 5.8.5）：采样与 ld 都按越界算，返 0 与缺省分量，而不是采最后
+    * 一级的颜色。描述符的 LOD 夹子表达不出返 0，Swizzle 字段表达得出——它的
+    * 每个分量可以取常量 0（pan_min_lod.h 的 pan_min_lod_blank_swizzle），把
+    * 读纹理通道的分量换成常量 0 之后，这一视图的 sample* 与 ld* 都读回 0。
+    * min_lod 只有 d3d10umd（资源 MinLOD）与 panvk 的
+    * VkImageViewMinLodCreateInfoEXT（D3D12 的 ResourceMinLODClamp）会写，
+    * 两者都是 D3D 的空白集语义；其余场合恒 0，判定为假，描述符与改动前
+    * 逐字节相同。 */
+   const unsigned levels = iview->last_level - iview->first_level + 1;
+   unsigned char swizzle[4] = {
+      iview->swizzle[0],
+      iview->swizzle[1],
+      iview->swizzle[2],
+      iview->swizzle[3],
+   };
+
+   if (pan_min_lod_is_blank(iview->min_lod, levels))
+      pan_min_lod_blank_swizzle(swizzle, PIPE_SWIZZLE_0);
+
    pan_pack(out, TEXTURE, cfg) {
       cfg.dimension = iview->dim;
       cfg.format = mali_format;
@@ -1223,14 +1273,14 @@ GENX(pan_sampled_texture_emit)(const struct pan_image_view *iview,
          cfg.depth = extent_px.depth;
       else
          cfg.sample_count = props->nr_samples;
-      cfg.swizzle = pan_translate_swizzle_4(iview->swizzle);
+      cfg.swizzle = pan_translate_swizzle_4(swizzle);
 #if PAN_ARCH >= 9
       cfg.texel_interleave = (props->modifier != DRM_FORMAT_MOD_LINEAR) ||
                              util_format_is_compressed(iview->format);
 #else
       cfg.texel_ordering = pan_modifier_to_layout(props->modifier);
 #endif
-      cfg.levels = iview->last_level - iview->first_level + 1;
+      cfg.levels = levels;
       cfg.array_size = array_size;
 
 #if PAN_ARCH >= 6
@@ -1238,8 +1288,16 @@ GENX(pan_sampled_texture_emit)(const struct pan_image_view *iview,
 
       /* We specify API-level LOD clamps in the sampler descriptor
        * and use these clamps simply for bounds checking.
-       */
-      cfg.minimum_lod = 0;
+       *
+       * rk3588gpu-win：iview->min_lod 是 d3d10umd 传来的采样下限
+       * （视图 mip 空间，D3D11 SetResourceMinLOD 换算后；其余驱动恒 0，
+       * 值 0 时行为与改动前相同）。描述符的 Minimum LOD 夹的是算出来的
+       * LOD（含小数，随三线混合生效），正是 D3D11 资源 MinLOD 的小数
+       * 语义（规范 5.8.3 / 5.8.4）。下限越过视图最后一级时，这里的夹取
+       * 只保证描述符里不出现越界的值；那种情形由上面的 Swizzle 常量 0 按
+       * "空白集"返 0（规范 5.8.5），见
+       * rk3588gpu-win/docs/d3d11/pipeline/min-lod/design.md。 */
+      cfg.minimum_lod = pan_min_lod_descriptor(iview->min_lod, cfg.levels);
       cfg.maximum_lod = cfg.levels - 1;
 #endif
    }

@@ -61,9 +61,10 @@ enum bi_size {
 struct bi_op_props {
         const char *name;
 
-        enum bifrost_message_type message : 4;
-        enum bi_size size : 3;
-        enum bi_sr_count sr_count : 3;
+        /* BI_BF 见 bifrost.h（MSVC ABI 的枚举位域有符号：BI_SIZE_48..128、BI_SR_COUNT_FORMAT.. 会变负） */
+        BI_BF(enum bifrost_message_type) message : 4;
+        BI_BF(enum bi_size) size : 3;
+        BI_BF(enum bi_sr_count) sr_count : 3;
         bool sr_read : 1;
         bool sr_write : 1;
         bool last : 1;

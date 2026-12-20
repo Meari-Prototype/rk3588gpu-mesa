@@ -97,6 +97,18 @@ void pan_copy_tiled_image(void *dst, const void *src, unsigned dst_x,
                           unsigned w, unsigned h, uint32_t dst_stride,
                           uint32_t src_stride, enum pipe_format format);
 
+/* 线性一侧的缓冲来自 malloc 或 ralloc（例如 gallium 映射平铺纹理时的暂存缓冲），
+ * 它们只保证 malloc 的对齐：32 位进程 8 字节，64 位进程 16 字节（与 util/ralloc.c
+ * HEADER_ALIGN 同一条件）。16 字节的像素（R32G32B32A32、BC2/BC3/BC5/BC6H/BC7、
+ * ASTC、ETC2 RGBA8 等）在 32 位进程里按 16 字节对齐假定时，编译器生成要求 16 字节
+ * 对齐的 SSE 存取（movaps），地址只有 8 字节对齐时访问违例。所以假定的对齐不超过
+ * malloc 的保证。 */
+#if defined(__LP64__) || defined(_WIN64)
+#define PAN_TILING_MAX_ASSUMED_ALIGN 16
+#else
+#define PAN_TILING_MAX_ASSUMED_ALIGN 8
+#endif
+
 static inline
 void *assume_pixel_aligned(void *ptr, const unsigned pixel_size)
 {
@@ -109,7 +121,7 @@ void *assume_pixel_aligned(void *ptr, const unsigned pixel_size)
     else if (pixel_size == 8)
         return __builtin_assume_aligned(ptr, 8);
     else if (pixel_size == 16)
-        return __builtin_assume_aligned(ptr, 16);
+        return __builtin_assume_aligned(ptr, PAN_TILING_MAX_ASSUMED_ALIGN);
     else
         UNREACHABLE("unexpected pixel size");
 }

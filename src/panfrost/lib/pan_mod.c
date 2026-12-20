@@ -15,6 +15,9 @@
 #include "pan_texture.h"
 
 #include "util/format/u_format.h"
+#include "util/u_atomic.h"
+
+#include <inttypes.h>
 
 #if PAN_ARCH <= 10
 #define MAX_SIZE_B         u_uintN_max(32)
@@ -156,7 +159,7 @@ pan_mod_afbc_init_slice_layout(
    } else {
       slayout->offset_B =
          ALIGN_POT(layout_constraints ? layout_constraints->offset_B : 0,
-                   offset_align_mask + 1);
+                   (uint64_t)offset_align_mask + 1);
       slayout->afbc.header.row_stride_B = ALIGN_POT(
          pan_afbc_row_stride(props->format, props->modifier, aligned_extent_px.width),
          row_align_mask + 1);
@@ -398,7 +401,8 @@ pan_mod_afrc_init_slice_layout(
       /* Align levels to cache-line as a performance improvement for
        * linear/tiled and as a requirement for AFBC */
       slayout->offset_B = ALIGN_POT(
-         layout_constraints ? layout_constraints->offset_B : 0, align_mask + 1);
+         layout_constraints ? layout_constraints->offset_B : 0,
+         (uint64_t)align_mask + 1);
       slayout->tiled_or_linear.row_stride_B =
          ALIGN_POT(pan_afrc_row_stride(props->format, props->modifier,
                                        mip_extent_px.width),
@@ -539,7 +543,7 @@ pan_mod_u_tiled_init_slice_layout(
       align_mask = MAX2(align_mask, 63);
       slayout->offset_B = ALIGN_POT(
          layout_constraints ? layout_constraints->offset_B : 0,
-         MAX2(align_mask + 1, pan_image_slice_align(props->modifier)));
+         (uint64_t)MAX2(align_mask + 1, pan_image_slice_align(props->modifier)));
       slayout->tiled_or_linear.row_stride_B = ALIGN_POT(
          tile_size_B * DIV_ROUND_UP(mip_extent_el.width, tile_extent_el.width),
          align_mask + 1);
@@ -573,6 +577,169 @@ pan_mod_u_tiled_init_slice_layout(
    GENX(pan_emit_u_tiled_color_attachment)
 #define pan_mod_u_tiled_emit_zs_attachment GENX(pan_emit_u_tiled_zs_attachment)
 #define pan_mod_u_tiled_emit_s_attachment  GENX(pan_emit_u_tiled_s_attachment)
+
+#if PAN_ARCH >= 10
+/* 64 KiB 交错布局：每块 64 KiB，块在平面内按行线性排列；块的宽高只按块字节数取
+ * （pan_interleaved_64k_tile_size_el），压缩格式与它块字节数相同的非压缩视图寻址
+ * 一致。每级的行距是一行块的字节数，级起点、级字节数与层距因此都是 64 KiB 的
+ * 整数倍，一块对应一段 64 KiB 的连续内存。 */
+#define PAN_INTERLEAVED_64K_TILE_SIZE_B 65536u
+
+#define pan_mod_interleaved_64k_init_plane_layout NULL
+
+static bool
+pan_mod_interleaved_64k_match(uint64_t mod)
+{
+   return mod == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K;
+}
+
+static enum pan_mod_support
+pan_mod_interleaved_64k_test_props(const struct pan_kmod_dev_props *dprops,
+                                   const struct pan_image_props *iprops,
+                                   const struct pan_image_usage *iusage)
+{
+   static uint32_t refused[PAN_INTERLEAVED_64K_REFUSE_COUNT];
+   const enum pan_interleaved_64k_refusal r =
+      pan_interleaved_64k_check(iprops, iusage);
+
+   /* 用途不带 standard_sparse_mapping_granularity 时不写日志：非稀疏图像选修饰符
+    * 时逐项试处理表，64K 对它们本来就不用，这一项回"不支持"只是把候选滤掉，选择
+    * 落到下一个修饰符，不是对调用方的拒绝；写日志会使正常路径每个进程多一行
+    * warning。 */
+   if (r == PAN_INTERLEAVED_64K_REFUSE_NOT_SPARSE)
+      return PAN_MOD_NOT_SUPPORTED;
+
+   if (r != PAN_INTERLEAVED_64K_SUPPORTED) {
+      /* 同一原因只写第一次 */
+      if (p_atomic_inc_return(&refused[r]) == 1)
+         mesa_logw("pan: modifier 0x%" PRIx64 " not supported (object=image "
+                   "format=%s extent=%ux%ux%u samples=%u crc=%u "
+                   "standard_sparse_mapping_granularity=%u "
+                   "host_copy=%u wsi=%u): %s",
+                   iprops->modifier, util_format_name(iprops->format),
+                   iprops->extent_px.width, iprops->extent_px.height,
+                   iprops->extent_px.depth, iprops->nr_samples,
+                   (unsigned)iprops->crc,
+                   iusage ? (unsigned)iusage->standard_sparse_mapping_granularity
+                          : 0u,
+                   iusage ? (unsigned)iusage->host_copy : 0u,
+                   iusage ? (unsigned)iusage->wsi : 0u,
+                   pan_interleaved_64k_refusal_reason(r));
+      return PAN_MOD_NOT_SUPPORTED;
+   }
+
+   const struct pan_image_block_size tile_extent_el =
+      pan_interleaved_64k_tile_size_el(iprops->format);
+   const struct pan_image_block_size tile_extent_px = {
+      tile_extent_el.width * util_format_get_blockwidth(iprops->format),
+      tile_extent_el.height * util_format_get_blockheight(iprops->format),
+   };
+
+   /* 宽或高不到一块的一半时，U 形交错甚至线性更省（照上游） */
+   if (iprops->extent_px.width < tile_extent_px.width / 2 ||
+       iprops->extent_px.height < tile_extent_px.height / 2)
+      return PAN_MOD_NOT_OPTIMAL;
+
+   return PAN_MOD_OPTIMAL;
+}
+
+static uint32_t
+pan_mod_interleaved_64k_get_wsi_row_pitch(const struct pan_image *image,
+                                          unsigned plane_idx,
+                                          unsigned mip_level)
+{
+   const struct pan_image_layout *layout = &image->planes[plane_idx]->layout;
+
+   return layout->slices[mip_level].tiled_or_linear.row_stride_B;
+}
+
+static bool
+pan_mod_interleaved_64k_init_slice_layout(
+   const struct pan_image_props *props, unsigned plane_idx,
+   struct pan_image_extent mip_extent_px,
+   const struct pan_image_layout_constraints *layout_constraints,
+   struct pan_image_slice_layout *slayout)
+{
+   static uint32_t bad_block_size, bad_pitch, too_large;
+   /* Use explicit layout only when wsi_row_pitch_B is non-zero */
+   const bool use_explicit_layout =
+      layout_constraints && layout_constraints->wsi_row_pitch_B;
+   const struct pan_image_block_size tile_extent_el =
+      pan_interleaved_64k_tile_size_el(props->format);
+
+   /* test_props 已按块字节数拒绝；直接排布局的调用方在这里拒绝，不除以 0 */
+   if (tile_extent_el.width == 0) {
+      if (p_atomic_inc_return(&bad_block_size) == 1)
+         mesa_loge("pan: interleaved 64k layout refused (object=image "
+                   "format=%s blocksize=%u): %s",
+                   util_format_name(props->format),
+                   util_format_get_blocksize(props->format),
+                   pan_interleaved_64k_refusal_reason(
+                      PAN_INTERLEAVED_64K_REFUSE_BLOCK_SIZE));
+      return false;
+   }
+
+   const struct pan_image_block_size tile_extent_px = {
+      tile_extent_el.width * util_format_get_blockwidth(props->format),
+      tile_extent_el.height * util_format_get_blockheight(props->format),
+   };
+   const uint64_t tiles_x =
+      DIV_ROUND_UP(mip_extent_px.width, tile_extent_px.width);
+   const uint64_t tiles_y =
+      DIV_ROUND_UP(mip_extent_px.height, tile_extent_px.height);
+   const uint64_t min_row_stride_B = tiles_x * PAN_INTERLEAVED_64K_TILE_SIZE_B;
+   uint64_t row_stride_B = min_row_stride_B;
+
+   /* 显式行距必须是整块（64 KiB 的整数倍），且放得下这一级的一行块 */
+   if (use_explicit_layout) {
+      row_stride_B = layout_constraints->wsi_row_pitch_B;
+      if (row_stride_B < min_row_stride_B ||
+          (row_stride_B % PAN_INTERLEAVED_64K_TILE_SIZE_B) != 0) {
+         if (p_atomic_inc_return(&bad_pitch) == 1)
+            mesa_loge("pan: interleaved 64k layout refused (object=image "
+                      "format=%s width=%u wsi_row_pitch_B=%" PRIu64
+                      " min_row_stride_B=%" PRIu64 "): the explicit row pitch "
+                      "is not a multiple of 65536 or is too small",
+                      util_format_name(props->format), mip_extent_px.width,
+                      row_stride_B, min_row_stride_B);
+         return false;
+      }
+   }
+
+   const uint64_t surf_stride_B = tiles_y * row_stride_B;
+
+   slayout->offset_B = layout_constraints ? layout_constraints->offset_B : 0;
+   slayout->size_B = mip_extent_px.depth * surf_stride_B;
+
+   /* 行距、面距与总长都要放得进描述符的字段 */
+   if (row_stride_B > UINT32_MAX || surf_stride_B > MAX_SLICE_STRIDE_B ||
+       slayout->size_B > MAX_SIZE_B) {
+      if (p_atomic_inc_return(&too_large) == 1)
+         mesa_loge("pan: interleaved 64k layout refused (object=image "
+                   "format=%s extent=%ux%ux%u row_stride_B=%" PRIu64
+                   " surface_stride_B=%" PRIu64 " size_B=%" PRIu64
+                   "): the stride or size does not fit the descriptor fields",
+                   util_format_name(props->format), mip_extent_px.width,
+                   mip_extent_px.height, mip_extent_px.depth, row_stride_B,
+                   surf_stride_B, slayout->size_B);
+      return false;
+   }
+
+   slayout->tiled_or_linear.row_stride_B = (uint32_t)row_stride_B;
+   slayout->tiled_or_linear.surface_stride_B = surf_stride_B;
+
+   return true;
+}
+
+#define pan_mod_interleaved_64k_emit_tex_payload_entry                         \
+   GENX(pan_tex_emit_interleaved_64k_payload_entry)
+#define pan_mod_interleaved_64k_emit_color_attachment                          \
+   GENX(pan_emit_interleaved_64k_color_attachment)
+#define pan_mod_interleaved_64k_emit_zs_attachment                             \
+   GENX(pan_emit_interleaved_64k_zs_attachment)
+#define pan_mod_interleaved_64k_emit_s_attachment                              \
+   GENX(pan_emit_interleaved_64k_s_attachment)
+#endif
 
 static bool
 pan_mod_linear_match(uint64_t mod)
@@ -671,7 +838,7 @@ pan_mod_linear_init_slice_layout(
       align_mask = MAX2(align_mask, 63);
       slayout->offset_B = ALIGN_POT(
          layout_constraints ? layout_constraints->offset_B : 0,
-         MAX2(align_mask + 1, pan_image_slice_align(props->modifier)));
+         (uint64_t)MAX2(align_mask + 1, pan_image_slice_align(props->modifier)));
       slayout->tiled_or_linear.row_stride_B =
          ALIGN_POT(mip_extent_el.width * fmt_blksize_B, align_mask + 1);
    }
@@ -724,6 +891,7 @@ static const struct pan_mod_handler pan_mod_handlers[] = {
    PAN_MOD_DEF(u_tiled),
    PAN_MOD_DEF(linear),
 #if PAN_ARCH >= 10
+   PAN_MOD_DEF(interleaved_64k),
    PAN_MOD_DEF(afrc),
 #endif
 };

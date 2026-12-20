@@ -22,6 +22,32 @@
 
 #include "compiler/pan_compiler.h"
 
+/* 解码一条记录期间把它的 CPU 映射设为只读，是调试辅助：驱动在解码期间仍有
+ * CPU 写命令内存时立即出错暴露，不影响解码结果。
+ *
+ * Windows 档不改页保护，解码器仍然读。原因：WDDM 后端对同一个 BO 只缓存一个
+ * Lock2 映射（pan_wddm_kmod.c 的 wddm_bo_mmap），登记给解码器的指针与应用经
+ * pfnMapHeap、vkMapMemory 取得的指针是同一段虚拟地址。改成只读后，追踪期间
+ * 应用在另一线程合法写已映射的上传堆会访问违例，调试开关改变了应用行为。
+ * Linux 上解码器的指针来自另一次独立的 mmap，应用的映射不受影响。
+ * 解码器不另取一份映射：再次 Lock2 同一分配不保证得到另一段虚拟地址；另建
+ * 副本则每次解码前都要同步内容。 */
+#ifdef _WIN32
+static void
+pandecode_set_mem_prot(void *addr, size_t len, bool ro)
+{
+   (void)addr;
+   (void)len;
+   (void)ro;
+}
+#else
+static void
+pandecode_set_mem_prot(void *addr, size_t len, bool ro)
+{
+   mprotect(addr, len, ro ? PROT_READ : (PROT_READ | PROT_WRITE));
+}
+#endif
+
 /* Used to distiguish dumped files, otherwise we would have to print the ctx
  * pointer, which is annoying for the user since it changes with every run */
 static int num_ctxs = 0;
@@ -74,7 +100,7 @@ pandecode_find_mapped_gpu_mem_containing(struct pandecode_context *ctx,
       pandecode_find_mapped_gpu_mem_containing_rw(ctx, addr);
 
    if (mem && mem->addr && !mem->ro) {
-      mprotect(mem->addr, mem->length, PROT_READ);
+      pandecode_set_mem_prot(mem->addr, mem->length, true);
       mem->ro = true;
       util_dynarray_append(&ctx->ro_mappings, mem);
    }
@@ -129,7 +155,7 @@ pandecode_map_read_write(struct pandecode_context *ctx)
    util_dynarray_foreach(&ctx->ro_mappings, struct pandecode_mapped_memory *,
                          mem) {
       (*mem)->ro = false;
-      mprotect((*mem)->addr, (*mem)->length, PROT_READ | PROT_WRITE);
+      pandecode_set_mem_prot((*mem)->addr, (*mem)->length, false);
    }
    util_dynarray_clear(&ctx->ro_mappings);
 }

@@ -129,11 +129,13 @@ const struct pan_blendable_format
 
 #define FLAGS_V_____ (_V)
 #define FLAGS__T____ (_T)
+#define FLAGS__TR___ (_T | _R)
 #define FLAGS_VTR___ (_V | _T | _R)
 #define FLAGS_VTR_IB (_V | _T | _R | _I | _B)
 #define FLAGS_VT____ (_V | _T)
 #define FLAGS_VT__IB (_V | _T | _I | _B)
 #define FLAGS__T_Z__ (_T | _Z)
+#define FLAGS_____I_ (_I)
 
 #define FMT(pipe, mali, swizzle, srgb, flags)                                  \
    [PIPE_FORMAT_##pipe] = {                                                    \
@@ -163,7 +165,7 @@ const struct pan_blendable_format
 #define FMTC(pipe, texfeat, interchange, swizzle, srgb)                        \
    [PIPE_FORMAT_##pipe] = {                                                    \
       .hw = MALI_PACK_FMT(texfeat, swizzle, srgb),                             \
-      .bind = (PAN_BIND_SAMPLER_VIEW | PAN_BIND_STORAGE_IMAGE),                \
+      .bind = (PAN_BIND_SAMPLER_VIEW),                                         \
       .texfeat_bit = MALI_##texfeat,                                           \
    }
 #else
@@ -173,7 +175,7 @@ const struct pan_blendable_format
 #define FMTC(pipe, texfeat, interchange, swizzle, srgb)                        \
    [PIPE_FORMAT_##pipe] = {                                                    \
       .hw = MALI_PACK_FMT(interchange, swizzle, srgb),                         \
-      .bind = (PAN_BIND_SAMPLER_VIEW | PAN_BIND_STORAGE_IMAGE),                \
+      .bind = (PAN_BIND_SAMPLER_VIEW),                                         \
       .texfeat_bit = MALI_##texfeat,                                           \
    }
 #endif
@@ -198,6 +200,9 @@ const struct pan_format GENX(pan_pipe_format)[PIPE_FORMAT_COUNT] = {
 
    FMT_YUV(R10_G10B10_420_UNORM, Y10_UV10_420, YUVA, NO_SWAP, CENTER, _T____),
    FMT_YUV(R10_G10B10_422_UNORM, Y10_UV10_422, YUVA, NO_SWAP, CENTER_422, _T____),
+   /* 10 位两平面视频格式：平面 0 是 X6R10_UNORM、平面 1 是 X6R10X6G10_UNORM，
+    * 硬件采样走 Y10_UV10_420；通道序取 UVYA，与上游同一格式的取值相同。 */
+   FMT_YUV(X6G10_X6B10X6R10_420_UNORM, Y10_UV10_420, UVYA, NO_SWAP, CENTER, _T____),
    /* special internal formats */
    FMT_YUV(R8G8B8_420_UNORM_PACKED, Y8_UV8_420, YUVA, NO_SWAP, CENTER, _T____),
    FMT_YUV(R10G10B10_420_UNORM_PACKED, Y10_UV10_420, YUVA, NO_SWAP, CENTER, _T____),
@@ -417,14 +422,26 @@ const struct pan_format GENX(pan_pipe_format)[PIPE_FORMAT_COUNT] = {
    FMT(R8G8B8A8_UINT,           RGBA8UI,         RGBA, L, VTR_IB),
    FMT(R16G16B16A16_UINT,       RGBA16UI,        RGBA, L, VTR_IB),
    FMT(R32G32B32A32_UINT,       RGBA32UI,        RGBA, L, VTR_IB),
+#if PAN_ARCH >= 9
+   /* 没有原生 R64 格式：按 8 字节步长别名为两路 32 位整数，只用于存储图像。 */
+   FMT(R64_UINT,                RG32UI,          RG01, L, ____I_),
+   /* 有符号性由原子操作码表达，别名格式本身不带符号。 */
+   FMT(R64_SINT,                RG32UI,          RG01, L, ____I_),
+#endif
    FMT(R32_FLOAT,               R32F,            R001, L, VTR_IB),
    FMT(R32G32_FLOAT,            RG32F,           RG01, L, VTR_IB),
    FMT(R32G32B32_FLOAT,         RGB32F,          RGB1, L, VTR_IB),
    FMT(R32G32B32A32_FLOAT,      RGBA32F,         RGBA, L, VTR_IB),
    FMT(R8_UNORM,                R8_UNORM,        R001, L, VTR_IB),
    FMT(R16_UNORM,               R16_UNORM,       R001, L, VTR_IB),
+   /* 视频解码的 10 位平面：硬件按 R16 采样。Vulkan 的 R10X6 平面把 10 位放在
+    * 16 位字的高 10 位、低 6 位未用；转换着色器按缓冲地址读写这两个平面，写入
+    * 时低 6 位由着色器清零，不用存储视图与颜色附件；规范对 R10X6 也没有必需
+    * 特性，因此只报采样与传输。 */
+   FMT(X6R10_UNORM,             R16_UNORM,       R001, L, _T____),
    FMT(R8G8_UNORM,              RG8_UNORM,       RG01, L, VTR_IB),
    FMT(R16G16_UNORM,            RG16_UNORM,      RG01, L, VTR_IB),
+   FMT(X6R10X6G10_UNORM,        RG16_UNORM,      RG01, L, _T____),
    FMT(R8G8B8_UNORM,            RGB8_UNORM,      RGB1, L, VTR_IB),
    FMT(B8G8R8_UNORM,            RGB8_UNORM,      BGR1, L, VTR_IB),
 
@@ -459,10 +476,21 @@ const struct pan_format GENX(pan_pipe_format)[PIPE_FORMAT_COUNT] = {
    FMT(R16G16B16_SSCALED,       RGB16I,          RGB1, L, V_____),
    FMT(R16G16B16_SNORM,         RGB16_SNORM,     RGB1, L, V_____),
    FMT(R16G16B16_UINT,          RGB16UI,         RGB1, L, V_____),
+   /* Valhall（PAN_ARCH >= 9）硬件的 RGBA4_UNORM 仅支持纹理采样与渲染目标，顶点属性
+    * 取数单元不支持该格式：当绑定标志包含 PAN_BIND_VERTEX_BUFFER 时，驱动会报告顶点
+    * 缓冲特性，而开发板实测硬件顶点取数返回全 0。因此，PAN_ARCH >= 9 仅保留纹理与渲染
+    * 目标标志，不再报告顶点缓冲特性。 */
+#if PAN_ARCH >= 9
+   FMT(R4G4B4A4_UNORM,          RGBA4_UNORM,     RGBA, L, _TR___),
+   FMT(B4G4R4A4_UNORM,          RGBA4_UNORM,     BGRA, L, _TR___),
+   FMT(A4R4G4B4_UNORM,          RGBA4_UNORM,     ARGB, L, _TR___),
+   FMT(A4B4G4R4_UNORM,          RGBA4_UNORM,     ABGR, L, _TR___),
+#else
    FMT(R4G4B4A4_UNORM,          RGBA4_UNORM,     RGBA, L, VTR___),
    FMT(B4G4R4A4_UNORM,          RGBA4_UNORM,     BGRA, L, VTR___),
    FMT(A4R4G4B4_UNORM,          RGBA4_UNORM,     ARGB, L, VTR___),
    FMT(A4B4G4R4_UNORM,          RGBA4_UNORM,     ABGR, L, VTR___),
+#endif
    FMT(R16G16B16A16_UNORM,      RGBA16_UNORM,    RGBA, L, VTR_IB),
    FMT(B8G8R8A8_UNORM,          RGBA8_UNORM,     BGRA, L, VTR_IB),
    FMT(B8G8R8X8_UNORM,          RGBA8_UNORM,     BGR1, L, VTR_IB),

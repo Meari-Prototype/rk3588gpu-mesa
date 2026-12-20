@@ -1334,11 +1334,10 @@ bi_take_instr(bi_context *ctx, struct bi_worklist st,
       return mov;
    }
 
-#ifndef NDEBUG
-   /* Don't pair instructions if debugging */
+   /* Don't pair instructions if debugging. 不放在 #ifndef NDEBUG 里：调试选项
+    * nosched 在各种构建里都起同样的作用 */
    if ((bifrost_debug & BIFROST_DBG_NOSCHED) && tuple->add)
       return NULL;
-#endif
 
    unsigned idx = bi_choose_index(ctx, st, clause, tuple, live_after_temp, fma);
 
@@ -1894,11 +1893,10 @@ bi_schedule_clause(bi_context *ctx, bi_block *block, struct bi_worklist st,
       if (!bi_space_for_more_constants(&clause_state))
          break;
 
-#ifndef NDEBUG
-      /* Don't schedule more than 1 tuple if debugging */
+      /* Don't schedule more than 1 tuple if debugging. 不放在 #ifndef NDEBUG
+       * 里：调试选项 nosched 在各种构建里都起同样的作用 */
       if ((bifrost_debug & BIFROST_DBG_NOSCHED) && !insert_empty)
          break;
-#endif
 
       /* Link through the register state */
       STATIC_ASSERT(sizeof(prev_reads) == sizeof(tuple_state.reg.reads));

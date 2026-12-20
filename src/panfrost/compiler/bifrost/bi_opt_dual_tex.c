@@ -91,22 +91,33 @@ bi_fuse_dual(bi_context *ctx, bi_instr *I1, bi_instr *I2)
 
 #define HASH(hash, data) XXH32(&(data), sizeof(data), hash)
 
+/* 坐标的两个源，去掉活跃性分析的标注 kill_ssa：它不是坐标的一部分，不去掉时
+ * 调试构建里 bi_validate 做过活跃性分析之后，同一坐标的最后一次读与前一次读
+ * 不相等，两条采样合并不了 */
+static void
+coord_srcs(const bi_instr *I, bi_index coords[2])
+{
+   coords[0] = bi_index_without_kill(I->src[0]);
+   coords[1] = bi_index_without_kill(I->src[1]);
+}
+
 static uint32_t
 coord_hash(const void *key)
 {
-   const bi_instr *I = key;
+   bi_index coords[2];
 
-   return XXH32(&I->src[0], sizeof(I->src[0]) + sizeof(I->src[1]), 0);
+   coord_srcs(key, coords);
+   return XXH32(coords, sizeof(coords), 0);
 }
 
 static bool
 coord_equal(const void *key1, const void *key2)
 {
-   const bi_instr *I = key1;
-   const bi_instr *J = key2;
+   bi_index a[2], b[2];
 
-   return memcmp(&I->src[0], &J->src[0],
-                 sizeof(I->src[0]) + sizeof(I->src[1])) == 0;
+   coord_srcs(key1, a);
+   coord_srcs(key2, b);
+   return memcmp(a, b, sizeof(a)) == 0;
 }
 
 static void

@@ -15,16 +15,24 @@
 
 struct MALI_BLEND_EQUATION;
 
+/* rk3588gpu-win：MSVC ABI（clang-cl）的枚举位域是有符号的：PIPE_BLEND_MAX(4) 放进 3 位、PIPE_BLENDFACTOR_* ≥ 16 放进
+ * 5 位都会读回负数（panfrost_blend 单元测试 "Unsupported blend factor"）。MSVC ABI 下用 unsigned 位域，宽度与布局不变。 */
+#if defined(_MSC_VER)
+#define PAN_BLEND_BF(type) unsigned
+#else
+#define PAN_BLEND_BF(type) type
+#endif
+
 struct pan_blend_equation {
-   unsigned blend_enable                  : 1;
-   unsigned is_float                      : 1;
-   enum pipe_blend_func rgb_func          : 3;
-   enum pipe_blendfactor rgb_src_factor   : 5;
-   enum pipe_blendfactor rgb_dst_factor   : 5;
-   enum pipe_blend_func alpha_func        : 3;
-   enum pipe_blendfactor alpha_src_factor : 5;
-   enum pipe_blendfactor alpha_dst_factor : 5;
-   unsigned color_mask                    : 4;
+   unsigned blend_enable                                : 1;
+   unsigned is_float                                    : 1;
+   PAN_BLEND_BF(enum pipe_blend_func) rgb_func          : 3;
+   PAN_BLEND_BF(enum pipe_blendfactor) rgb_src_factor   : 5;
+   PAN_BLEND_BF(enum pipe_blendfactor) rgb_dst_factor   : 5;
+   PAN_BLEND_BF(enum pipe_blend_func) alpha_func        : 3;
+   PAN_BLEND_BF(enum pipe_blendfactor) alpha_src_factor : 5;
+   PAN_BLEND_BF(enum pipe_blendfactor) alpha_dst_factor : 5;
+   unsigned color_mask                                  : 4;
 };
 
 struct pan_blend_rt_state {

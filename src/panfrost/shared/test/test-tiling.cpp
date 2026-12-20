@@ -108,9 +108,33 @@ ref_access_tiled(void *dst, const void *src, unsigned region_x,
  * the above reference tiling algorithm to the optimized algorithm used in
  * production.
  */
+/*
+ * 测试缓冲。misalign 为 0 时直接用 calloc 的结果（对齐由堆决定，16 字节对齐的
+ * 地址也可能出现）；非 0 时把起点放在"对 32 取余等于 misalign"的地址上，固定
+ * 测到 malloc 只保证 misalign 字节对齐的情形。
+ */
+struct test_buf {
+   void *base;
+   void *ptr;
+};
+
+static void
+test_buf_alloc(struct test_buf *b, size_t size, unsigned misalign)
+{
+   b->base = calloc(1, size + 64);
+   uintptr_t p = (uintptr_t)b->base;
+   if (misalign)
+      p = ALIGN_POT(p, 32) + misalign;
+   b->ptr = (void *)p;
+}
+
+/* malloc 保证的最小对齐：32 位进程 8 字节，64 位进程 16 字节 */
+static const unsigned malloc_min_align = sizeof(void *) == 8 ? 16 : 8;
+
 static void
 test(unsigned width, unsigned height, unsigned rx, unsigned ry, unsigned rw,
-     unsigned rh, unsigned linear_stride, enum pipe_format format, bool store)
+     unsigned rh, unsigned linear_stride, enum pipe_format format, bool store,
+     unsigned misalign = 0)
 {
    unsigned bpp = util_format_get_blocksize(format);
    unsigned tile_height = util_format_is_compressed(format) ? 4 : 16;
@@ -122,8 +146,12 @@ test(unsigned width, unsigned height, unsigned rx, unsigned ry, unsigned rw,
    unsigned dst_stride = store ? tiled_stride : linear_stride;
    unsigned src_stride = store ? linear_stride : tiled_stride;
 
-   void *tiled = calloc(bpp, tiled_width * tiled_height);
-   void *linear = calloc(bpp, rw * linear_stride);
+   struct test_buf tiled_buf, linear_buf;
+   test_buf_alloc(&tiled_buf, (size_t)bpp * tiled_width * tiled_height,
+                  misalign);
+   test_buf_alloc(&linear_buf, (size_t)bpp * rw * linear_stride, misalign);
+   void *tiled = tiled_buf.ptr;
+   void *linear = linear_buf.ptr;
    void *ref =
       calloc(bpp, store ? (tiled_width * tiled_height) : (rw * linear_stride));
 
@@ -152,17 +180,17 @@ test(unsigned width, unsigned height, unsigned rx, unsigned ry, unsigned rw,
       EXPECT_EQ(memcmp(ref, linear, bpp * rw * linear_stride), 0);
 
    free(ref);
-   free(tiled);
-   free(linear);
+   free(tiled_buf.base);
+   free(linear_buf.base);
 }
 
 static void
 test_ldst(unsigned width, unsigned height, unsigned rx, unsigned ry,
           unsigned rw, unsigned rh, unsigned linear_stride,
-          enum pipe_format format)
+          enum pipe_format format, unsigned misalign = 0)
 {
-   test(width, height, rx, ry, rw, rh, linear_stride, format, true);
-   test(width, height, rx, ry, rw, rh, linear_stride, format, false);
+   test(width, height, rx, ry, rw, rh, linear_stride, format, true, misalign);
+   test(width, height, rx, ry, rw, rh, linear_stride, format, false, misalign);
 }
 
 TEST(UInterleavedTiling, RegulatFormats)
@@ -254,6 +282,29 @@ TEST(UInterleavedTiling, ASTC)
    test_ldst(40, 40, 0, 0, 40, 40, 512, PIPE_FORMAT_ASTC_4x4);
    test_ldst(50, 40, 0, 0, 50, 40, 512, PIPE_FORMAT_ASTC_5x4);
    test_ldst(50, 50, 0, 0, 50, 50, 512, PIPE_FORMAT_ASTC_5x5);
+}
+
+/*
+ * 16 字节的像素与块，线性与平铺两个缓冲都只按 malloc 保证的最小对齐放（32 位
+ * 进程 8 字节）：整块对齐的区域走对齐的快路径，不对齐的区域走逐像素的慢路径，
+ * 两条路径都不得假定比 malloc 更高的对齐。64 位构建里 malloc 的最小对齐是 16
+ * 字节，16 字节像素的几例与普通用例等价，只有末尾 8 字节像素一例测到更低的
+ * 对齐；这一项要在 32 位构建上运行才覆盖到 8 字节对齐的 16 字节像素。
+ */
+TEST(UInterleavedTiling, MallocAlignedBuffers)
+{
+   test_ldst(32, 32, 0, 0, 32, 32, 32 * 16, PIPE_FORMAT_R32G32B32A32_UINT,
+             malloc_min_align);
+   test_ldst(23, 17, 0, 0, 23, 17, 23 * 16, PIPE_FORMAT_R32G32B32A32_UINT,
+             malloc_min_align);
+   test_ldst(23, 17, 3, 1, 13, 7, 369 * 16, PIPE_FORMAT_R32G32B32A32_UNORM,
+             malloc_min_align);
+   test_ldst(32, 32, 4, 8, 16, 12, 512, PIPE_FORMAT_DXT5_RGBA,
+             malloc_min_align);
+   test_ldst(40, 40, 4, 4, 16, 8, 512, PIPE_FORMAT_ASTC_4x4,
+             malloc_min_align);
+   /* 8 字节的像素按 8 字节对齐放 */
+   test_ldst(23, 17, 0, 0, 23, 17, 23 * 8, PIPE_FORMAT_R32G32_UINT, 8);
 }
 
 TEST(UInterleavedTiling, PartialASTC)

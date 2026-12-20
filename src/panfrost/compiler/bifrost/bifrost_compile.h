@@ -76,6 +76,15 @@ void bifrost_compile_shader_nir(nir_shader *nir,
                                 struct util_dynarray *binary,
                                 struct pan_shader_info *info);
 
+/* 走进逐次溢出的着色器按几种调度与预溢出的做法各编一遍（bifrost_compile.c 的
+ * bi_alloc_configs），这是做法的种数 */
+#define BIFROST_ALLOC_CONFIG_COUNT 5
+
+/* 按现在的 BIFROST_MESA_DEBUG，走进逐次溢出的着色器编几遍，即
+ * pan_spill_stats::passes 的取值。关掉压力调度、关掉预溢出或按 16 个寄存器压测
+ * 时，有的做法与缺省的一样，不重复编，少于 BIFROST_ALLOC_CONFIG_COUNT */
+unsigned bifrost_alloc_pass_count(void);
+
 #define VALHAL_EX_FIFO_VARYING_BITS \
    (VARYING_BIT_PSIZ | VARYING_BIT_LAYER | VARYING_BIT_PRIMITIVE_ID)
 

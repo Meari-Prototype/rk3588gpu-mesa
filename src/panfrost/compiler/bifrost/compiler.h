@@ -225,33 +225,43 @@ enum bi_index_type {
    BI_INDEX_FAU = 5
 };
 
+/* rk3588gpu-win：MSVC ABI（clang-cl）的位域规则和 GCC 不同——声明类型大小不同的相邻位域不共用存储单元，枚举位域按 int
+ * 处理（有符号）。照原样 bi_index 会变成 16 字节（bi_index_to_key 的 static_assert 不过），type 里的
+ * BI_INDEX_PASS(4)/BI_INDEX_FAU(5) 读回来变成 -4/-3。MSVC ABI 下这些位域一律用 uint32_t：总共 32 位，布局与
+ * GCC 下相同（8 字节），值也不变号。GCC/clang(Linux) 下不变。 */
+#if defined(_MSC_VER)
+#define BI_INDEX_BF(type) uint32_t
+#else
+#define BI_INDEX_BF(type) type
+#endif
+
 typedef struct {
    uint32_t value;
 
    /* modifiers, should only be set if applicable for a given instruction.
     * For *IDP.v4i8, abs plays the role of sign. For bitwise ops where
     * applicable, neg plays the role of not */
-   bool abs : 1;
-   bool neg : 1;
+   BI_INDEX_BF(bool) abs : 1;
+   BI_INDEX_BF(bool) neg : 1;
 
    /* The last use of a value, should be purged from the register cache.
     * Set by liveness analysis. */
-   bool discard : 1;
+   BI_INDEX_BF(bool) discard : 1;
 
    /* For a source, the swizzle. For a destination, acts a bit like a
     * write mask. Identity for the full 32-bit, H00 for only caring about
     * the lower half, other values unused. */
-   enum bi_swizzle swizzle : 5;
-   uint32_t offset         : 3;
-   enum bi_index_type type : 3;
+   BI_INDEX_BF(enum bi_swizzle) swizzle : 5;
+   uint32_t offset                      : 3;
+   BI_INDEX_BF(enum bi_index_type) type : 3;
 
    /* Last use of an SSA value; similar to discard, but applies to the
     * SSA analysis and does not have any HW restrictions (discard gets
     * sent to the hardware eventually. */
-   bool kill_ssa : 1;
+   BI_INDEX_BF(bool) kill_ssa : 1;
 
    /* Register class */
-   bool memory : 1;
+   BI_INDEX_BF(bool) memory : 1;
 
    /* Must be zeroed so we can hash the whole 64-bits at a time */
    unsigned padding : (32 - 16);
@@ -507,9 +517,37 @@ bi_is_value_equiv(bi_index left, bi_index right)
    }
 }
 
+/*
+ * 去掉活跃性分析写在源上的标注 kill_ssa（这一次读是不是这个值的最后一次读）。
+ * 它不是操作数的一部分：每次 bi_compute_liveness_ssa 都重写，调试构建里
+ * bi_validate 也调它，指令改动之后它就过时。按字节比较或散列操作数之前先去掉，
+ * 结果才不随此前做没做过活跃性分析而变。
+ */
+static inline bi_index
+bi_index_without_kill(bi_index idx)
+{
+   idx.kill_ssa = false;
+   return idx;
+}
+
 #define BI_MAX_VEC   8
 #define BI_MAX_DESTS 4
 #define BI_MAX_SRCS  8
+
+/*
+ * 线程栈访存指令的来源，溢出统计按它分类。着色器自身的访存（NIR 的 scratch）
+ * 是缺省值 0，因此只有溢出代码要显式标注。
+ */
+enum bi_tl_origin {
+   /* 着色器自身的线程栈访存，不是溢出 */
+   BI_TL_SHADER = 0,
+   /* SSA 预溢出的存与取，计入溢出与填充次数 */
+   BI_TL_SPILL_SSA,
+   /* 分配失败后逐次溢出的存与取，计入溢出与填充次数 */
+   BI_TL_SPILL_LCRA,
+   /* 预溢出把 phi 放进线程栈后为它插入的存与取，不计入溢出与填充次数 */
+   BI_TL_SPILL_PHI,
+};
 
 typedef struct {
    /* Must be first */
@@ -547,6 +585,17 @@ typedef struct {
    /* Can we spill the value written here? Used to prevent
     * useless double fills */
    bool no_spill;
+
+   /* 读内存的指令：可以与别的读交换先后。只由知道 NIR 访问标记的发射处置位
+    * （没有 ACCESS_VOLATILE 与 ACCESS_ATOMIC 时）为假的读，压力调度让它们
+    * 彼此保持程序次序，见 bi_pressure_schedule.c 的 create_dag */
+   bool load_reorderable;
+
+   /* 线程栈访存的来源，见 enum bi_tl_origin；其它指令恒为 BI_TL_SHADER */
+   enum bi_tl_origin tl_origin;
+
+   /* 溢出自检（bi_spill_check.c）给指令的编号。0 表示快照之后插入的指令 */
+   uint32_t check_id;
 
    /* On Bifrost: A value of bi_table to override the table, inducing a
     * DTSEL_IMM pair if nonzero.
@@ -904,6 +953,9 @@ typedef struct bi_block {
    /* Scalar liveness indexed by SSA index */
    BITSET_WORD *ssa_live_in;
    BITSET_WORD *ssa_live_out;
+
+   /* 块里非 phi 指令之后同时活着的值的个数的最大值，由最近一次
+    * bi_compute_liveness_ssa 求出 */
    uint32_t ssa_max_live;
 
    /* If true, uses clauses; if false, uses instructions */
@@ -1115,6 +1167,11 @@ typedef struct {
 
    /* Computed after RA */
    uint64_t spill_cost;
+
+   /* 溢出的细分统计。demand、remats、lcra_rounds、ra32_ok、dead_fills、
+    * lcra_refills、loop_entry_spilled 在发生处累加，其余各项在分配结束后由
+    * bi_gather_spill_stats 按指令上的来源标记数出 */
+   struct pan_spill_stats spill_stats;
 } bi_context;
 
 static inline enum bi_round
@@ -1196,6 +1253,22 @@ static inline bi_index
 bi_temp(bi_context *ctx)
 {
    return bi_get_index(ctx->ssa_alloc++);
+}
+
+/* 新值编号，其余字段照 idx，去掉只对源有意义的修饰 */
+static inline bi_index
+bi_temp_like(bi_context *ctx, bi_index idx)
+{
+   idx.value = ctx->ssa_alloc++;
+   /* Reset the fields which don't make sense on a destination.
+    * When the temp replaces a source, bi_replace_index copies these from the
+    * old index.
+    */
+   idx.abs = false;
+   idx.neg = false;
+   idx.swizzle = BI_SWIZZLE_H01;
+   idx.discard = false;
+   return idx;
 }
 
 static inline bi_index
@@ -1431,14 +1504,80 @@ void bi_lower_fau(bi_context *ctx);
 uint64_t bi_instr_read_mask(bi_instr *I, bool staging_only);
 uint64_t bi_instr_write_mask(bi_instr *I);
 void bi_assign_scoreboard(bi_context *ctx);
-void bi_register_allocate(bi_context *ctx);
+
+/*
+ * 寄存器分配之前两步调度与 SSA 预溢出的做法，缺省的一种各项为 0。各种做法在
+ * 不同的着色器上各有胜负，bi_compile_variant_nir 对走进逐次溢出的着色器按
+ * bi_alloc_configs 里的每一种各编一遍，留下结果最好的一遍。
+ */
+struct bi_alloc_config {
+   /* bi_iterator_schedule 只移计数：唯一的寄存器源是循环携带的值本身的指令。
+    * 另有寄存器源的（累加器的乘加）留在原位 */
+   bool iterator_counters_only;
+
+   /* bi_pressure_schedule 在原次序与读串成链的贪心结果之间，先比超出
+    * BI_MAX_REGS 的部分，相同时再比最大压力；为假时只比最大压力 */
+   bool pressure_excess_first;
+
+   /* bi_pressure_schedule 只用读串成链的图，不排读与读之间不加依赖的图 */
+   bool pressure_chain_reads;
+
+   /* SSA 预溢出把寄存器需求压到的个数；0 表示 BI_MAX_REGS。设了
+    * BIFROST_MESA_DEBUG=spill 时一律是 16 */
+   unsigned ssa_spill_regs;
+};
+
+/*
+ * 寄存器分配，SSA 预溢出按 cfg->ssa_spill_regs 做。cost_limit 是调用方手里另一
+ * 种分配的溢出代价：逐次溢出的代价一超过它就放弃这一遍、返回假，这时程序处于
+ * 半途，调用方要换回别的状态。不限时传 UINT64_MAX，必定返回真。
+ */
+bool bi_register_allocate(bi_context *ctx, const struct bi_alloc_config *cfg,
+                          uint64_t cost_limit);
+
+/* 出 SSA：phi 降成各前驱末尾的拷贝，返回第一个 phi 寄存器的编号。每个 phi 只占
+ * 一个寄存器（前端只建 32 位以内的 phi，SSA 预溢出与 bi_repair_ssa 不建宽 phi），
+ * 拷贝都是一个字。由 bi_register_allocate 调用；不是 static 是为了让单测直接调用 */
+unsigned bi_out_of_ssa(bi_context *ctx);
 void va_optimize(bi_context *ctx);
 void va_lower_split_64bit(bi_context *ctx);
 
+/*
+ * 寄存器分配之前与之中会改动的程序状态。从同一个起点把其后的几步做几遍、留下
+ * 其中一遍时，用它保存起点与各遍的结果（bi_ir_state_clone、bi_ir_state_swap）。
+ *
+ * 除了各块的指令与 ctx 上的几项计数，还含一项会从一遍留到下一遍的状态：
+ * has_spill_pcopy_reserved（SSA 预溢出置位，寄存器需求的估算按它多算 8 个）。
+ * 不把它换回起点时，后一遍看到的是前几遍留下的值：语料里 114 个着色器的寄存器
+ * 需求与二进制与单独编这一遍时不同。
+ *
+ * 不在其内的：控制流图（块与边），从起点到分配完成的各步都不增删块；活跃性分析
+ * 结果（各块的 ssa_live_in、ssa_live_out、ssa_max_live 与源上的 kill_ssa），
+ * 用到它们的各步在用之前都重新求一遍，比较两份程序时也不看 kill_ssa。
+ */
+struct bi_ir_state {
+   /* 每个块的指令表，下标是 bi_block::index，共 num_blocks 项 */
+   unsigned num_blocks;
+   struct list_head *instrs;
+
+   unsigned ssa_alloc, spills, fills, tls_size, work_reg_count;
+   uint64_t spill_cost;
+   bool has_spill_pcopy_reserved;
+   struct pan_spill_stats stats;
+};
+
+struct bi_ir_state bi_ir_state_clone(bi_context *ctx, void *mem_ctx);
+void bi_ir_state_swap(bi_context *ctx, struct bi_ir_state *state);
+void bi_ir_state_free_instrs(struct bi_ir_state *state);
+bool bi_ir_state_same_instrs(bi_context *ctx, const struct bi_ir_state *state);
+
 void bi_lower_opt_instructions(bi_context *ctx);
 
-void bi_iterator_schedule(bi_context *ctx);
-void bi_pressure_schedule(bi_context *ctx);
+void bi_iterator_schedule(bi_context *ctx, bool counters_only);
+void bi_pressure_schedule(bi_context *ctx, const struct bi_alloc_config *cfg);
+unsigned bi_pressure_schedule_deps(bi_context *ctx, bi_block *block,
+                                   void *memctx, bi_instr ***order,
+                                   bool **deps);
 void bi_schedule(bi_context *ctx);
 bool bi_can_fma(bi_instr *ins);
 bool bi_can_add(bi_instr *ins);
@@ -1478,6 +1617,16 @@ uint64_t MUST_CHECK bi_postra_liveness_ins(uint64_t live, bi_instr *ins);
 
 /* SSA spilling; returns number of spilled registers */
 unsigned bi_spill_ssa(bi_context *ctx, unsigned num_registers, unsigned tls_size);
+
+/* SSA 预溢出之后重建 SSA，见 bi_repair_ssa.c、bi_reindex_ssa.c */
+void bi_repair_ssa(bi_context *ctx);
+void bi_reindex_ssa(bi_context *ctx);
+
+/* 溢出代码的自检，见 bi_spill_check.c */
+struct bi_spill_check;
+struct bi_spill_check *bi_spill_check_begin(bi_context *ctx);
+bool bi_spill_check_run(bi_context *ctx, struct bi_spill_check *snap,
+                        const char *stage);
 
 /* Layout */
 
@@ -1691,8 +1840,15 @@ bi_init_builder(bi_context *ctx, bi_cursor cursor)
 }
 
 /* insert load/store for spills */
-bi_instr *bi_load_tl(bi_builder *b, unsigned bits, bi_index dst, unsigned offset);
-void bi_store_tl(bi_builder *b, unsigned bits, bi_index src, unsigned offset);
+bi_instr *bi_load_tl(bi_builder *b, unsigned bits, bi_index dst,
+                     unsigned offset, enum bi_tl_origin origin);
+bi_instr *bi_store_tl(bi_builder *b, unsigned bits, bi_index src,
+                      unsigned offset, enum bi_tl_origin origin);
+void bi_valhall_add_seg_addr(bi_builder *b, enum bir_fau fau, bi_index offset,
+                             bool paired, bool no_spill, bi_index *addr_lo,
+                             bi_index *addr_hi);
+void bi_handle_segment(bi_builder *b, bi_index *addr_lo, bi_index *addr_hi,
+                       enum bi_seg seg, int16_t *offset);
 
 /* Insert an instruction at the cursor and move the cursor */
 
@@ -1762,6 +1918,7 @@ bool bi_lower_divergent_indirects(nir_shader *shader, unsigned lanes);
 
 void bi_find_loop_blocks(const bi_context *ctx, bi_block *header,
                          BITSET_WORD *out);
+uint32_t *bi_calc_block_loop_depths(bi_context *ctx, void *mem_ctx);
 
 #ifdef __cplusplus
 } /* extern C */

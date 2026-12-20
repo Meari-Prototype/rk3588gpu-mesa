@@ -341,6 +341,398 @@ TEST(Layout, ImplicitLayoutLinearASTC5x5)
    EXPECT_EQ(l.slices[0].size_B, 1920);
 }
 
+/* 64 KiB 交错布局（DRM_FORMAT_MOD_ARM_INTERLEAVED_64K）。期望值用脚本按上游
+ * pan_mod.c 的规则算出：块宽高只按块字节数取，每级行距 = 宽方向块数 × 65536，级字节数 = 高方向块数 × 行距，层距 = 各级
+ * 字节数之和。Mali-G610 是 v10。 */
+#define IL64K_ARCH 10
+#define IL64K_TILE 0x10000u
+/* Mali-G610 的 GPU_ID（开发板实测） */
+#define IL64K_GPU_ID 0xa8670005u
+
+static struct pan_image_props
+il64k_props(enum pipe_format format, unsigned width, unsigned height,
+            unsigned levels, unsigned layers)
+{
+   struct pan_image_props p = {
+      .modifier = DRM_FORMAT_MOD_ARM_INTERLEAVED_64K,
+      .format = format,
+      .extent_px = {
+         .width = width,
+         .height = height,
+         .depth = 1,
+      },
+      .nr_samples = 1,
+      .dim = MALI_TEXTURE_DIMENSION_2D,
+      .nr_slices = levels,
+      .array_size = layers,
+   };
+   return p;
+}
+
+/* 每级的起点、字节数、行距与面距都是整块 */
+static void
+il64k_expect_tile_aligned(const struct pan_image_props *p,
+                          const struct pan_image_layout *l)
+{
+   for (unsigned i = 0; i < p->nr_slices; i++) {
+      EXPECT_EQ(l->slices[i].offset_B % IL64K_TILE, 0) << "level " << i;
+      EXPECT_EQ(l->slices[i].size_B % IL64K_TILE, 0) << "level " << i;
+      EXPECT_EQ(l->slices[i].tiled_or_linear.row_stride_B % IL64K_TILE, 0)
+         << "level " << i;
+      EXPECT_EQ(l->slices[i].tiled_or_linear.surface_stride_B % IL64K_TILE, 0)
+         << "level " << i;
+   }
+   EXPECT_EQ(l->array_stride_B % IL64K_TILE, 0);
+}
+
+/* 开发板实测输入：D3D12 保留纹理 Format=71（BC1_UNORM）2048x2048 12 级，
+ * PanVK 格式查询 format=133（BC1_RGBA_UNORM_BLOCK）同一尺寸。块 512x256 像素。 */
+TEST(Layout, Interleaved64kBC1Board)
+{
+   struct pan_image_props p =
+      il64k_props(PIPE_FORMAT_DXT1_RGBA, 2048, 2048, 12, 1);
+   struct pan_image_layout l = {};
+
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &p, 0, NULL, &l));
+
+   EXPECT_EQ(l.slices[0].offset_B, 0x0);
+   EXPECT_EQ(l.slices[0].size_B, 0x200000);
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x40000);
+   EXPECT_EQ(l.slices[0].tiled_or_linear.surface_stride_B, 0x200000);
+   EXPECT_EQ(l.slices[1].offset_B, 0x200000);
+   EXPECT_EQ(l.slices[1].size_B, 0x80000);
+   EXPECT_EQ(l.slices[1].tiled_or_linear.row_stride_B, 0x20000);
+   EXPECT_EQ(l.slices[2].offset_B, 0x280000);
+   EXPECT_EQ(l.slices[2].size_B, 0x20000);
+   EXPECT_EQ(l.slices[2].tiled_or_linear.row_stride_B, 0x10000);
+   EXPECT_EQ(l.slices[3].offset_B, 0x2a0000);
+   /* 第 3～11 级各一块 */
+   for (unsigned i = 3; i < 12; i++) {
+      EXPECT_EQ(l.slices[i].offset_B, 0x2a0000 + (i - 3) * IL64K_TILE)
+         << "level " << i;
+      EXPECT_EQ(l.slices[i].size_B, IL64K_TILE) << "level " << i;
+   }
+   EXPECT_EQ(l.array_stride_B, 0x330000);
+   EXPECT_EQ(l.data_size_B, 0x330000);
+   il64k_expect_tile_aligned(&p, &l);
+
+   /* 与 BC1 块字节数相同的 UINT 视图格式块宽高相同（按纹素块计） */
+   struct pan_image_block_size bc1 =
+      pan_interleaved_64k_tile_size_el(PIPE_FORMAT_DXT1_RGBA);
+   struct pan_image_block_size rg32 =
+      pan_interleaved_64k_tile_size_el(PIPE_FORMAT_R32G32_UINT);
+   EXPECT_EQ(bc1.width, 128);
+   EXPECT_EQ(bc1.height, 64);
+   EXPECT_EQ(rg32.width, bc1.width);
+   EXPECT_EQ(rg32.height, bc1.height);
+}
+
+TEST(Layout, Interleaved64kOtherFormats)
+{
+   struct pan_image_layout l = {};
+
+   struct pan_image_props rgba_mips =
+      il64k_props(PIPE_FORMAT_R8G8B8A8_UNORM, 256, 256, 9, 1);
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &rgba_mips, 0, NULL, &l));
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x20000);
+   EXPECT_EQ(l.slices[1].offset_B, 0x40000);
+   EXPECT_EQ(l.array_stride_B, 0xc0000);
+   il64k_expect_tile_aligned(&rgba_mips, &l);
+
+   struct pan_image_props rgba_layers =
+      il64k_props(PIPE_FORMAT_R8G8B8A8_UNORM, 512, 512, 3, 2);
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &rgba_layers, 0, NULL, &l));
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x40000);
+   EXPECT_EQ(l.slices[1].offset_B, 0x100000);
+   EXPECT_EQ(l.slices[2].offset_B, 0x140000);
+   EXPECT_EQ(l.array_stride_B, 0x150000);
+   EXPECT_EQ(l.data_size_B, 0x2a0000);
+   il64k_expect_tile_aligned(&rgba_layers, &l);
+
+   struct pan_image_props rgba16f =
+      il64k_props(PIPE_FORMAT_R16G16B16A16_FLOAT, 512, 256, 10, 1);
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &rgba16f, 0, NULL, &l));
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x40000);
+   EXPECT_EQ(l.slices[0].size_B, 0x100000);
+   EXPECT_EQ(l.array_stride_B, 0x1c0000);
+   il64k_expect_tile_aligned(&rgba16f, &l);
+
+   struct pan_image_props r8 =
+      il64k_props(PIPE_FORMAT_R8_UNORM, 4096, 4096, 13, 1);
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &r8, 0, NULL, &l));
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x100000);
+   EXPECT_EQ(l.slices[4].offset_B, 0x1540000);
+   EXPECT_EQ(l.array_stride_B, 0x15d0000);
+   il64k_expect_tile_aligned(&r8, &l);
+}
+
+/* 显式行距：整块且放得下一行块时照用，否则拒绝 */
+TEST(Layout, Interleaved64kExplicitPitch)
+{
+   /* 拒绝项的原因行不写到 stderr */
+   os_set_option("MESA_LOG", "null", false);
+
+   struct pan_image_props p =
+      il64k_props(PIPE_FORMAT_R8G8B8A8_UNORM, 512, 512, 1, 1);
+   struct pan_image_layout l = {};
+   struct pan_image_layout_constraints c = {};
+
+   c.wsi_row_pitch_B = 0x50000;
+   ASSERT_TRUE(layout_init(IL64K_ARCH, &p, 0, &c, &l));
+   EXPECT_EQ(l.slices[0].tiled_or_linear.row_stride_B, 0x50000);
+   EXPECT_EQ(l.slices[0].tiled_or_linear.surface_stride_B, 4 * 0x50000);
+   EXPECT_EQ(pan_interleaved_64k_tile_size_el(p.format).width, 128);
+
+   /* 4 块宽要 0x40000 字节 */
+   c.wsi_row_pitch_B = 0x30000;
+   EXPECT_FALSE(layout_init(IL64K_ARCH, &p, 0, &c, &l));
+   c.wsi_row_pitch_B = 0x40001;
+   EXPECT_FALSE(layout_init(IL64K_ARCH, &p, 0, &c, &l));
+}
+
+/* 处理表的判定：开发板实测输入选得出，每种拒绝项各一例并给出原因。用途都带
+ * standard_sparse_mapping_granularity（稀疏驻留图像），不带时的判定见
+ * Interleaved64kSparseMappingUsage。 */
+TEST(Layout, Interleaved64kTestProps)
+{
+   os_set_option("MESA_LOG", "null", false);
+
+   struct pan_kmod_dev_props dprops = {};
+   dprops.gpu_id = IL64K_GPU_ID;
+   ASSERT_EQ(pan_arch(dprops.gpu_id), IL64K_ARCH);
+
+   struct pan_image_usage usage = {};
+   usage.bind = PAN_BIND_SAMPLER_VIEW;
+   usage.standard_sparse_mapping_granularity = true;
+
+   /* 开发板实测输入：BC1 2048x2048 12 级；vkcompute -sparse 的 R8G8B8A8_UNORM
+    * 512x512 1 级 */
+   struct pan_image_props bc1 =
+      il64k_props(PIPE_FORMAT_DXT1_RGBA, 2048, 2048, 12, 1);
+   EXPECT_EQ(pan_interleaved_64k_check(&bc1, &usage),
+             PAN_INTERLEAVED_64K_SUPPORTED);
+   EXPECT_EQ(pan_image_test_props(&dprops, &bc1, &usage), PAN_MOD_OPTIMAL);
+   struct pan_image_props rgba =
+      il64k_props(PIPE_FORMAT_R8G8B8A8_UNORM, 512, 512, 1, 1);
+   EXPECT_EQ(pan_image_test_props(&dprops, &rgba, &usage), PAN_MOD_OPTIMAL);
+
+   /* 宽不到一块（128 像素）的一半：不是最优，但仍可用 */
+   struct pan_image_props thin =
+      il64k_props(PIPE_FORMAT_R8G8B8A8_UNORM, 32, 512, 1, 1);
+   EXPECT_EQ(pan_image_test_props(&dprops, &thin, &usage),
+             PAN_MOD_NOT_OPTIMAL);
+
+   struct pan_image_props msaa = rgba;
+   msaa.nr_samples = 4;
+   EXPECT_EQ(pan_interleaved_64k_check(&msaa, &usage),
+             PAN_INTERLEAVED_64K_REFUSE_MSAA);
+   EXPECT_EQ(pan_image_test_props(&dprops, &msaa, &usage),
+             PAN_MOD_NOT_SUPPORTED);
+
+   struct pan_image_props nv12 =
+      il64k_props(PIPE_FORMAT_NV12, 512, 512, 1, 1);
+   EXPECT_EQ(pan_interleaved_64k_check(&nv12, &usage),
+             PAN_INTERLEAVED_64K_REFUSE_YUV);
+   EXPECT_EQ(pan_image_test_props(&dprops, &nv12, &usage),
+             PAN_MOD_NOT_SUPPORTED);
+
+   struct pan_image_props crc = rgba;
+   crc.crc = true;
+   EXPECT_EQ(pan_interleaved_64k_check(&crc, &usage),
+             PAN_INTERLEAVED_64K_REFUSE_CRC);
+   EXPECT_EQ(pan_image_test_props(&dprops, &crc, &usage),
+             PAN_MOD_NOT_SUPPORTED);
+
+   /* 12 字节的块不是 2 的幂 */
+   struct pan_image_props rgb32f =
+      il64k_props(PIPE_FORMAT_R32G32B32_FLOAT, 512, 512, 1, 1);
+   EXPECT_EQ(pan_interleaved_64k_check(&rgb32f, &usage),
+             PAN_INTERLEAVED_64K_REFUSE_BLOCK_SIZE);
+   EXPECT_EQ(pan_image_test_props(&dprops, &rgb32f, &usage),
+             PAN_MOD_NOT_SUPPORTED);
+   EXPECT_EQ(pan_interleaved_64k_tile_size_el(rgb32f.format).width, 0);
+   struct pan_image_layout l = {};
+   EXPECT_FALSE(layout_init(IL64K_ARCH, &rgb32f, 0, NULL, &l));
+
+   /* 主机拷贝与 WSI 不收 */
+   struct pan_image_usage host = usage;
+   host.host_copy = true;
+   EXPECT_EQ(pan_image_test_props(&dprops, &rgba, &host),
+             PAN_MOD_NOT_SUPPORTED);
+   struct pan_image_usage wsi = usage;
+   wsi.wsi = true;
+   EXPECT_EQ(pan_image_test_props(&dprops, &rgba, &wsi),
+             PAN_MOD_NOT_SUPPORTED);
+
+   /* 每种拒绝都有原因文字，支持时没有 */
+   for (unsigned r = PAN_INTERLEAVED_64K_REFUSE_NOT_SPARSE;
+        r < PAN_INTERLEAVED_64K_REFUSE_COUNT; r++)
+      EXPECT_NE(pan_interleaved_64k_refusal_reason(
+                   (enum pan_interleaved_64k_refusal)r),
+                nullptr)
+         << "refusal " << r;
+   EXPECT_EQ(pan_interleaved_64k_refusal_reason(PAN_INTERLEAVED_64K_SUPPORTED),
+             nullptr);
+
+   /* v10 以前没有这一项 */
+   EXPECT_EQ(pan_mod_get_handler(9, DRM_FORMAT_MOD_ARM_INTERLEAVED_64K),
+             nullptr);
+}
+
+/* 用途位 standard_sparse_mapping_granularity：带时只收 64K，U 形交错与线性不收；
+ * 不带时 64K 不收，U 形交错与线性照旧。输入是开发板实测的 BC1 2048x2048 12 级，
+ * 用途按开发板实测的 usage=0x7（TRANSFER_SRC | TRANSFER_DST | SAMPLED）取
+ * PAN_BIND_SAMPLER_VIEW。 */
+TEST(Layout, Interleaved64kSparseMappingUsage)
+{
+   os_set_option("MESA_LOG", "null", false);
+
+   struct pan_kmod_dev_props dprops = {};
+   dprops.gpu_id = IL64K_GPU_ID;
+   ASSERT_EQ(pan_arch(dprops.gpu_id), IL64K_ARCH);
+
+   struct pan_image_usage plain = {};
+   plain.bind = PAN_BIND_SAMPLER_VIEW;
+   struct pan_image_usage sparse = plain;
+   sparse.standard_sparse_mapping_granularity = true;
+
+   struct pan_image_props il64k =
+      il64k_props(PIPE_FORMAT_DXT1_RGBA, 2048, 2048, 12, 1);
+   struct pan_image_props u_tiled = il64k;
+   u_tiled.modifier = DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED;
+   struct pan_image_props linear = il64k;
+   linear.modifier = DRM_FORMAT_MOD_LINEAR;
+
+   /* 不带：64K 不收并给出原因；NULL 用途同样按不带判（gallium 的查询走这条） */
+   EXPECT_EQ(pan_interleaved_64k_check(&il64k, &plain),
+             PAN_INTERLEAVED_64K_REFUSE_NOT_SPARSE);
+   EXPECT_EQ(pan_interleaved_64k_check(&il64k, NULL),
+             PAN_INTERLEAVED_64K_REFUSE_NOT_SPARSE);
+   EXPECT_NE(pan_interleaved_64k_refusal_reason(
+                PAN_INTERLEAVED_64K_REFUSE_NOT_SPARSE),
+             nullptr);
+   EXPECT_EQ(pan_image_test_props(&dprops, &il64k, &plain),
+             PAN_MOD_NOT_SUPPORTED);
+   EXPECT_EQ(pan_image_test_props(&dprops, &il64k, NULL),
+             PAN_MOD_NOT_SUPPORTED);
+   EXPECT_FALSE(pan_image_test_modifier_with_format(
+      &dprops, DRM_FORMAT_MOD_ARM_INTERLEAVED_64K, PIPE_FORMAT_DXT1_RGBA));
+
+   /* 不带：U 形交错与线性照旧 */
+   EXPECT_EQ(pan_image_sparse_mapping_refusal_reason(u_tiled.modifier, &plain),
+             nullptr);
+   EXPECT_EQ(pan_image_test_props(&dprops, &u_tiled, &plain),
+             PAN_MOD_OPTIMAL);
+   EXPECT_EQ(pan_image_test_props(&dprops, &linear, &plain), PAN_MOD_OPTIMAL);
+   EXPECT_EQ(pan_image_test_props(&dprops, &linear, NULL), PAN_MOD_OPTIMAL);
+
+   /* 带：64K 收，U 形交错与线性不收并给出原因 */
+   EXPECT_EQ(pan_image_sparse_mapping_refusal_reason(il64k.modifier, &sparse),
+             nullptr);
+   EXPECT_EQ(pan_image_test_props(&dprops, &il64k, &sparse), PAN_MOD_OPTIMAL);
+   EXPECT_NE(pan_image_sparse_mapping_refusal_reason(u_tiled.modifier, &sparse),
+             nullptr);
+   EXPECT_EQ(pan_image_test_props(&dprops, &u_tiled, &sparse),
+             PAN_MOD_NOT_SUPPORTED);
+   EXPECT_NE(pan_image_sparse_mapping_refusal_reason(linear.modifier, &sparse),
+             nullptr);
+   EXPECT_EQ(pan_image_test_props(&dprops, &linear, &sparse),
+             PAN_MOD_NOT_SUPPORTED);
+}
+
+/* v10 每级不超过 4 GiB，但各级之和可以超过 4 GiB。第 2 级起点落在 4 GiB 之上，
+ * 按 32 位对齐量取整会丢掉起点的高 32 位，使该级与第 0 级重叠。两层，层距按
+ * 64 KiB 取整。期望值用脚本算出，RGBA32F 每像素 16 B，三级的宽高为
+ * 16384 x 16368、8192 x 8184、4096 x 4092：
+ *   - 线性：各级字节数 4290772992、1072693248、268173312；
+ *   - 16x16 块交错：高按 16 行取整为 16368、8192、4096，各级字节数
+ *     4290772992、1073741824、268435456。
+ * 两种的三级之和本身都是 64 KiB 的整数倍，层距等于三级之和。 */
+#define ABOVE4G_ARCH 10
+
+static struct pan_image_props
+above4g_props(uint64_t modifier, enum pipe_format format, unsigned width,
+              unsigned height)
+{
+   struct pan_image_props p = {
+      .modifier = modifier,
+      .format = format,
+      .extent_px = {
+         .width = width,
+         .height = height,
+         .depth = 1,
+      },
+      .nr_samples = 1,
+      .dim = MALI_TEXTURE_DIMENSION_2D,
+      .nr_slices = 3,
+      .array_size = 2,
+   };
+   return p;
+}
+
+static void
+above4g_expect(const struct pan_image_layout *l, uint64_t size0,
+               uint64_t size1, uint64_t size2, uint64_t offset2,
+               uint64_t array_stride, uint64_t data_size)
+{
+   EXPECT_EQ(l->slices[0].offset_B, 0ull);
+   EXPECT_EQ(l->slices[0].size_B, size0);
+   EXPECT_EQ(l->slices[1].offset_B, size0);
+   EXPECT_EQ(l->slices[1].size_B, size1);
+   EXPECT_EQ(l->slices[2].offset_B, offset2);
+   EXPECT_EQ(l->slices[2].size_B, size2);
+   EXPECT_EQ(l->array_stride_B, array_stride);
+   EXPECT_EQ(l->data_size_B, data_size);
+}
+
+TEST(Layout, Above4GiBSliceOffsetLinear)
+{
+   struct pan_image_props p = above4g_props(
+      DRM_FORMAT_MOD_LINEAR, PIPE_FORMAT_R32G32B32A32_FLOAT, 16384, 16368);
+   struct pan_image_layout_constraints c = {};
+   struct pan_image_layout l = {};
+
+   c.array_align_B = 0x10000;
+   ASSERT_TRUE(layout_init(ABOVE4G_ARCH, &p, 0, &c, &l));
+   above4g_expect(&l, 4290772992ull, 1072693248ull, 268173312ull,
+                  5363466240ull, 5631639552ull, 11263279104ull);
+}
+
+TEST(Layout, Above4GiBSliceOffsetUTiled)
+{
+   struct pan_image_props p =
+      above4g_props(DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED,
+                    PIPE_FORMAT_R32G32B32A32_FLOAT, 16384, 16368);
+   struct pan_image_layout_constraints c = {};
+   struct pan_image_layout l = {};
+
+   c.array_align_B = 0x10000;
+   ASSERT_TRUE(layout_init(ABOVE4G_ARCH, &p, 0, &c, &l));
+   above4g_expect(&l, 4290772992ull, 1073741824ull, 268435456ull,
+                  5364514816ull, 5632950272ull, 11265900544ull);
+}
+
+/* AFBC 16x16 RGBA8 32768 x 32000：第 0 级头 65536000 B + 体 4194304000 B，
+ * 第 1 级头 16384000 B + 体 1048576000 B，两级都是 4 KiB 的整数倍，各级首尾
+ * 相接，第 2 级起点 5324800000 在 4 GiB 之上。 */
+TEST(Layout, Above4GiBSliceOffsetAFBC)
+{
+   struct pan_image_props p = above4g_props(
+      DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                              AFBC_FORMAT_MOD_SPARSE),
+      PIPE_FORMAT_R8G8B8A8_UNORM, 32768, 32000);
+   struct pan_image_layout l = {};
+
+   ASSERT_TRUE(layout_init(ABOVE4G_ARCH, &p, 0, NULL, &l));
+   EXPECT_EQ(l.slices[1].offset_B, 4259840000ull);
+   EXPECT_EQ(l.slices[2].offset_B, 5324800000ull);
+   for (unsigned i = 0; i + 1 < p.nr_slices; i++) {
+      EXPECT_EQ(l.slices[i + 1].offset_B,
+                l.slices[i].offset_B + l.slices[i].size_B)
+         << "level " << i;
+   }
+}
+
 /* dEQP-GLES3.functional.texture.format.unsized.rgba_unsigned_byte_3d_pot */
 TEST(AFBCLayout, Linear3D)
 {
@@ -573,6 +965,9 @@ format_can_do_mod(unsigned arch, enum pipe_format format, unsigned plane_idx,
       return pan_afbc_format(arch, format, plane_idx) != PAN_AFBC_MODE_INVALID;
    } else if (drm_is_afrc(modifier)) {
       return arch >= 10 && pan_afrc_supports_format(format);
+   } else if (modifier == DRM_FORMAT_MOD_ARM_INTERLEAVED_64K) {
+      /* 64 KiB 交错布局不做 WSI 导入导出（照上游） */
+      return false;
    } else {
       assert(modifier == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED ||
              modifier == DRM_FORMAT_MOD_LINEAR);
@@ -1169,4 +1564,130 @@ TEST(AFBCP, PayloadLayout)
       ASSERT_EQ(layout[i].size, expected_layout[i].size);
       ASSERT_EQ(layout[i].offset, expected_layout[i].offset);
    }
+}
+
+/* ---- AFBC 主表面布局算例 --------------------------------------------------------
+ * 宽高是开发板实测的常见模式与两个最小尺寸（1920x1080、3840x2160、2560x1440、
+ * 1280x720、1366x768、17x17、16x16），内核单测用同一组数。四个量按下列公式算出：
+ * Wb = ⌈宽/16⌉、Hb = ⌈高/16⌉；行距 = Wb × 64；头长 = Wb × Hb × 16；
+ * 数据区偏移 = 头长按 128 向上对齐；总长 = 偏移 + Wb × Hb × 1024。
+ * 四个量都由 panfrost 自己的布局初始化重算，G610 是 v10（arch = 10）。
+ * R10G10B10A2_UNORM 同为每像素 4 字节，布局与 B8G8R8A8_UNORM 逐字节相同。 */
+static const uint64_t afbc_primary_modifier =
+   DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                           AFBC_FORMAT_MOD_YTR | AFBC_FORMAT_MOD_SPARSE);
+
+/* 修饰符字面量：DRM_FORMAT_MOD_VENDOR_ARM(0x08) + 16x16(1) + YTR(1<<4)
+ * + SPARSE(1<<6) = 0x51。[参考: include/drm-uapi/drm_fourcc.h] */
+static_assert(afbc_primary_modifier == 0x0800000000000051ull,
+              "AFBC primary modifier must match the kernel surface modifier");
+
+struct afbc_primary_example {
+   unsigned width, height;
+   uint32_t wsi_row_pitch_B;
+   uint32_t header_size_B;
+   uint32_t body_offset_B;
+   uint64_t total_size_B;
+};
+
+/* 开发板实测宽高 + 按上面公式算出的数值（行距、头长、总长），偏移按公式补齐。 */
+static const struct afbc_primary_example afbc_primary_examples[] = {
+   { 1920, 1080,  7680, 130560, 130560,  8486400 },
+   { 3840, 2160, 15360, 518400, 518400, 33696000 },
+   { 2560, 1440, 10240, 230400, 230400, 14976000 },
+   { 1280,  720,  5120,  57600,  57600,  3744000 },
+   { 1366,  768,  5504,  66048,  66048,  4293120 },
+   {   17,   17,   128,     64,    128,     4224 },
+   {   16,   16,    64,     16,    128,     1152 },
+};
+
+static bool
+afbc_primary_layout_init(enum pipe_format format,
+                         const struct afbc_primary_example *c,
+                         uint64_t modifier,
+                         struct pan_image_layout *layout,
+                         uint32_t *wsi_row_pitch_B)
+{
+   struct pan_image_plane plane = {};
+   struct pan_image img = {
+      .props = {
+         .modifier = modifier,
+         .format = format,
+         .extent_px = { .width = c->width, .height = c->height, .depth = 1 },
+         .nr_samples = 1,
+         .dim = MALI_TEXTURE_DIMENSION_2D,
+         .nr_slices = 1,
+         .array_size = 1,
+      },
+      .mod_handler = pan_mod_get_handler(10, modifier),
+   };
+   img.planes[0] = &plane;
+
+   if (!img.mod_handler ||
+       !pan_image_layout_init(10, &img, 0, NULL))
+      return false;
+
+   *layout = plane.layout;
+   *wsi_row_pitch_B = pan_image_get_wsi_row_pitch(&img, 0, 0);
+   return true;
+}
+
+static void
+check_afbc_primary_examples(enum pipe_format format)
+{
+   for (unsigned i = 0; i < ARRAY_SIZE(afbc_primary_examples); ++i) {
+      const struct afbc_primary_example *c = &afbc_primary_examples[i];
+      struct pan_image_layout l = {};
+      uint32_t wsi = 0;
+
+      ASSERT_TRUE(afbc_primary_layout_init(format, c, afbc_primary_modifier,
+                                           &l, &wsi))
+         << "example " << i << ": " << c->width << "x" << c->height;
+      EXPECT_EQ(wsi, c->wsi_row_pitch_B);
+      EXPECT_EQ(l.slices[0].afbc.header.surface_size_B, c->header_size_B);
+      EXPECT_EQ(pan_afbc_body_offset(10, afbc_primary_modifier,
+                                     l.slices[0].afbc.header.surface_size_B),
+                c->body_offset_B);
+      EXPECT_EQ(l.slices[0].size_B, c->total_size_B);
+
+      /* 总长 = 数据区偏移 + 数据区长（Wb × Hb × 1024 字节）。 */
+      const unsigned wb = (c->width + 15) / 16;
+      const unsigned hb = (c->height + 15) / 16;
+      EXPECT_EQ(l.slices[0].size_B,
+                (uint64_t)c->body_offset_B + (uint64_t)wb * hb * 1024);
+   }
+}
+
+TEST(AFBCLayout, PrimaryExamplesB8G8R8A8)
+{
+   check_afbc_primary_examples(PIPE_FORMAT_B8G8R8A8_UNORM);
+}
+
+TEST(AFBCLayout, PrimaryExamplesR10G10B10A2)
+{
+   check_afbc_primary_examples(PIPE_FORMAT_R10G10B10A2_UNORM);
+}
+
+TEST(AFBCLayout, PrimaryModifierAndFormat)
+{
+   /* 算例只认 16x16 | YTR | SPARSE 这一种修饰符；SPLIT、TILED、32x8 与
+    * INVALID 的字面量都不同，内核与前端都不认它们做扫描。 */
+   EXPECT_EQ(afbc_primary_modifier, 0x0800000000000051ull);
+   EXPECT_NE(afbc_primary_modifier,
+             DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                                     AFBC_FORMAT_MOD_SPLIT | AFBC_FORMAT_MOD_SPARSE |
+                                     AFBC_FORMAT_MOD_YTR));
+   EXPECT_NE(afbc_primary_modifier,
+             DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_16x16 |
+                                     AFBC_FORMAT_MOD_TILED | AFBC_FORMAT_MOD_SPARSE |
+                                     AFBC_FORMAT_MOD_YTR));
+   EXPECT_NE(afbc_primary_modifier,
+             DRM_FORMAT_MOD_ARM_AFBC(AFBC_FORMAT_MOD_BLOCK_SIZE_32x8 |
+                                     AFBC_FORMAT_MOD_SPARSE | AFBC_FORMAT_MOD_YTR));
+   EXPECT_NE(afbc_primary_modifier, DRM_FORMAT_MOD_INVALID);
+
+   /* 两种算例格式能作 AFBC，格式表里没有的格式不行。 */
+   EXPECT_TRUE(pan_afbc_supports_format(10, PIPE_FORMAT_B8G8R8A8_UNORM));
+   EXPECT_TRUE(pan_afbc_supports_format(10, PIPE_FORMAT_R10G10B10A2_UNORM));
+   EXPECT_FALSE(pan_afbc_supports_format(10, PIPE_FORMAT_NONE));
 }

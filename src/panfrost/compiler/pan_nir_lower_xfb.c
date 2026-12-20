@@ -4,6 +4,7 @@
  */
 
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_xfb_info.h"
 #include "pan_nir.h"
 
 static void
@@ -12,10 +13,10 @@ lower_xfb_output(nir_builder *b, nir_intrinsic_instr *intr,
                  unsigned buffer, unsigned offset_words)
 {
    assert(buffer < MAX_XFB_BUFFERS);
-   assert(nir_intrinsic_component(intr) == 0); // TODO
 
-   /* Transform feedback info in units of words, convert to bytes. */
-   uint16_t stride = b->shader->info.xfb_stride[buffer] * 4;
+   /* 字节步长取 nir_xfb_info（16 位），不经 8 位 dword 的 shader_info.xfb_stride：
+    * 后者放不下 1 KiB 以上的步长（D3D11 允许到 2048 字节） */
+   uint16_t stride = b->shader->xfb_info->buffers[buffer].stride;
    assert(stride != 0);
 
    uint16_t offset = offset_words * 4;
@@ -33,9 +34,17 @@ lower_xfb_output(nir_builder *b, nir_intrinsic_instr *intr,
       b, buf,
       nir_u2u64(b, nir_iadd_imm(b, nir_imul_imm(b, index, stride), offset)));
 
+   /* start_component 按 varying 槽里的分量计（nir_io_add_intrinsic_xfb_info），
+    * store_output 的源从 nir_intrinsic_component 那一个分量起：location_frac 非 0
+    * 输出（标量、半个 vec4）按差值取源的通道 */
+   const unsigned first = nir_intrinsic_component(intr);
+   assert(start_component >= first &&
+          start_component + num_components <=
+             first + nir_src_num_components(intr->src[0]));
+
    nir_def *src = intr->src[0].ssa;
    nir_component_mask_t mask = nir_component_mask(num_components);
-   nir_def *value = nir_channels(b, src, mask << start_component);
+   nir_def *value = nir_channels(b, src, mask << (start_component - first));
    nir_store_global(b, value, addr);
 }
 

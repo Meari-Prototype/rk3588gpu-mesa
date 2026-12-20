@@ -34,8 +34,20 @@ extern "C" {
 #define BIFROST_DBG_NOSSARA    0x4000
 #define BIFROST_DBG_STATSABS   0x8000
 #define BIFROST_DBG_STATSFULL 0x10000
+#define BIFROST_DBG_SPILLCHECK 0x20000
 
 extern unsigned bifrost_debug;
+
+/* rk3588gpu-win：MSVC ABI（clang-cl）的枚举位域按 int 处理，是有符号的：`enum X f : 3` 存 4～7 读回 -4～-1，
+ * `==`、switch、查表都会错（同补丁 0020/0021）。MSVC ABI 下这些位域
+ * 用 unsigned：宽度不变，枚举（int）与 unsigned 同为 4 字节，MSVC 的存储单元划分也不变。GCC/clang(Linux) 下不变。
+ * BI_BF 也用于硬件编码结构里夹在 unsigned 之间的 bool 位域：MSVC ABI 下 1 字节类型的位域不和 4 字节类型的共用
+ * 存储单元，会把结构拆散（bifrost_texture_operation 的 .packed 就不对了）那几个 bool 只被赋 0/1。 */
+#if defined(_MSC_VER)
+#define BI_BF(type) unsigned
+#else
+#define BI_BF(type) type
+#endif
 
 enum bifrost_message_type {
    BIFROST_MESSAGE_NONE = 0,
@@ -123,7 +135,7 @@ struct bifrost_header {
    unsigned zero1 : 5;
 
    /* Flush-to-zero mode, leave zero for GL */
-   enum bifrost_ftz flush_to_zero : 2;
+   BI_BF(enum bifrost_ftz) flush_to_zero : 2;
 
    /* Convert any infinite result of any floating-point operation to the
     * biggest representable number */
@@ -133,11 +145,11 @@ struct bifrost_header {
    unsigned suppress_nan : 1;
 
    /* Floating-point excception handling mode */
-   enum bifrost_exceptions float_exceptions : 2;
+   BI_BF(enum bifrost_exceptions) float_exceptions : 2;
 
    /* Enum describing the flow control, which matters for handling
     * divergence and reconvergence efficiently */
-   enum bifrost_flow flow_control : 3;
+   BI_BF(enum bifrost_flow) flow_control : 3;
 
    /* Reserved */
    unsigned zero2 : 1;
@@ -163,8 +175,8 @@ struct bifrost_header {
    unsigned dependency_wait : 8;
    unsigned dependency_slot : 3;
 
-   enum bifrost_message_type message_type      : 5;
-   enum bifrost_message_type next_message_type : 5;
+   BI_BF(enum bifrost_message_type) message_type      : 5;
+   BI_BF(enum bifrost_message_type) next_message_type : 5;
 } __attribute__((packed));
 
 enum bifrost_packed_src {
@@ -513,35 +525,35 @@ struct bifrost_texture_operation {
           */
          unsigned sampler_index_or_mode : 4;
          unsigned index                 : 7;
-         bool immediate_indices         : 1;
-         enum bifrost_tex_op op         : 3;
+         BI_BF(bool) immediate_indices         : 1;
+         BI_BF(enum bifrost_tex_op) op         : 3;
 
          /* If set for TEX/FETCH, loads texel offsets and multisample index from
           * a staging register containing offset_x:offset_y:offset_z:ms_index
           * packed 8:8:8:8. Offsets must be in [-31, +31]. If set for
           * GRDESC(_DER), disable LOD bias. */
-         bool offset_or_bias_disable : 1;
+         BI_BF(bool) offset_or_bias_disable : 1;
 
          /* If set for TEX/FETCH, loads fp32 shadow comparison value from a
           * staging register. Implies fetch_component = gather4_r. If set for
           * GRDESC(_DER), disables LOD clamping. */
-         bool shadow_or_clamp_disable : 1;
+         BI_BF(bool) shadow_or_clamp_disable : 1;
 
          /* If set, loads an uint32 array index from a staging register. */
-         bool array : 1;
+         BI_BF(bool) array : 1;
 
          /* Texture dimension, or 0 for a cubemap */
          unsigned dimension : 2;
 
          /* Method to compute LOD value or for a FETCH, the
           * bifrost_texture_fetch component specification */
-         enum bifrost_lod_mode lod_or_fetch : 3;
+         BI_BF(enum bifrost_lod_mode) lod_or_fetch : 3;
 
          /* Reserved */
          unsigned zero : 1;
 
          /* Register format for the result */
-         enum bifrost_texture_format_full format : 4;
+         BI_BF(enum bifrost_texture_format_full) format : 4;
 
          /* Write mask for the result */
          unsigned mask : 4;
@@ -566,10 +578,10 @@ struct bifrost_dual_texture_operation {
    unsigned secondary_register : 6;
 
    /* Format/mask for each texture */
-   enum bifrost_texture_format secondary_format : 3;
+   BI_BF(enum bifrost_texture_format) secondary_format : 3;
    unsigned secondary_mask                      : 4;
 
-   enum bifrost_texture_format primary_format : 3;
+   BI_BF(enum bifrost_texture_format) primary_format : 3;
    unsigned primary_mask                      : 4;
 } __attribute__((packed));
 

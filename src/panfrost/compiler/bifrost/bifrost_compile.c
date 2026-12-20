@@ -11,6 +11,7 @@
 #include "compiler/nir/nir_deref.h"
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
+#include "panfrost/compiler/pan_scratch_layout.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_debug.h"
 #include "util/u_qsort.h"
@@ -47,6 +48,7 @@ static const struct debug_named_value bifrost_debug_options[] = {
    {"nossara",    BIFROST_DBG_NOSSARA,    "Disable SSA in register allocation"},
    {"statsabs",   BIFROST_DBG_STATSABS,   "Don't normalize statistics"},
    {"statsfull",  BIFROST_DBG_STATSFULL,  "Print verbose statistics"},
+   {"spillcheck", BIFROST_DBG_SPILLCHECK, "Verify spill code by abstract interpretation"},
    DEBUG_NAMED_VALUE_END
 };
 /* clang-format on */
@@ -627,7 +629,11 @@ bi_emit_load_vary(bi_builder *b, nir_intrinsic_instr *instr)
    unsigned sz = instr->def.bit_size;
    assert(sz == 16 || sz == 32);
    /* mediump varyings are always written as 32-bits in the VS, but may be read
-    * to 16 in the FS. */
+    * to 16 in the FS.
+    *
+    * 顶点段与片元段链接编译时，两段约定按 16 位读写的槽已经由
+    * pan_nir_lower_mediump_vary16_fs 改成不带 medium_precision 的 16 位读，这里
+    * 按 F16 读；仍带 medium_precision 的读对应顶点段按 32 位写的槽。 */
    unsigned src_sz = sem.medium_precision ? 32 : sz;
 
    if (smooth) {
@@ -1054,7 +1060,11 @@ bi_emit_store_vary(bi_builder *b, nir_intrinsic_instr *instr)
     * force .u32 for flat varyings, to handle internal TGSI shaders that set
     * flat in the VS but smooth in the FS.
     *
-    * Explicit 16-bit types are unaffected, and written as 16-bit. */
+    * Explicit 16-bit types are unaffected, and written as 16-bit.
+    *
+    * 顶点段与片元段链接编译时，pan_nir_lower_mediump_vary16_vs 把两段约定的槽改成
+    * 16 位写（源类型 16 位、清掉 medium_precision），这里与显式 16 位一样按 F16
+    * 写。 */
 
    ASSERTED nir_alu_type T = nir_intrinsic_src_type(instr);
    ASSERTED unsigned T_size = nir_alu_type_get_type_size(T);
@@ -1271,7 +1281,7 @@ bi_addr_split(bi_builder *b, nir_src *src, bi_index *addr_lo, bi_index *addr_hi)
    *addr_hi = bi_extract(b, addr, 1);
 }
 
-static void
+void
 bi_handle_segment(bi_builder *b, bi_index *addr_lo, bi_index *addr_hi,
                   enum bi_seg seg, int16_t *offset)
 {
@@ -1279,27 +1289,40 @@ bi_handle_segment(bi_builder *b, bi_index *addr_lo, bi_index *addr_hi,
    if (b->shader->arch < 9 || seg == BI_SEG_NONE)
       return;
 
-   /* There is no segment modifier on Valhall. Instead, we need to
-    * emit the arithmetic ourselves. We do have an offset
-    * available, which saves an instruction for constant offsets.
-    */
+   /* Valhall 没有段修饰符，需要自行生成地址运算。LOAD/STORE 自带 16 位有符号
+    * 立即数偏移，硬件符号扩展后按 64 位加到基址上（valhall/ISA.xml：LOAD/STORE
+    * <src size="64"> + <imm name="offset" size="16" signed="true"/>；
+    * va_pack.c：va_pack_byte_offset），int16 范围内的常量偏移可省去地址算术。 */
    bool wls = (seg == BI_SEG_WLS);
    assert(wls || (seg == BI_SEG_TL));
 
    enum bir_fau fau = wls ? BIR_FAU_WLS_PTR : BIR_FAU_TLS_PTR;
 
-   bi_index base_lo = bi_fau(fau, false);
-
    if (offset && addr_lo->type == BI_INDEX_CONSTANT &&
        addr_lo->value == (int16_t)addr_lo->value) {
       *offset = addr_lo->value;
-      *addr_lo = base_lo;
-   } else {
-      *addr_lo = bi_iadd_u32(b, base_lo, *addr_lo, false);
+      *addr_lo = bi_fau(fau, false);
+      *addr_hi = bi_fau(fau, true);
+      return;
    }
 
-   /* Do not allow overflow for WLS or TLS */
-   *addr_hi = bi_fau(fau, true);
+   /* TLS / WLS 池可能跨 4 GiB 边界，低字加偏移必须把无符号进位加到高字，
+    * 与 bi_ra.c 溢出路径共用带进位 3 指令序列。 */
+   bi_valhall_add_seg_addr(b, fau, *addr_lo, false, false, addr_lo, addr_hi);
+}
+
+/*
+ * 一条读内存能否与同一线程的别的读交换先后；压力调度据此决定读与读之间加不加
+ * 依赖（bi_pressure_schedule.c 的 create_dag）。读不改内存，同一线程的两条读
+ * 交换先后，只有别的线程同时写同一处时才看得出来，而这对普通的读是数据竞争，
+ * 结果本来没有定义。两种读不交换：原子读（SPIR-V 的 OpAtomicLoad，NIR 标
+ * ACCESS_ATOMIC）要满足读-读一致，程序次序在后的读不能读到更早的值；易变的读
+ * （ACCESS_VOLATILE）按程序次序访问。
+ */
+static bool
+bi_access_load_reorderable(enum gl_access_qualifier access)
+{
+   return !(access & (ACCESS_VOLATILE | ACCESS_ATOMIC));
 }
 
 static void
@@ -1313,7 +1336,8 @@ bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg)
 
    bi_handle_segment(b, &addr_lo, &addr_hi, seg, &offset);
 
-   bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
+   bi_instr *I = bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
+   I->load_reorderable = bi_access_load_reorderable(nir_intrinsic_access(instr));
    bi_emit_cached_split(b, dest, bits);
 }
 
@@ -1544,6 +1568,7 @@ bi_emit_image_load(bi_builder *b, nir_intrinsic_instr *instr)
    enum bi_register_format regfmt =
       bi_reg_fmt_for_nir(nir_intrinsic_dest_type(instr));
    enum bi_vecsize vecsize = instr->num_components - 1;
+   bi_instr *I;
 
    if (b->shader->arch >= 9 && nir_src_is_const(instr->src[0])) {
       const unsigned raw_value = nir_src_as_uint(instr->src[0]);
@@ -1551,21 +1576,21 @@ bi_emit_image_load(bi_builder *b, nir_intrinsic_instr *instr)
       const unsigned texture_index = pan_res_handle_get_index(raw_value);
 
       if (texture_index < 16 && va_is_valid_const_table(table_index)) {
-         bi_instr *I =
-            bi_ld_tex_imm_to(b, dest, xy, zw, regfmt, vecsize, texture_index);
+         I = bi_ld_tex_imm_to(b, dest, xy, zw, regfmt, vecsize, texture_index);
          I->table = va_res_fold_table_idx(table_index);
       } else {
-         bi_ld_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), regfmt,
-                      vecsize);
+         I = bi_ld_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]),
+                          regfmt, vecsize);
       }
    } else if (b->shader->arch >= 9) {
-      bi_ld_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), regfmt,
-                   vecsize);
+      I = bi_ld_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), regfmt,
+                       vecsize);
    } else {
-      bi_ld_attr_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), regfmt,
-                        vecsize);
+      I = bi_ld_attr_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]),
+                            regfmt, vecsize);
    }
 
+   I->load_reorderable = bi_access_load_reorderable(nir_intrinsic_access(instr));
    bi_split_def(b, &instr->def);
 }
 
@@ -1583,6 +1608,13 @@ bi_emit_lea_image_to(bi_builder *b, bi_index dest, nir_intrinsic_instr *instr)
       (instr->intrinsic == nir_intrinsic_image_store)
          ? bi_reg_fmt_for_nir(nir_intrinsic_src_type(instr))
          : BI_REGISTER_FORMAT_AUTO;
+
+   /* 纹素地址的 def 是 64 位，而 LEA_TEX 输出三个字：前两个字是地址，
+    * 第三个是转换描述。纹素地址只取前两个字，先写进三通道的临时寄存器
+    * 再组成 64 位，避免把转换描述挤进 64 位 def。 */
+   const bool is_texel_address =
+      instr->intrinsic == nir_intrinsic_image_texel_address;
+   bi_index lea_dest = is_texel_address ? bi_temp(b->shader) : dest;
 
    bi_index coords = bi_src_index(&instr->src[1]);
    bi_index indices = bi_src_index(&instr->src[2]);
@@ -1604,15 +1636,15 @@ bi_emit_lea_image_to(bi_builder *b, bi_index dest, nir_intrinsic_instr *instr)
       unsigned texture_index = pan_res_handle_get_index(raw_value);
 
       if (texture_index < 16 && va_is_valid_const_table(table_index)) {
-         bi_instr *I = bi_lea_tex_imm_to(b, dest, xy, zw, false, texture_index);
+         bi_instr *I = bi_lea_tex_imm_to(b, lea_dest, xy, zw, false, texture_index);
          I->table = va_res_fold_table_idx(table_index);
       } else {
-         bi_lea_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), false);
+         bi_lea_tex_to(b, lea_dest, xy, zw, bi_src_index(&instr->src[0]), false);
       }
    } else if (b->shader->arch >= 9) {
-      bi_lea_tex_to(b, dest, xy, zw, bi_src_index(&instr->src[0]), false);
+      bi_lea_tex_to(b, lea_dest, xy, zw, bi_src_index(&instr->src[0]), false);
    } else {
-      bi_instr *I = bi_lea_attr_tex_to(b, dest, xy, zw,
+      bi_instr *I = bi_lea_attr_tex_to(b, lea_dest, xy, zw,
                                        bi_src_index(&instr->src[0]), type);
 
       /* LEA_ATTR_TEX defaults to the secondary attribute table, but
@@ -1621,7 +1653,11 @@ bi_emit_lea_image_to(bi_builder *b, bi_index dest, nir_intrinsic_instr *instr)
       I->table = BI_TABLE_ATTRIBUTE_1;
    }
 
-   bi_emit_cached_split(b, dest, 3 * 32);
+   bi_emit_cached_split(b, is_texel_address ? lea_dest : dest, 3 * 32);
+   if (is_texel_address) {
+      bi_collect_v2i32_to(b, dest, bi_extract(b, lea_dest, 0),
+                          bi_extract(b, lea_dest, 1));
+   }
 }
 
 static bi_index
@@ -1643,12 +1679,18 @@ bi_emit_image_store(bi_builder *b, nir_intrinsic_instr *instr)
     * u32->s32->u32 roundtrip which incurs an unwanted clamping. Use auto32
     * instead, which will match per the OpenCL spec. Of course this does
     * not work for 16-bit stores, but those are not available in OpenCL.
+    *
+    * 16 位的写数据来自 bi_opt_16bit_tex_image 折叠掉的 f2f32、u2u32 或 i2i32，
+    * 类型取自折叠前的源类型：寄存器格式照它取 F16、U16 或 S16，两个分量共用
+    * 一个 32 位字，ST_CVT 按寄存器格式读一半的暂存寄存器。
     */
    nir_alu_type T = nir_intrinsic_src_type(instr);
-   assert(nir_alu_type_get_type_size(T) == 32);
+   const unsigned T_size = nir_alu_type_get_type_size(T);
+   assert(T_size == 32 || T_size == 16);
 
    bi_st_cvt(b, bi_src_index(&instr->src[3]), a[0], a[1], a[2],
-             BI_REGISTER_FORMAT_AUTO, instr->num_components - 1);
+             T_size == 16 ? bi_reg_fmt_for_nir(T) : BI_REGISTER_FORMAT_AUTO,
+             instr->num_components - 1);
 }
 
 static void
@@ -1959,6 +2001,204 @@ bi_subgroup_from_cluster_size(unsigned cluster_size)
    case 16: return BI_SUBGROUP_SUBGROUP16;
    default: UNREACHABLE("Unsupported cluster size");
    }
+}
+
+/*
+ * Valhall 上通用 shuffle（nir_intrinsic_shuffle）的编法按下标的形态分四种。
+ *
+ * CLPER 的车道号 B 只在全线程束取同一个值时可用：车道号逐车道不同时，开发板
+ * 同一子组的各车道得到同一个值。因此车道号只用立即数，不用逐车道不同的寄存器：
+ *
+ * - LANE：下标是常数 c。一条 CLPER（车道操作 none），读 c 号车道。
+ * - XOR：下标是 lane ^ c。一条 CLPER（车道操作 xor），读 lane ^ c 号车道。
+ * - CLUSTER：下标是 (lane & ~(n - 1)) + c 或 | c，n 是 2 的幂、c < n，即读本车道
+ *   所在 n 车道簇里的第 c 个车道（quad_broadcast 与 ncnn gemm_sg 的 A 矩阵取数就是
+ *   这种）。一条 CLPER（车道操作 none），子组大小取 n，与粗导数的取法相同。
+ * - GENERIC：其他下标。异或距离 d = 下标 ^ lane 逐车道不同，对每个可能的距离
+ *   k（1 到子组大小减 1）发一条 CLPER（xor，立即数 k），再用 CSEL 在 d == k 的
+ *   车道上取这个结果。每个 32 位字是 15 条 CLPER 加 15 条 CSEL，不分支。
+ *
+ * 四种都直接读源车道，不经过中间车道，源车道活跃时结果就对，与其他车道是否
+ * 活跃无关。下标不小于子组大小时结果按 API 未定义：LANE 与 XOR 只取低位，
+ * GENERIC 的 d 不等于任何 k，返回本车道的值。
+ */
+enum bi_shuffle_kind {
+   BI_SHUFFLE_LANE,
+   BI_SHUFFLE_XOR,
+   BI_SHUFFLE_CLUSTER,
+   BI_SHUFFLE_GENERIC,
+};
+
+struct bi_shuffle_shape {
+   enum bi_shuffle_kind kind;
+
+   /* LANE 与 CLUSTER 的车道号，XOR 的掩码 */
+   unsigned lane;
+
+   /* CLUSTER 的簇大小 */
+   unsigned cluster;
+};
+
+static bool
+bi_scalar_is_lane_id(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   return nir_scalar_is_intrinsic(s) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_load_subgroup_invocation;
+}
+
+/* 二元运算的两个源一个是常数、一个满足 other_ok 时返回 true，常数写进 *cst，
+ * 另一个源写进 *other（other_ok 为 NULL 时不检查另一个源）。 */
+static bool
+bi_scalar_split_const(nir_scalar s, uint64_t *cst, nir_scalar *other,
+                      bool (*other_ok)(nir_scalar))
+{
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, i);
+      nir_scalar o = nir_scalar_chase_alu_src(s, 1 - i);
+
+      if (nir_scalar_is_const(a) && (!other_ok || other_ok(o))) {
+         *cst = nir_scalar_as_uint(a);
+         *other = o;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static struct bi_shuffle_shape
+bi_shuffle_shape(const nir_src *index, unsigned subgroup_size)
+{
+   const struct bi_shuffle_shape generic = {.kind = BI_SHUFFLE_GENERIC};
+   const unsigned lane_mask = subgroup_size - 1;
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(index->ssa, 0));
+   uint64_t c = 0;
+   nir_scalar x;
+
+   if (nir_scalar_is_const(s)) {
+      return (struct bi_shuffle_shape){
+         .kind = BI_SHUFFLE_LANE,
+         .lane = nir_scalar_as_uint(s) & lane_mask,
+      };
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return generic;
+
+   nir_op op = nir_scalar_alu_op(s);
+
+   if (op == nir_op_ixor) {
+      if (!bi_scalar_split_const(s, &c, &x, bi_scalar_is_lane_id))
+         return generic;
+
+      return (struct bi_shuffle_shape){
+         .kind = BI_SHUFFLE_XOR,
+         .lane = c & lane_mask,
+      };
+   }
+
+   /* (lane & m) + c 或 (lane & m) | c；没有常数加项时 c = 0 */
+   x = s;
+   if (op == nir_op_iadd || op == nir_op_ior) {
+      if (!bi_scalar_split_const(s, &c, &x, NULL))
+         return generic;
+
+      x = nir_scalar_chase_movs(x);
+      if (!nir_scalar_is_alu(x))
+         return generic;
+   }
+
+   uint64_t m;
+   nir_scalar lane;
+   if (nir_scalar_alu_op(x) != nir_op_iand ||
+       !bi_scalar_split_const(x, &m, &lane, bi_scalar_is_lane_id))
+      return generic;
+
+   /* m 在子组内清掉的必须正好是低 log2(n) 位，c 落在这几位里，加法才不进位 */
+   const unsigned low = ~(unsigned)m & lane_mask;
+   if (low == 0 || !util_is_power_of_two_nonzero(low + 1) || c > low)
+      return generic;
+
+   return (struct bi_shuffle_shape){
+      .kind = BI_SHUFFLE_CLUSTER,
+      .lane = c,
+      .cluster = low + 1,
+   };
+}
+
+/*
+ * 按 shape 发出 shuffle 或 shuffle_xor：nir_intrinsic_shuffle 与
+ * nir_intrinsic_shuffle_xor 都经这里，同一形态编出同样的指令。instr 的第 0 个源
+ * 是要搬运的值，GENERIC 时第 1 个源是下标。
+ */
+static void
+bi_emit_shuffle_shape(bi_builder *b, nir_intrinsic_instr *instr, bi_index dst,
+                      struct bi_shuffle_shape shape)
+{
+   const unsigned sg = pan_subgroup_size(b->shader->arch);
+   const enum bi_subgroup subgroup = bi_subgroup_from_cluster_size(sg);
+   const unsigned nr =
+      DIV_ROUND_UP(instr->def.num_components * instr->def.bit_size, 32);
+   bi_index src = bi_src_index(&instr->src[0]);
+   bi_index dist = bi_null();
+   bi_index chan[4];
+
+   assert(nr <= ARRAY_SIZE(chan));
+
+   if (shape.kind == BI_SHUFFLE_GENERIC) {
+      dist = bi_lshift_xor_i32(b, bi_fau(BIR_FAU_LANE_ID, false),
+                               bi_src_index(&instr->src[1]), bi_imm_u8(0));
+   }
+
+   /* 16 位向量两个分量共用一个 32 位字，CLPER 按字搬运，两个分量一起到位 */
+   for (unsigned i = 0; i < nr; ++i) {
+      bi_index w = bi_extract(b, src, i);
+
+      switch (shape.kind) {
+      case BI_SHUFFLE_LANE:
+         chan[i] = bi_clper_i32(b, w, bi_imm_u8(shape.lane),
+                                BI_INACTIVE_RESULT_ZERO, BI_LANE_OP_NONE,
+                                subgroup);
+         break;
+
+      case BI_SHUFFLE_XOR:
+         chan[i] = bi_clper_i32(b, w, bi_imm_u8(shape.lane),
+                                BI_INACTIVE_RESULT_ZERO, BI_LANE_OP_XOR,
+                                subgroup);
+         break;
+
+      case BI_SHUFFLE_CLUSTER:
+         chan[i] = bi_clper_i32(b, w, bi_imm_u8(shape.lane),
+                                BI_INACTIVE_RESULT_ZERO, BI_LANE_OP_NONE,
+                                bi_subgroup_from_cluster_size(shape.cluster));
+         break;
+
+      case BI_SHUFFLE_GENERIC: {
+         bi_index r = w;
+
+         for (unsigned k = 1; k < sg; ++k) {
+            bi_index u = bi_clper_i32(b, w, bi_imm_u8(k),
+                                      BI_INACTIVE_RESULT_ZERO, BI_LANE_OP_XOR,
+                                      subgroup);
+            r = bi_csel_u32(b, dist, bi_imm_u32(k), u, r, BI_CMPF_EQ);
+         }
+
+         chan[i] = r;
+         break;
+      }
+      }
+   }
+
+   bi_emit_collect_to(b, dst, chan, nr);
+}
+
+static void
+bi_emit_shuffle(bi_builder *b, nir_intrinsic_instr *instr, bi_index dst)
+{
+   const unsigned sg = pan_subgroup_size(b->shader->arch);
+
+   bi_emit_shuffle_shape(b, instr, dst, bi_shuffle_shape(&instr->src[1], sg));
 }
 
 static void
@@ -2367,6 +2607,36 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
       bi_mov_i32_to(b, dst, bi_fau(BIR_FAU_LANE_ID, false));
       break;
 
+   case nir_intrinsic_cmat_muladd_pan: {
+      /* MMUL 从 v11才有。v10 上这条指令由 NIR 一级的模拟降掉
+       * （panvk_nir_lower_cmat_emul.c）走到这里说明降低漏了，按内部错误
+       * 处理，不静默编成错误的机器码。 */
+      assert(b->shader->arch >= 11 &&
+             "cmat_muladd_pan requires the MMUL instruction (v11 and later)");
+
+      bi_index a = bi_src_index(&instr->src[0]);
+      bi_index b_mat = bi_src_index(&instr->src[1]);
+      bi_index c = bi_src_index(&instr->src[2]);
+
+      switch (nir_intrinsic_src_type(instr)) {
+      case nir_type_float32:
+         bi_mmul_f32_to(b, dst, a, b_mat, c);
+         break;
+      case nir_type_float16:
+         bi_mmul_v2f16_to(b, dst, a, b_mat, c);
+         break;
+      case nir_type_int8:
+         bi_mmul_v4s8_to(b, dst, a, b_mat, c);
+         break;
+      case nir_type_uint8:
+         bi_mmul_v4u8_to(b, dst, a, b_mat, c);
+         break;
+      default:
+         UNREACHABLE("invalid cmat_muladd_pan type");
+      }
+      break;
+   }
+
    case nir_intrinsic_ballot:
    case nir_intrinsic_ballot_relaxed: {
       assert(instr->src[0].ssa->bit_size == 32);
@@ -2388,6 +2658,29 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
                       inactive_result, lane_op, subgroup);
       break;
    }
+
+   case nir_intrinsic_shuffle_xor: {
+      /* 只有 bi_lower_subgroups_filter 放过的走到这里：Valhall、16 位或 32 位、
+       * 掩码是常量、至多 4 个 32 位字。与 shuffle(x, lane ^ c) 同一形态、同一
+       * 编法：掩码按子组大小取低位（不小于子组大小时结果按 API 未定义）。 */
+      assert(b->shader->arch >= 9);
+      assert(nir_src_is_const(instr->src[1]));
+      const unsigned lane_mask = pan_subgroup_size(b->shader->arch) - 1;
+      const struct bi_shuffle_shape shape = {
+         .kind = BI_SHUFFLE_XOR,
+         .lane = nir_src_as_uint(instr->src[1]) & lane_mask,
+      };
+
+      bi_emit_shuffle_shape(b, instr, dst, shape);
+      break;
+   }
+
+   case nir_intrinsic_shuffle:
+      /* 只有 bi_lower_subgroups_filter 放过的走到这里：Valhall、16 位或 32 位、
+       * 至多 4 个 32 位字 */
+      assert(b->shader->arch >= 9);
+      bi_emit_shuffle(b, instr, dst);
+      break;
 
    case nir_intrinsic_load_local_invocation_id:
       bi_collect_v3i32_to(b, dst,
@@ -2443,8 +2736,10 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_load_ssbo: {
       assert(b->shader->arch >= 9);
       unsigned dst_bits = instr->num_components * instr->def.bit_size;
-      bi_ld_pka_to(b, dst_bits, dst, bi_src_index(&instr->src[1]),
-                   bi_src_index(&instr->src[0]));
+      bi_instr *I = bi_ld_pka_to(b, dst_bits, dst, bi_src_index(&instr->src[1]),
+                                 bi_src_index(&instr->src[0]));
+      I->load_reorderable =
+         bi_access_load_reorderable(nir_intrinsic_access(instr));
       bi_emit_cached_split(b, dst, dst_bits);
       break;
    }
@@ -3091,6 +3386,18 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
    case nir_op_f2f16:
    case nir_op_f2f16_rtz:
    case nir_op_f2f16_rtne: {
+      if (src_sz == 16) {
+         bi_index idx = bi_src_index(&instr->src[0].src);
+         bi_index unoffset_srcs[4] = {idx, idx, idx, idx};
+         unsigned channels[4] = {
+            comps > 0 ? instr->src[0].swizzle[0] : 0,
+            comps > 1 ? instr->src[0].swizzle[1] : 0,
+            comps > 2 ? instr->src[0].swizzle[2] : 0,
+            comps > 3 ? instr->src[0].swizzle[3] : 0,
+         };
+         bi_make_vec_to(b, dst, unoffset_srcs, channels, comps, 16);
+         return;
+      }
       /* Starting with v11, we don't have V2XXX_TO_V2F16, this should have been
        * lowered before if there is more than one components */
       assert(b->shader->arch < 11 || comps == 1);
@@ -3125,9 +3432,22 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       return;
    }
 
-   /* Vectorized downcasts */
+   /* Vectorized downcasts and same-bitsize 16-bit casts */
    case nir_op_u2u16:
    case nir_op_i2i16: {
+      if (src_sz == 16) {
+         bi_index idx = bi_src_index(&instr->src[0].src);
+         bi_index unoffset_srcs[4] = {idx, idx, idx, idx};
+         unsigned channels[4] = {
+            comps > 0 ? instr->src[0].swizzle[0] : 0,
+            comps > 1 ? instr->src[0].swizzle[1] : 0,
+            comps > 2 ? instr->src[0].swizzle[2] : 0,
+            comps > 3 ? instr->src[0].swizzle[3] : 0,
+         };
+         bi_make_vec_to(b, dst, unoffset_srcs, channels, comps, 16);
+         return;
+      }
+
       if (!(src_sz == 32 && comps == 2))
          break;
 
@@ -3439,7 +3759,12 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       break;
 
    case nir_op_f2f32:
-      bi_f16_to_f32_to(b, dst, s0);
+      assert(src_sz == 32 || src_sz == 16);
+
+      if (src_sz == 32)
+         bi_mov_i32_to(b, dst, s0);
+      else
+         bi_f16_to_f32_to(b, dst, s0);
       break;
 
    case nir_op_fquantize2f16: {
@@ -4441,8 +4766,18 @@ bi_emit_texc(bi_builder *b, nir_tex_instr *instr)
    if (instr->op == nir_texop_lod) {
       assert(instr->def.num_components == 2 && instr->def.bit_size == 32);
 
+      /* 分量 0 是开着硬件钳位、取整后的 LOD，分量 1 是不钳位的 λ'。没被读的
+       * 分量不发 TEX_GRADIENT、填 0：PanVK 的描述符降级用 λ' 自己算分量 0
+       * （panvk_nir_lod_query.h），分量 0 不再被读，只剩不钳位的一次；gallium
+       * 读分量 0，结果不变。 */
+      unsigned read_mask = nir_def_components_read(&instr->def);
       bi_index res[2];
       for (unsigned i = 0; i < 2; i++) {
+         if (!(read_mask & BITFIELD_BIT(i))) {
+            res[i] = bi_zero();
+            continue;
+         }
+
          desc.shadow_or_clamp_disable = i != 0;
 
          bi_index grdesc = bi_temp(b->shader);
@@ -4662,7 +4997,12 @@ bi_emit_tex_valhall(bi_builder *b, nir_tex_instr *instr)
       I->derivative_enable = true;
       I->force_delta_enable = false;
       I->lod_clamp_disable = true;
-      I->lod_bias_disable = true;
+      /* 不置 lod_bias_disable：Vulkan、OpenGL 与 D3D 都要求采样器偏置加在由梯度
+       * 算出的 LOD 上。该修饰符没有公开文档，下面的结论是开发板实测的推断：
+       * TEX_GRADIENT 不置该位时把采样器描述符的偏置加进梯度描述（LOD 查询一支
+       * 同样不置该位，偏置为 1 时读数比偏置为 0 时大 1）主指令 TEX_SINGLE 在
+       * GRDESC 模式下不再加偏置（置该位时带偏置的梯度比较采样读数与不带偏置
+       * 相同）。所以偏置只加一次。上游在这里置该位，与上述规范不符。 */
       I->register_format = BI_REGISTER_FORMAT_U32;
 
       bi_emit_cached_split_i32(b, grdesc, 2);
@@ -4685,9 +5025,19 @@ bi_emit_tex_valhall(bi_builder *b, nir_tex_instr *instr)
    if (instr->op == nir_texop_lod) {
       assert(instr->def.num_components == 2 && instr->def.bit_size == 32);
 
+      /* 分量 0 是开着硬件钳位、取整后的 LOD，分量 1 是不钳位的 λ'。没被读的
+       * 分量不发 TEX_GRADIENT、填 0：PanVK 的描述符降级用 λ' 自己算分量 0
+       * （panvk_nir_lod_query.h），分量 0 不再被读，只剩不钳位的一次；gallium
+       * 读分量 0，结果不变。 */
+      unsigned read_mask = nir_def_components_read(&instr->def);
       bi_index res[2];
 
       for (unsigned i = 0; i < 2; i++) {
+         if (!(read_mask & BITFIELD_BIT(i))) {
+            res[i] = bi_zero();
+            continue;
+         }
+
          bi_index grdesc = bi_temp(b->shader);
          bi_instr *I = bi_tex_gradient_to(b, grdesc, idx, src0, src1, dim,
                                           !narrow_indices, 1, sr_count);
@@ -5703,11 +6053,11 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
    };
 }
 
-static bool
-mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
-                 unsigned num_components, int64_t hole_size,
-                 nir_intrinsic_instr *low, nir_intrinsic_instr *high,
-                 void *data)
+bool
+bi_mem_vectorize_cb(unsigned align_mul, unsigned align_offset,
+                    unsigned bit_size, unsigned num_components,
+                    int64_t hole_size, nir_intrinsic_instr *low,
+                    nir_intrinsic_instr *high, void *data)
 {
    if (hole_size > 0)
       return false;
@@ -5721,6 +6071,24 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
       return false;
 
    if (bit_size > 32)
+      return false;
+
+   /* Valhall 打包 TLS 按 16 字节行交错存放各线程的数据，一条连续访存跨出
+    * 16 字节行就会读到相邻线程或撞页错。scratch（nir_var_shader_temp）的
+    * 访存由 load_scratch / store_scratch 发到 TLS，合并前必须确认合并后的
+    * 整段落在同一行内；对齐信息不足时保守拒绝。
+    *
+    * data 是完整的 gpu_id（bi_optimize_nir 传 &gpu_id），不是 pan_arch 的
+    * 返回值：pan_arch(10) 按 gpu_id 编码取高位得 0，会误判成 Bifrost。 */
+   unsigned gpu_id = data != NULL ? *(const unsigned *)data : 0;
+
+   if (pan_arch(gpu_id) >= 9 &&
+       (low->intrinsic == nir_intrinsic_load_scratch ||
+        low->intrinsic == nir_intrinsic_store_scratch ||
+        high->intrinsic == nir_intrinsic_load_scratch ||
+        high->intrinsic == nir_intrinsic_store_scratch) &&
+       !pan_scratch_tls_vec_row_fits(align_mul, align_offset,
+                                     num_components * bit_size / 8))
       return false;
 
    return true;
@@ -5739,6 +6107,9 @@ bi_optimize_loop_nir(nir_shader *nir, unsigned gpu_id, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_deref);
 
       NIR_PASS(progress, nir, nir_lower_vars_to_ssa);
+      /* 合并长向量逐分量运算产生的相邻循环（前一个写函数临时数组、后一个读），
+       * 使后续的循环展开与常量传播只面对一个循环，中间数组不必降到 scratch。 */
+      NIR_PASS(progress, nir, nir_opt_loop_fuse);
       NIR_PASS(progress, nir, nir_lower_wrmasks);
 
       if (allow_copies) {
@@ -5809,6 +6180,45 @@ bifrost_optimize_nir(nir_shader *nir, unsigned gpu_id)
    bi_optimize_loop_nir(nir, gpu_id, true);
 }
 
+/*
+ * 纹理与图像结果的 16 位折叠：采样结果、图像读结果的唯一用途是转成 16 位浮点
+ * 时，纹理或图像指令直接按 F16 寄存器格式取结果，省去转换指令，结果两个分量
+ * 共用一个寄存器；16 位浮点或 16 位整数扩宽到 32 位后写图像的，按 16 位寄存器
+ * 格式写。
+ *
+ * 只在第 10 代及以上打开，与报告 shaderFloat16 的架构相同。
+ *
+ * 次序：在纹素缓冲降成按地址读写（bifrost_lower_texture_late_nir）之后、
+ * 最后一轮优化之前。纹素缓冲已经不是纹理或图像指令，不参与折叠（它的
+ * load_converted_mem_pan 与按地址的写只支持 32 位结果）折叠留下的 mov 由
+ * 其后 bi_optimize_nir 的复制传播去掉。
+ *
+ * 选项：
+ * - 结果类型只取浮点。32 位整数纹素转成 16 位整数寄存器格式时，硬件是截断还是
+ *   饱和没有资料可查，u2u16 与 i2i16 要求截断，折叠后结果可能不同，所以整数结果
+ *   不折叠。写图像时 16 位到 32 位的扩宽是精确的，整数写数据照样折叠。
+ * - 舍入方式取 nir_rounding_mode_undef：Valhall 的纹理与图像指令没有舍入方式
+ *   字段（valhall/ISA.xml 的 TEX_SINGLE、TEX_FETCH、LD_TEX），硬件转换的舍入
+ *   方式没有资料可查。这时只折叠着色器没有规定 16 位舍入方式时的 f2f16，
+ *   规定了舍入方式（RTE 或 RTZ）的着色器与显式 f2f16_rtz、f2f16_rtne 不折叠。
+ * - 不折叠 16 位的坐标等纹理源（opt_srcs_options、opt_image_srcs）硬件不支持
+ *   16 位纹理坐标（见 bi_fp32_varying_mask 前的说明）。
+ */
+static void
+bi_opt_16bit_tex_image(nir_shader *nir, unsigned gpu_id)
+{
+   if (pan_arch(gpu_id) < 10)
+      return;
+
+   nir_opt_16bit_tex_image_options options = {
+      .rounding_mode = nir_rounding_mode_undef,
+      .opt_tex_dest_types = nir_type_float,
+      .opt_image_dest_types = nir_type_float,
+      .opt_image_store_data = true,
+   };
+   NIR_PASS(_, nir, nir_opt_16bit_tex_image, &options);
+}
+
 static void
 bi_optimize_nir(nir_shader *nir, unsigned gpu_id, nir_variable_mode robust2_modes)
 {
@@ -5817,11 +6227,13 @@ bi_optimize_nir(nir_shader *nir, unsigned gpu_id, nir_variable_mode robust2_mode
 
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);
 
+   unsigned vectorize_gpu_id = gpu_id;
    nir_load_store_vectorize_options vectorize_opts = {
       .modes = nir_var_mem_global |
                nir_var_mem_shared |
                nir_var_shader_temp,
-      .callback = mem_vectorize_cb,
+      .callback = bi_mem_vectorize_cb,
+      .cb_data = &vectorize_gpu_id,
       .robust_modes = robust2_modes,
    };
 
@@ -5833,8 +6245,18 @@ bi_optimize_nir(nir_shader *nir, unsigned gpu_id, nir_variable_mode robust2_mode
    NIR_PASS(_, nir, nir_lower_pack);
 
    /* nir_lower_pack can generate split operations, execute algebraic again to
-    * handle them */
-   NIR_PASS(_, nir, nir_opt_algebraic);
+    * handle them. Loop until fixed point so multi-step rewrites (for instance
+    * f2f32(bcsel(false, x@16, f2f16(y@32))) -> f2f32(y@32) -> y@32) finish
+    * eliminating same-bitsize casts before late algebraic, which does not
+    * carry the no-op cast removal rules. */
+   bool algebraic_progress = true;
+   while (algebraic_progress) {
+      algebraic_progress = false;
+      NIR_PASS(algebraic_progress, nir, nir_opt_algebraic);
+      NIR_PASS(algebraic_progress, nir, nir_opt_constant_folding);
+      NIR_PASS(algebraic_progress, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* TODO: Why is 64-bit getting rematerialized?
     * KHR-GLES31.core.shader_image_load_store.basic-allTargets-atomicFS */
@@ -6059,6 +6481,214 @@ bi_fp32_varying_mask(nir_shader *nir)
    return mask;
 }
 
+/*
+ * 顶点段与片元段链接编译时的 16 位 mediump varying（声明见 pan_nir.h）。
+ *
+ * 不链接时顶点段把 mediump 输出按 32 位写，片元段按 32 位读、再转成 16 位（见
+ * bi_emit_load_vary 与 bi_emit_store_vary 的注释）。两段在同一次编译里、片元段先编
+ * 时，片元段可以把下面三条都满足的槽改为按 F16 读，顶点段随后把同一组槽改为按 F16
+ * 写：
+ * - 顶点段在这个槽上的输出变量全是 mediump 的 32 位浮点（候选掩码，
+ *   pan_nir_mediump_vary16_vs_candidates）
+ * - 片元段对这个槽的每一次读都是 mediump 的 32 位浮点，且不按 noperspective 插值
+ *   （理由见 pan_vary16_gather_other）
+ * - 这个槽不是平直插值、也不当纹理坐标用（bi_fp32_varying_mask，理由见该函数前的
+ *   说明）。
+ * 改过的读写清掉 medium_precision：后端按指令的位宽读写，pan_nir_collect_varyings
+ * 把这些槽记成 16 位格式，记下的格式等于实际读写的位宽。
+ *
+ * 这几个函数放在本文件而不放在 pan_compiler.c：片元段一侧要与本文件的 mediump
+ * 降低用同一个 bi_fp32_varying_mask，同一条规则只写一处。
+ */
+
+/* 只看一般 varying 的 32 个槽（VARYING_SLOT_VAR0～VAR31）。 */
+#define PAN_VARY16_GENERAL_SLOTS BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32)
+
+static uint64_t
+pan_vary16_slot_bits(unsigned location, unsigned num_slots)
+{
+   if (location >= 64 || num_slots == 0)
+      return 0;
+
+   return BITFIELD64_RANGE(location, MIN2(num_slots, 64 - location));
+}
+
+uint64_t
+pan_nir_mediump_vary16_vs_candidates(const nir_shader *vs)
+{
+   uint64_t mediump = 0, other = 0;
+
+   assert(vs->info.stage == MESA_SHADER_VERTEX);
+
+   /* 流输出按声明的位宽写缓冲，带流输出的顶点段不改（上游
+    * pan_nir_lower_mediump_io 同样跳过）。 */
+   if (vs->xfb_info != NULL || vs->info.has_transform_feedback_varyings)
+      return 0;
+
+   nir_foreach_shader_out_variable(var, vs) {
+      const uint64_t bits = pan_vary16_slot_bits(
+         var->data.location, glsl_count_attribute_slots(var->type, false));
+      const bool is_mediump = var->data.precision == GLSL_PRECISION_MEDIUM ||
+                              var->data.precision == GLSL_PRECISION_LOW;
+      const struct glsl_type *elem = glsl_without_array(var->type);
+
+      if (is_mediump && glsl_get_base_type(elem) == GLSL_TYPE_FLOAT)
+         mediump |= bits;
+      else
+         other |= bits;
+   }
+
+   /* 同一个槽上按分量放了几个变量时，任何一个不是 mediump 浮点，整个槽保持 32 位。 */
+   return mediump & ~other & PAN_VARY16_GENERAL_SLOTS;
+}
+
+/* 一般 varying 槽上有不是 mediump 32 位浮点的读（片元段）或写（顶点段）的槽，以及
+ * 片元段按 noperspective 插值读的槽。 */
+static bool
+pan_vary16_gather_other(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   uint64_t *other = data;
+   nir_alu_type type;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
+         return false;
+      type = nir_intrinsic_dest_type(intr);
+      break;
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_view_output:
+      if (b->shader->info.stage != MESA_SHADER_VERTEX)
+         return false;
+      type = nir_intrinsic_src_type(intr);
+      break;
+   default:
+      return false;
+   }
+
+   const nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+
+   if (!(sem.medium_precision && type == nir_type_float32))
+      *other |= pan_vary16_slot_bits(sem.location, sem.num_slots);
+
+   /* 片元段按 noperspective 插值读的槽保持 32 位。Mali 没有不做透视校正的插值，
+    * 顶点段在写出之前把值乘以 w（pan_nir_lower_noperspective_vs），片元段读后再
+    * 除回去；按 16 位写时乘积超过 65504 就溢出成无穷大，D3D 的 min16float 不允许
+    * 原值在范围内、结果却因此变成无穷大。代价只是这类槽保持 32 位。与上游不同：
+    * 上游 pan_nir_lower_mediump_io（pan_fixed_varying_mask）不排除 noperspective
+    * 槽。这一步在 pan_nir_lower_noperspective_fs 之前执行，读的插值方式仍是原样。 */
+   if (intr->intrinsic == nir_intrinsic_load_interpolated_input) {
+      nir_intrinsic_instr *bary = nir_src_as_intrinsic(intr->src[0]);
+
+      if (bary == NULL ||
+          nir_intrinsic_interp_mode(bary) == INTERP_MODE_NOPERSPECTIVE)
+         *other |= pan_vary16_slot_bits(sem.location, sem.num_slots);
+   }
+
+   return false;
+}
+
+static uint64_t
+pan_vary16_other_slots(nir_shader *nir)
+{
+   uint64_t other = 0;
+
+   nir_shader_intrinsics_pass(nir, pan_vary16_gather_other, nir_metadata_all,
+                              &other);
+   return other;
+}
+
+/* 把 mask 里的槽的读或写改成 16 位，清掉 medium_precision。读：结果改成 16 位，
+ * 原来的使用者经 f2f32 取值，之后的优化把它与使用者里的 f2f16 抵掉。写：源先经
+ * f2fmp 转成 16 位（与 nir_lower_mediump_io 相同）。已是 16 位的读写不动。 */
+static bool
+pan_vary16_lower_intr(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const uint64_t mask = *(const uint64_t *)data;
+   bool is_load;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+      if (b->shader->info.stage != MESA_SHADER_FRAGMENT)
+         return false;
+      is_load = true;
+      break;
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_view_output:
+      if (b->shader->info.stage != MESA_SHADER_VERTEX)
+         return false;
+      is_load = false;
+      break;
+   default:
+      return false;
+   }
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   const uint64_t bits = pan_vary16_slot_bits(sem.location, sem.num_slots);
+
+   if (bits == 0 || (bits & ~mask) != 0)
+      return false;
+
+   if (is_load) {
+      if (nir_intrinsic_dest_type(intr) != nir_type_float32)
+         return false;
+
+      b->cursor = nir_after_instr(&intr->instr);
+      intr->def.bit_size = 16;
+      nir_intrinsic_set_dest_type(intr, nir_type_float16);
+      nir_def_rewrite_uses_after(&intr->def, nir_f2f32(b, &intr->def));
+   } else {
+      /* 候选掩码只收 32 位浮点的输出变量，掩码里的槽不会有整数写。 */
+      assert(nir_intrinsic_src_type(intr) == nir_type_float32 ||
+             nir_intrinsic_src_type(intr) == nir_type_float16);
+      if (nir_intrinsic_src_type(intr) != nir_type_float32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[0], nir_f2fmp(b, intr->src[0].ssa));
+      nir_intrinsic_set_src_type(intr, nir_type_float16);
+   }
+
+   sem.medium_precision = 0;
+   nir_intrinsic_set_io_semantics(intr, sem);
+   return true;
+}
+
+uint64_t
+pan_nir_lower_mediump_vary16_fs(nir_shader *fs, uint64_t candidates)
+{
+   assert(fs->info.stage == MESA_SHADER_FRAGMENT);
+
+   uint64_t mask = candidates & PAN_VARY16_GENERAL_SLOTS;
+
+   if (mask == 0)
+      return 0;
+
+   mask &= ~bi_fp32_varying_mask(fs);
+   mask &= ~pan_vary16_other_slots(fs);
+   if (mask == 0)
+      return 0;
+
+   nir_shader_intrinsics_pass(fs, pan_vary16_lower_intr,
+                              nir_metadata_control_flow, &mask);
+   return mask;
+}
+
+bool
+pan_nir_lower_mediump_vary16_vs(nir_shader *vs, uint64_t mask)
+{
+   assert(vs->info.stage == MESA_SHADER_VERTEX);
+
+   mask &= PAN_VARY16_GENERAL_SLOTS;
+   if (mask == 0)
+      return false;
+
+   return nir_shader_intrinsics_pass(vs, pan_vary16_lower_intr,
+                                     nir_metadata_control_flow, &mask);
+}
+
 static bool
 bi_lower_sample_mask_writes(nir_builder *b, nir_intrinsic_instr *intr,
                             void *data)
@@ -6199,27 +6829,58 @@ bi_lower_ldexp16(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
     *     than -126 (single- precision) or -1022 (double-precision), the value
     *     returned may be flushed to zero."
     *
-    * So we can't just truncate the exponent. Overflow is undefined behavior,
-    * but we need to return signed zero on underflow. If exp32 < INT16_MIN, we
-    * can use any 16-bit exponent that's sufficiently small to send all f16
-    * values to zero.
-    *
-    * If we test exp32 < INT16_MIN directly, the comparison could not be
-    * vectorized, so instead we test the upper half.
+    * So we can't just truncate the exponent. Overflow is undefined behavior for
+    * GLSL, but OpenCL expects us to return signed infinity, and we need to
+    * return signed zero on underflow. Clamp to a range that's sufficient to
+    * overflow or underflow all f16 values, avoiding implementation-defined
+    * behaviour for huge exponents in LDEXP.v2f16.
     */
-   nir_def *exp16_high = nir_unpack_32_2x16_split_y(b, exp32);
-   nir_def *underflow = nir_ilt16(b, exp16_high, nir_imm_intN_t(b, -1, 16));
-
-   /* TODO: some possible values for this constant can be encoded as small
-    * immediates on valhall. None of the usable immediates have replicated i16
-    * lanes, but for example 0xFAFCFDFE would be {-1284,-514}, both of which
-    * are small enough. */
-   nir_def *min_exp = nir_imm_intN_t(b, -127, 16);
-   nir_def *exp16 = nir_b16csel(b, underflow, min_exp, nir_i2i16(b, exp32));
+   nir_def *exp16 =
+      nir_i2i16(b, nir_imin(b, nir_imax(b, exp32, nir_imm_int(b, -127)),
+                            nir_imm_int(b, 127)));
 
    nir_def_replace(&alu->def, nir_ldexp16_pan(b, x, exp16));
 
    return true;
+}
+
+/*
+ * nir_lower_subgroups 把 shuffle_xor 降成通用 shuffle，再降成"每轮只服务一个
+ * 车道"的循环，16 车道的线程束每次要转 16 轮（每轮二十多条指令）。归约
+ * （subgroupAdd 等）又按 shuffle_xor 蝶形展开，16 车道的一次归约就是 4 次这样
+ * 循环，约 1500 条指令。llama.cpp 的矩阵向量乘每个工作组只算几百条指令，
+ * 归约反而占了大头。
+ *
+ * Valhall 的 CLPER 有 XOR 车道操作，取 lane_id ^ B 车道的值，求精细导数已经
+ * 这样用。所以 Valhall 上掩码是常量的 shuffle_xor 不降，由 bi_emit_intrinsic
+ * 按 32 位字各发一条 CLPER。
+ *
+ * 通用 shuffle（下标逐车道不同，例如 ncnn 的 gemm_sg）同样不降，由
+ * bi_emit_shuffle 按下标的形态发 CLPER，车道号只用立即数，规则见该函数前的
+ * 注释。lower_relative_shuffle 与 lower_quad 生成的通用 shuffle 也走这里。
+ *
+ * 只放过 16 位与 32 位、至多 4 个 32 位字的值：16 位向量在寄存器里两个分量
+ * 共用一个字，按字搬运即可。1 位（布尔）、8 位、64 位、更宽的向量、掩码不是
+ * 常量的 shuffle_xor 与 Bifrost 照旧降。
+ *
+ * 返回 true 表示仍然降。
+ */
+static bool
+bi_lower_subgroups_filter(const nir_intrinsic_instr *intr, const void *data)
+{
+   const unsigned arch = *(const unsigned *)data;
+
+   if (arch < 9)
+      return true;
+
+   if (intr->intrinsic != nir_intrinsic_shuffle &&
+       !(intr->intrinsic == nir_intrinsic_shuffle_xor &&
+         nir_src_is_const(intr->src[1])))
+      return true;
+
+   const unsigned bit_size = intr->def.bit_size;
+   return (bit_size != 16 && bit_size != 32) ||
+          intr->def.num_components * bit_size > 4 * 32;
 }
 
 void
@@ -6250,6 +6911,7 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {
+      pan_nir_lower_vertex_id_zero_base(nir);
       if (pan_arch(gpu_id) <= 7)
          NIR_PASS(_, nir, pan_nir_lower_vertex_id);
    }
@@ -6260,16 +6922,50 @@ bifrost_preprocess_nir(nir_shader *nir, unsigned gpu_id)
    /* Valhall introduces packed thread local storage, which improves cache
     * locality of TLS access. However, access to packed TLS cannot
     * straddle 16-byte boundaries. As such, when packed TLS is in use
-    * (currently unconditional for Valhall), we force vec4 alignment for
-    * scratch access.
+    * (currently unconditional for Valhall), scratch access and the scratch
+    * base are kept 16-byte aligned.
+    *
+    * rk3588gpu-win：元素步长不再一律扩成 16 字节，只对做不到「一次访存不跨
+    * 16 字节行」的类型扩，理由与收益见 pan_scratch_layout.h——按 vec4 排会把
+    * uint 数组的查表放大 4 倍，TLS 整块按每核实例数与核号范围倍增后超过 GPU VA
+    * 堆。
+    *
+    * 变量布局（var->data.location = ALIGN_POT(scratch_size, var_align)）与访存偏移
+    * （nir_build_deref_offset 对元素类型算步长）用同一个自然口径
+    * pan_scratch_element_size_align_bytes，第 i 个元素的末端因此一定落在自己的那段里；
+    * 变量基址只按自身对齐（数组按元素对齐，结构体与 vec4 按 16）。整变量/溢出槽的
+    * 16 字节行首由下面 info->tls_size 的 ALIGN_POT(..., 16)（scratch 与溢出槽都从
+    * 16 字节边界起）与「宽度不超过元素步长的访存不跨行」共同保证。variable_size_align
+    * 那个参数只用来判阈值（见下），仍传 pan_scratch_size_align_bytes。
+    *
+    * 已经带着暂存区的着色器（光追管线按栈容量声明整段暂存区，panvk_nir_rt_calls.c
+    * 写 shader->scratch_size；或者 gs_rast 克隆来的暂存区读写）同样走这套自然布局：
+    * nir_lower_scratch_to_var 把整段暂存区换成 uint[words]（每字 32 位标量），
+    * 自然布局下数组元素步长是 4 字节，第 i 个字落在 i × 4 字节，正好等于原来的
+    * 字节偏移；帧底与各段偏移这些先前算好的常量因此保持对得上。旧的 vec4 特判把
+    * 每个 4 字节字排成 16 字节，TLS 膨胀 4 倍（光追 rec_tri_trace15 由 ~1412 字节
+    * 涨到 5648 字节），现在去掉。打包 TLS 的行约束仍由两点保证：4 字节步长整除
+    * 16 字节行，4 B 字与按元素步长生成的访存都不跨行；NIR 向量化合并相邻 scratch
+    * 访存时由 bi_mem_vectorize_cb 按 pan_scratch_tls_vec_row_fits 拒绝跨 16 字节行
+    * 的合并（见 bi_optimize_nir）。
     */
    glsl_type_size_align_func vars_to_scratch_size_align_func =
-      (pan_arch(gpu_id) >= 9) ? glsl_get_vec4_size_align_bytes
-                              : glsl_get_natural_size_align_bytes;
+      pan_arch(gpu_id) >= 9 ? pan_scratch_size_align_bytes
+                            : glsl_get_natural_size_align_bytes;
+   glsl_type_size_align_func vars_to_scratch_layout_func =
+      pan_arch(gpu_id) >= 9 ? pan_scratch_element_size_align_bytes
+                            : glsl_get_natural_size_align_bytes;
    /* Lower large arrays to scratch and small arrays to bcsel */
+   const bool had_scratch = nir->scratch_size > 0;
+   /* 原本就带暂存区的着色器（光追栈等）降回 uint[words] 后，无论容量大小
+    * 都必须降回 load_scratch/store_scratch；否则 256 B 以内会被展开成
+    * 64 路 if/else 二叉树，编译耗时爆炸。其余路径保持 256 B：现有小表
+    * 单测（pan_nir_lower_constant_data）依赖 64..256 B 的表展开而非进 scratch。 */
+   const int vars_to_scratch_threshold = had_scratch ? 0 : 256;
+
    NIR_PASS(_, nir, nir_lower_scratch_to_var);
-   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
-            vars_to_scratch_size_align_func, vars_to_scratch_size_align_func);
+   NIR_PASS(_, nir, nir_lower_vars_to_scratch, vars_to_scratch_threshold,
+            vars_to_scratch_size_align_func, vars_to_scratch_layout_func);
    NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
             nir_var_function_temp, ~0);
 
@@ -6311,6 +7007,12 @@ bifrost_postprocess_nir(nir_shader *nir, unsigned gpu_id)
 
       NIR_PASS(_, nir, bifrost_nir_lower_load_output);
    } else if (nir->info.stage == MESA_SHADER_VERTEX) {
+      /* 写视口号的程序：视口号的写排到位置的写之前，视口变换插在位置的写之前，驱动
+       * 按视口号取视口参数（pan_nir_lower_viewport_index）时视口号一定已经算好。上面
+       * nir_opt_sink 会把视口号的计算挪到它唯一的使用者旁边，所以这一步要在它
+       * 之后、在视口变换之前。直接调用而不经 NIR_PASS：这一档的 clang-cl 对
+       * NIR_PASS 的进度变量 "_" 报"没有用到"，不再增加同类告警。 */
+      (void)pan_nir_order_position_after_viewport_index(nir);
       NIR_PASS(_, nir, nir_lower_viewport_transform);
       NIR_PASS(_, nir, nir_lower_point_size, 1.0, 0.0,
                pan_arch(gpu_id) >= 9 ? nir_type_float16 : nir_type_float32);
@@ -6349,8 +7051,11 @@ bifrost_postprocess_nir(nir_shader *nir, unsigned gpu_id)
     * to scalar first.
     */
    bool lower_subgroups_progress = false;
+   const unsigned subgroup_arch = pan_arch(gpu_id);
    NIR_PASS(lower_subgroups_progress, nir, nir_lower_subgroups,
       &(nir_lower_subgroups_options) {
+         .filter = bi_lower_subgroups_filter,
+         .filter_data = &subgroup_arch,
          .subgroup_size = pan_subgroup_size(pan_arch(gpu_id)),
          .ballot_bit_size = 32,
          .ballot_components = 1,
@@ -6403,6 +7108,12 @@ bifrost_postprocess_nir(nir_shader *nir, unsigned gpu_id)
 
 void bifrost_lower_texture_nir(nir_shader *nir, unsigned gpu_id)
 {
+   /* R64 存储图像的 64 位读写先降成按纹素地址的全局访问：指令选择没有 64 位
+    * 单分量图像的寄存器格式，load/store 留在原处会编译中断。只在第 9 代及以上
+    * 需要（更早的架构不报这类存储图像），次序与上游相同。 */
+   if (pan_arch(gpu_id) >= 9)
+      NIR_PASS(_, nir, pan_nir_lower_image_64bit);
+
    NIR_PASS(_, nir, nir_lower_image_atomics_to_global, NULL, NULL);
 
    /* on Bifrost, lower MSAA load/stores to 3D load/stores */
@@ -6559,6 +7270,315 @@ compare_u32(const void* a, const void* b, void* _)
    const uint32_t va = (uintptr_t)a;
    const uint32_t vb = (uintptr_t)b;
    return va - vb;
+}
+
+/*
+ * 调度与 SSA 预溢出的几种做法（各项的含义见 struct bi_alloc_config）。第一种是
+ * 缺省，每个着色器都按它编；按它编时走进了逐次溢出的着色器，再按其余各种从同一
+ * 个起点各编一遍，留下结果最好的一遍（bi_schedule_and_allocate_best）。每一种都
+ * 在语料上量过它在取优里的边际收益（去掉它时合计升多少），见
+ * rk3588gpu-win/docs/compute/ai-inference/perf-fixes/design.md。
+ *
+ * 先后只影响编译时间（结果相同时留先编的，只在溢出代价与指令数都相同时起
+ * 作用）预溢出到 56 的一种逐次溢出的轮数少、编得快，又常是最好的一遍，排在
+ * 第二，其后各遍的剪枝上限就低。
+ */
+static const struct bi_alloc_config bi_alloc_configs[] = {
+   /* 缺省 */
+   {0},
+   /* SSA 预溢出压到 56 个寄存器，给逐次溢出留余量 */
+   {.ssa_spill_regs = 56},
+   /* 原次序与贪心结果之间先比超出 64 个寄存器的部分 */
+   {.pressure_excess_first = true},
+   /* 循环计数调度只移计数 */
+   {.iterator_counters_only = true},
+   /* 压力调度的读一律串成链 */
+   {.pressure_chain_reads = true},
+};
+static_assert(ARRAY_SIZE(bi_alloc_configs) == BIFROST_ALLOC_CONFIG_COUNT,
+              "BIFROST_ALLOC_CONFIG_COUNT is the number of configurations");
+
+/*
+ * 在调试选项 debug 之下 cfg 实际起作用的部分：关掉压力调度时压力调度的两项不
+ * 作用；关掉 SSA 预溢出、或预溢出按 16 个寄存器压测时，预溢出的目标不起作用。
+ */
+static struct bi_alloc_config
+bi_alloc_config_effective(const struct bi_alloc_config *cfg, unsigned debug)
+{
+   struct bi_alloc_config c = *cfg;
+
+   if (debug & BIFROST_DBG_NOPSCHED) {
+      c.pressure_excess_first = false;
+      c.pressure_chain_reads = false;
+   }
+
+   if ((debug & (BIFROST_DBG_NOSSARA | BIFROST_DBG_SPILL)) ||
+       c.ssa_spill_regs == BI_MAX_REGS)
+      c.ssa_spill_regs = 0;
+
+   return c;
+}
+
+static bool
+bi_alloc_config_equal(const struct bi_alloc_config *a,
+                      const struct bi_alloc_config *b)
+{
+   return a->iterator_counters_only == b->iterator_counters_only &&
+          a->pressure_excess_first == b->pressure_excess_first &&
+          a->pressure_chain_reads == b->pressure_chain_reads &&
+          a->ssa_spill_regs == b->ssa_spill_regs;
+}
+
+/*
+ * 在调试选项 debug 之下要编的几种做法：bi_alloc_configs 里实际起作用的部分互不
+ * 相同的各种，按原来的先后。configs 存它们的副本，index 存它们在
+ * bi_alloc_configs 里的下标；返回种数。
+ */
+static unsigned
+bi_alloc_configs_distinct(unsigned debug, struct bi_alloc_config *configs,
+                          unsigned *index)
+{
+   unsigned n = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(bi_alloc_configs); ++i) {
+      const struct bi_alloc_config c =
+         bi_alloc_config_effective(&bi_alloc_configs[i], debug);
+      bool seen = false;
+
+      for (unsigned j = 0; j < n; ++j)
+         seen |= bi_alloc_config_equal(&c, &configs[j]);
+
+      if (!seen) {
+         configs[n] = c;
+         index[n++] = i;
+      }
+   }
+
+   return n;
+}
+
+unsigned
+bifrost_alloc_pass_count(void)
+{
+   struct bi_alloc_config configs[ARRAY_SIZE(bi_alloc_configs)];
+   unsigned index[ARRAY_SIZE(bi_alloc_configs)];
+
+   return bi_alloc_configs_distinct(debug_get_option_bifrost_debug(), configs,
+                                    index);
+}
+
+/* 一遍调度与分配的结果，用来比较几遍的好坏 */
+struct bi_pass_result {
+   /* 每个核同时驻留的线程数：寄存器堆用 32 个时是 2，用 64 个时是 1 */
+   unsigned threads;
+
+   /* 溢出代价，口径同编译统计（bi_gather_spill_stats） */
+   uint64_t spill_cost;
+
+   /* 分配之后的指令条数 */
+   unsigned instrs;
+};
+
+static struct bi_pass_result
+bi_measure_pass(bi_context *ctx)
+{
+   struct bi_pass_result r = {
+      .threads = ctx->info.work_reg_count <= 32 ? 2 : 1,
+      .spill_cost = ctx->spill_cost,
+   };
+
+   bi_foreach_instr_global(ctx, I)
+      r.instrs++;
+
+   return r;
+}
+
+/*
+ * a 比 b 好时为真。依次比三项，前一项相同才比后一项：
+ *
+ * 1. 线程数，多的好。用满 64 个寄存器时每个核同时驻留的线程减半，等访存的
+ *    线程能让给别的线程的余地也减半，这一项的差别大过任何溢出代价的差别。走进
+ *    逐次溢出的一遍都用 64 个寄存器，只有另一种做法不溢出、按 32 个寄存器就
+ *    分配得成时这一项才不同。
+ * 2. 溢出代价，小的好。每条线程栈访存计 10 × (循环深度 + 1)（bi_tl_access_cost），
+ *    与编译统计的溢出代价是同一个口径。溢出的开销在于这些访存，它们走加载存储
+ *    单元、要等结果；循环里的一条访存每轮都执行，按循环深度加权近似运行时的
+ *    次数。循环实际转多少轮编译时不知道，这是能得到的最接近运行时的量。
+ * 3. 指令数，少的好。溢出代价相同的两遍，指令少的发射的周期少。
+ *
+ * 三项都相同时不算好：调用方留先编的一遍，缺省一遍最先编。
+ */
+static bool
+bi_pass_better(const struct bi_pass_result *a, const struct bi_pass_result *b)
+{
+   if (a->threads != b->threads)
+      return a->threads > b->threads;
+   if (a->spill_cost != b->spill_cost)
+      return a->spill_cost < b->spill_cost;
+   return a->instrs < b->instrs;
+}
+
+/* 寄存器分配之前的两步调度，按 cfg */
+static void
+bi_schedule_pre_ra(bi_context *ctx, const struct bi_alloc_config *cfg)
+{
+   bi_iterator_schedule(ctx, cfg->iterator_counters_only);
+
+   if (likely(!(bifrost_debug & BIFROST_DBG_NOPSCHED))) {
+      bi_pressure_schedule(ctx, cfg);
+      bi_validate(ctx, "Pre-RA scheduling");
+   }
+}
+
+/*
+ * 调度之后按 cfg 做寄存器分配与分配之后的清理。cost_limit 见
+ * bi_register_allocate；返回假表示这一遍的溢出代价超过上限、已经放弃，程序
+ * 处于半途。
+ */
+static bool
+bi_allocate_pass(bi_context *ctx, const struct bi_alloc_config *cfg,
+                 bool optimize, uint64_t cost_limit)
+{
+   if (!bi_register_allocate(ctx, cfg, cost_limit))
+      return false;
+
+   if (likely(optimize))
+      bi_opt_post_ra(ctx);
+
+   return true;
+}
+
+/*
+ * 调度与寄存器分配，按 bi_alloc_configs 取优。
+ *
+ * 先按缺省的一种编。逐次溢出没有做（lcra_rounds 为 0）时到此为止，结果与只有
+ * 这一种做法时逐字节相同。做了时，SSA 预溢出之后寄存器仍不够，调度排出的次序
+ * 对结果影响大，而哪一种调度好只有分配完才看得出（块内的压力预示不了逐次溢出
+ * 结果）从同一个起点按其余各种各编一遍，按 bi_pass_better 留下最好的一遍，
+ * 只有它的程序、统计与细分留在 ctx 里。
+ *
+ * 点是调度之前的指令与 ctx 上的几项状态（struct bi_ir_state）各遍都从同一
+ * 份程序开始，与单独按那一种编的结果相同。不从 NIR 重来：NIR 的克隆会给 SSA
+ * 值重新编号，编号影响寄存器分配的结果。
+ *
+ * 两种剪枝，都不改变留下哪一遍：
+ *
+ * - 一遍调度排出的程序与前面某一遍的逐条相同、预溢出的目标也相同时，分配的
+ *   结果必与那一遍相同（分配只取决于程序与起点的状态），不再分配。前面那一遍
+ *   已经比过，相同的结果留先编的。
+ * - 只用 64 个寄存器的一遍线程数是 1，只能靠溢出代价不高于目前最好的一遍取胜；
+ *   溢出只增加线程栈访存，代价一超过它就放弃这一遍（cost_limit，SSA 预溢出之后
+ *   与逐次溢出的每一轮之后各核一次）。目前最好的一遍线程数是 2 时上限取 0。
+ */
+static void
+bi_schedule_and_allocate_best(bi_context *ctx, bool optimize)
+{
+   struct bi_alloc_config configs[ARRAY_SIZE(bi_alloc_configs)];
+   unsigned index[ARRAY_SIZE(bi_alloc_configs)];
+   const unsigned n_configs =
+      bi_alloc_configs_distinct(bifrost_debug, configs, index);
+
+   void *mem_ctx = ralloc_context(NULL);
+
+   /*点的一份副本。缺省一遍做完后与 ctx 互换：ctx 回到起点，kept 存缺省
+    * 一遍的结果 */
+   struct bi_ir_state kept = bi_ir_state_clone(ctx, mem_ctx);
+   unsigned passes = 1, chosen = 0;
+
+   bi_schedule_pre_ra(ctx, &configs[0]);
+
+   /* 不限代价的一遍必须分配成，否则程序停在没有分配寄存器的半途，交给调度与
+    * 编码会编出错误的二进制。原因已由 bi_register_allocate 写进日志。发布构建里
+    * UNREACHABLE 是未定义行为、assert 不存在，所以用 abort() */
+   if (!bi_allocate_pass(ctx, &configs[0], optimize, UINT64_MAX))
+      abort();
+
+   /* 溢出代价是 64 位；细分统计的各项是 32 位，写入时饱和到 UINT32_MAX */
+   const uint32_t default_cost = (uint32_t)MIN2(ctx->spill_cost, UINT32_MAX);
+
+   if (n_configs == 1 || ctx->spill_stats.lcra_rounds == 0) {
+      bi_ir_state_free_instrs(&kept);
+      ralloc_free(mem_ctx);
+      ctx->spill_stats.passes = passes;
+      ctx->spill_stats.chosen_config = chosen;
+      ctx->spill_stats.default_cost = default_cost;
+      return;
+   }
+
+   struct bi_pass_result best = bi_measure_pass(ctx);
+   bi_ir_state_swap(ctx, &kept);
+
+   /* 各遍调度之后、分配之前的程序，用来认出与前面某一遍相同的调度。缺省一遍
+    * 在这里从起点重排一遍得到，与第一次排的相同 */
+   struct bi_ir_state scheduled[ARRAY_SIZE(bi_alloc_configs)] = {0};
+   {
+      struct bi_ir_state start = bi_ir_state_clone(ctx, mem_ctx);
+
+      bi_schedule_pre_ra(ctx, &configs[0]);
+      bi_ir_state_swap(ctx, &start);
+      scheduled[0] = start;
+   }
+
+   for (unsigned i = 1; i < n_configs; ++i) {
+      const bool last = i + 1 == n_configs;
+
+      /* 后面还有配置时先留一份起点：这一遍会改掉 ctx 里的这一份 */
+      struct bi_ir_state spare = {0};
+      if (!last)
+         spare = bi_ir_state_clone(ctx, mem_ctx);
+
+      const uint64_t limit = best.threads > 1 ? 0 : best.spill_cost;
+      bool won = false, same = false;
+      struct bi_pass_result r = {0};
+
+      passes++;
+      bi_schedule_pre_ra(ctx, &configs[i]);
+
+      for (unsigned j = 0; j < i && !same; ++j) {
+         same = scheduled[j].instrs &&
+                configs[j].ssa_spill_regs == configs[i].ssa_spill_regs &&
+                bi_ir_state_same_instrs(ctx, &scheduled[j]);
+      }
+
+      if (!same && !last)
+         scheduled[i] = bi_ir_state_clone(ctx, mem_ctx);
+
+      if (!same && bi_allocate_pass(ctx, &configs[i], optimize, limit)) {
+         r = bi_measure_pass(ctx);
+         won = bi_pass_better(&r, &best);
+      }
+
+      if (won) {
+         best = r;
+         chosen = index[i];
+         /* 原先最好的一遍不要了 */
+         bi_ir_state_free_instrs(&kept);
+
+         if (!last) {
+            /* ctx 换回起点，这一遍存进 kept */
+            bi_ir_state_swap(ctx, &spare);
+            kept = spare;
+         }
+      } else if (!last) {
+         /* ctx 换回起点，这一遍不要了 */
+         bi_ir_state_swap(ctx, &spare);
+         bi_ir_state_free_instrs(&spare);
+      } else {
+         /* 最后一遍没有赢：换回最好的一遍 */
+         bi_ir_state_swap(ctx, &kept);
+         bi_ir_state_free_instrs(&kept);
+      }
+   }
+
+   for (unsigned i = 0; i < n_configs; ++i) {
+      if (scheduled[i].instrs)
+         bi_ir_state_free_instrs(&scheduled[i]);
+   }
+
+   ralloc_free(mem_ctx);
+   ctx->spill_stats.passes = passes;
+   ctx->spill_stats.chosen_config = chosen;
+   ctx->spill_stats.default_cost = default_cost;
 }
 
 static bi_context *
@@ -6784,17 +7804,7 @@ bi_compile_variant_nir(nir_shader *nir,
 
    bi_validate(ctx, "Late lowering");
 
-   bi_iterator_schedule(ctx);
-
-   if (likely(!(bifrost_debug & BIFROST_DBG_NOPSCHED))) {
-      bi_pressure_schedule(ctx);
-      bi_validate(ctx, "Pre-RA scheduling");
-   }
-
-   bi_register_allocate(ctx);
-
-   if (likely(optimize))
-      bi_opt_post_ra(ctx);
+   bi_schedule_and_allocate_best(ctx, optimize);
 
    if (bifrost_debug & BIFROST_DBG_SHADERS && !skip_internal)
       bi_print_shader(ctx, stderr);
@@ -6893,6 +7903,8 @@ bi_compile_variant(nir_shader *nir,
       bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs);
 
    info->fau_consts_count = ctx->fau_consts_count;
+   if (inputs->spill_stats)
+      inputs->spill_stats[idvs == BI_IDVS_VARYING ? 1 : 0] = ctx->spill_stats;
 
    /* A register is preloaded <==> it is live before the first block */
    bi_block *first_block = list_first_entry(&ctx->blocks, bi_block, link);
@@ -6947,19 +7959,24 @@ bi_compile_variant(nir_shader *nir,
          }
       }
 
-      assert(write != NULL);
+      /* 优化/删除可能把 psiz 的写整条去掉（例如没有其他位置输出时），
+       * 此时没有可改成 NOP 的指令，保持 no_psiz_offset 为 0：调用方用 0
+       * 表示没有 no_psiz 变体，沿用主二进制。 */
+      if (write != NULL) {
+         /* NOP it out, preserving its flow control. TODO: maybe DCE */
+         if (write->flow) {
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(write));
+            bi_instr *nop = bi_nop(&b);
+            nop->flow = write->flow;
+         }
 
-      /* NOP it out, preserving its flow control. TODO: maybe DCE */
-      if (write->flow) {
-         bi_builder b = bi_init_builder(ctx, bi_before_instr(write));
-         bi_instr *nop = bi_nop(&b);
-         nop->flow = write->flow;
+         bi_remove_instruction(write);
+
+         info->vs.no_psiz_offset = binary->size;
+         bi_pack_valhall(ctx, binary);
+      } else {
+         info->vs.no_psiz_offset = 0;
       }
-
-      bi_remove_instruction(write);
-
-      info->vs.no_psiz_offset = binary->size;
-      bi_pack_valhall(ctx, binary);
    }
 
    ralloc_free(ctx);
@@ -7034,9 +8051,11 @@ bifrost_compile_shader_nir(nir_shader *nir,
          nir->info.outputs_written & (BITFIELD_BIT(FRAG_RESULT_DEPTH) |
                                       BITFIELD_BIT(FRAG_RESULT_STENCIL));
       const bool skip_atest = inputs->is_blit && !emit_zs;
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, skip_atest);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs_widen, skip_atest,
+               inputs->widen_fs_coverage);
    }
 
+   bi_opt_16bit_tex_image(nir, inputs->gpu_id);
    bi_optimize_nir(nir, inputs->gpu_id, inputs->robust2_modes);
 
    {
@@ -7050,7 +8069,10 @@ bifrost_compile_shader_nir(nir_shader *nir,
       }
    }
 
-   info->tls_size = nir->scratch_size;
+   /* rk3588gpu-win：整段暂存区向上对齐到 16 字节。溢出槽从 info->tls_size 起排
+    * （bi_ra.c 的 spill_count = ctx->info.tls_size），16 字节宽的溢出槽因此从 packed
+    * TLS 的行首开始；bifrost 的 tls_size 只在这里向上对齐一次，bi_ra 不再重复。 */
+   info->tls_size = ALIGN_POT(nir->scratch_size, PAN_SCRATCH_TLS_ROW);
    info->stage = nir->info.stage;
 
    pan_nir_collect_varyings(nir, info, PAN_MEDIUMP_VARY_32BIT);
@@ -7081,11 +8103,14 @@ bifrost_compile_shader_nir(nir_shader *nir,
    info->ubo_mask &= (1 << nir->info.num_ubos) - 1;
 }
 
+/* Find all predecessors of b that are dominated by b. */
 static void
-find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
+find_all_dominated_predecessors(const bi_context *ctx, bi_block *b,
+                                BITSET_WORD *out, BITSET_WORD *dominators)
 {
    assert(out);
    assert(b);
+   assert(dominators);
 
    BITSET_CLEAR_COUNT(out, 0, ctx->num_blocks);
 
@@ -7095,7 +8120,8 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
    for (uint32_t iter = 0; iter < ctx->num_blocks - 1; ++iter) {
       bi_foreach_block(ctx, block) {
          bi_foreach_successor(block, succ) {
-            if (succ == b || BITSET_TEST(out, succ->index)) {
+            if ((succ == b || BITSET_TEST(out, succ->index)) &&
+                BITSET_TEST(dominators, block->index)) {
                BITSET_SET(out, block->index);
                break;
             }
@@ -7107,8 +8133,6 @@ find_all_predecessors(const bi_context *ctx, bi_block *b, BITSET_WORD *out)
 void
 bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
 {
-   find_all_predecessors(ctx, header, out);
-
    BITSET_WORD *dominators = BITSET_RZALLOC(NULL, ctx->num_blocks);
    bi_foreach_block(ctx, b) {
       if (bi_block_dominates(header, b)) {
@@ -7116,15 +8140,44 @@ bi_find_loop_blocks(const bi_context *ctx, bi_block *header, BITSET_WORD *out)
       }
    }
 
-   /* If the header dominates b and is also the successor of b, then b
-    * is in the loop of that header.
-    */
-   __bitset_and(out, out, dominators, BITSET_WORDS(ctx->num_blocks));
+   find_all_dominated_predecessors(ctx, header, out, dominators);
 
    /* The header is not a predecessor of itself, so add it separately. */
    BITSET_SET(out, header->index);
 
    ralloc_free(dominators);
+}
+
+/*
+ * 求每个块的循环深度：包着这个块的循环有几层，不在任何循环里的块为 0。返回的
+ * 数组挂在 mem_ctx 上，下标是 bi_block::index，共 ctx->num_blocks 项。
+ *
+ * 溢出代价、溢出统计的分档、选溢出对象时的加权与 SSA 预溢出的线程栈段合用
+ * （bi_spill_ssa.c 的 find_spill_loops）都用这一个函数，循环深度的定义只有这一处。本函数会重算支配关系（bi_calc_dominance）结果只取决于控制流图，
+ * 寄存器分配不增删块，分配前后求出的值相同。
+ */
+uint32_t *
+bi_calc_block_loop_depths(bi_context *ctx, void *mem_ctx)
+{
+   uint32_t *depths = rzalloc_array(mem_ctx, uint32_t, ctx->num_blocks);
+   BITSET_WORD *loop_blocks = BITSET_RZALLOC(mem_ctx, ctx->num_blocks);
+
+   bi_calc_dominance(ctx);
+
+   bi_foreach_block(ctx, header) {
+      if (!header->loop_header)
+         continue;
+
+      /* bi_find_loop_blocks 先清空位图再置位，不用在这里清 */
+      bi_find_loop_blocks(ctx, header, loop_blocks);
+
+      unsigned b;
+      BITSET_FOREACH_SET(b, loop_blocks, ctx->num_blocks)
+         depths[b]++;
+   }
+
+   ralloc_free(loop_blocks);
+   return depths;
 }
 
 /*
@@ -7151,6 +8204,18 @@ report_regs(FILE *f, unsigned registers_used, unsigned uniforms_used)
    fprintf(f, "Uniform registers: %u (%u%% used)\n",
            uniforms_used,
            percent_used(uniforms_used, 128));
+}
+
+/* 溢出细分的一行，紧跟在 "Spills/fills:" 一行之后；各项的含义见
+ * PAN_SPILL_STATS_FIELDS */
+static void
+report_spill_detail(FILE *f, const struct pan_spill_stats *s)
+{
+   fprintf(f, "Spill detail:     ");
+#define X(field) fprintf(f, " " #field "=%u", s->field);
+   PAN_SPILL_STATS_FIELDS(X)
+#undef X
+   fprintf(f, "\n");
 }
 
 /*
@@ -7202,6 +8267,7 @@ bifrost_stats_verbose(FILE *f, bi_context *ctx, const struct bifrost_stats *stat
    fprintf(f, "Code size:         %u bytes\n", stats->code_size);
    fprintf(f, "Loops:             %u\n", stats->loops);
    fprintf(f, "Spills/fills:      %u/%u\n", stats->spills, stats->fills);
+   report_spill_detail(f, &ctx->spill_stats);
    fprintf(f, "Stack size:        %u bytes\n", ctx->info.tls_size);
 
    /* now print instruction statistics */
@@ -7231,6 +8297,7 @@ valhall_stats_verbose(FILE *f, bi_context *ctx, const struct valhall_stats *stat
    fprintf(f, "Code size:         %u bytes\n", stats->code_size);
    fprintf(f, "Loops:             %u\n", stats->loops);
    fprintf(f, "Spills/fills:      %u/%u\n", stats->spills, stats->fills);
+   report_spill_detail(f, &ctx->spill_stats);
    fprintf(f, "Stack size:        %u bytes\n", ctx->info.tls_size);
 
    va_gather_stats(ctx, stats->code_size, &min_stats, GATHER_STATS_MIN);

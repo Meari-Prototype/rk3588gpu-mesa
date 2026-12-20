@@ -353,7 +353,7 @@ to_panthor_bo_flags(uint32_t flags)
 static struct pan_kmod_bo *
 panthor_kmod_bo_alloc(struct pan_kmod_dev *dev,
                       struct pan_kmod_vm *exclusive_vm, uint64_t size,
-                      uint32_t flags)
+                      uint32_t flags, struct pan_kmod_alloc_failure *why)
 {
    /* We don't support allocating on-fault. */
    if (flags & PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT) {

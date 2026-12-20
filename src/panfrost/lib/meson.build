@@ -40,6 +40,7 @@ endforeach
 
 libpanfrost_lib_files = files(
   'pan_encoder.h',
+  'pan_driver_uuid.h', # 驱动 UUID 的串与取法，gallium（OpenCL）与 panvk 的 driverUUID 共用一份
 
   'pan_blend.c',
   'pan_clear.c',
@@ -51,6 +52,7 @@ libpanfrost_lib_files = files(
   'pan_props.c',
   'pan_util.c',
   'pan_afbc.c',
+  'pan_wddm_shared_layout.c',
 )
 
 libpanfrost_lib = static_library(
@@ -110,6 +112,61 @@ if with_tests
     suite : ['panfrost'],
   )
 
+  # rk3588gpu-win：资源最小细节级别的换算（pan_min_lod.h：资源
+  # 空间换视图 mip 空间、视图空间过描述符的编码域）纯逻辑单测。只
+  # include 头文件不链库，注册原因同 kmod 的 d3d10umd_*（PC 上运行、
+  # 不碰设备）。
+  test(
+    'panfrost_min_lod',
+    executable(
+      'panfrost_min_lod_test',
+      files('tests/test-min-lod.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      include_directories : [inc_include, inc_src, inc_panfrost],
+    ),
+    suite : ['panfrost'],
+  )
+
+  # rk3588gpu-win：WDDM 共享分配在两个前端共用的布局函数
+  # （pan_wddm_shared_layout.h）。单测按 gallium 导入 WDDM 分配的同一组属性再调
+  # 一次 pan_image_layout_init，与新函数逐字段对照；要链 libpanfrost_dep 才拿得到
+  # 布局与修饰符处理表。主机上运行，不碰设备。
+  test(
+    'pan_wddm_shared_layout',
+    executable(
+      'pan_wddm_shared_layout_test',
+      files('tests/pan_wddm_shared_layout_test.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src, inc_panfrost],
+      dependencies : [libpanfrost_dep],
+    ),
+    suite : ['panfrost'],
+  )
+
+  # rk3588gpu-win：按共享句柄导入 D3D 共享分配的判定单测（源在
+  # gallium/drivers/panfrost）。没有表面描述的一路要按共用布局函数算需要的字节
+  # 数，所以与上面一样链 libpanfrost_dep；它在本目录的 meson.build 里声明，kmod
+  # meson.build 运行在它前面，注册只能放在这里。开 gallium panfrost 的档由
+  # gallium/drivers/panfrost/meson.build 注册，这里用 not with_gallium_panfrost
+  # 避免同名测试注册两次。
+  if not with_gallium_panfrost
+    test(
+      'pan_resource_ext_mem_win32',
+      executable(
+        'pan_resource_ext_mem_win32_test',
+        files('../../gallium/drivers/panfrost/pan_resource_ext_mem_win32_test.c'),
+        c_args : [c_msvc_compat_args, no_override_init_args],
+        include_directories : [
+          inc_include, inc_src, inc_panfrost, inc_gallium,
+          include_directories('../../gallium/drivers/panfrost'),
+        ],
+        dependencies : [libpanfrost_dep],
+      ),
+      suite : ['panfrost', 'pan-gallium'],
+    )
+  endif
+
   test(
     'panfrost_tests',
     executable(
@@ -117,7 +174,11 @@ if with_tests
       files(
         'tests/test-earlyzs.cpp',
         'tests/test-layout.cpp',
+        'tests/test-layout-explicit.cpp',
+        'tests/test-desc-64k.cpp',
+        'tests/test-desc-64k-unpack.c',
       ),
+      c_args : [c_msvc_compat_args, no_override_init_args],
       cpp_args : cpp_msvc_compat_args,
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src, inc_panfrost],

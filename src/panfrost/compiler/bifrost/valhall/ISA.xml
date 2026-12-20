@@ -1939,6 +1939,22 @@
     <src lane="26">B</src>
   </ins>
 
+  <group name="MMUL" title="Cooperative matrix multiply" dests="1" unit="FMA">
+    <ins name="MMUL.v4s8" opcode="0x100"/>
+    <ins name="MMUL.v4u8" opcode="0x101"/>
+    <ins name="MMUL.f32" opcode="0x102"/>
+    <ins name="MMUL.v2f16" opcode="0x103"/>
+    <desc>
+      4x4 cooperative matrix multiply and accumulate, calculating
+      $A \cdot B + C$. The matrices are spread across the subgroup with one
+      element per lane. The destination register must differ from A and B
+      (it may reuse the accumulator C).
+    </desc>
+    <src>A</src>
+    <src>B</src>
+    <src>C</src>
+  </group>
+
   <group name="ISUB" title="Integer subtract" dests="1" opcode2="1" unused="true" unit="CVT">
     <ins name="ISUB.u32" opcode="0xA0"/>
     <ins name="ISUB.v2u16" opcode="0xA1"/>
