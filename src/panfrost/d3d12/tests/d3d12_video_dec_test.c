@@ -436,6 +436,16 @@ static const GUID guid_mpeg2 = {
    0xee27417f, 0x5e28, 0x4e65,
    { 0xbe, 0xea, 0x1d, 0x26, 0xb5, 0x08, 0xad, 0xc9 },
 };
+/* MPEG-1（D3D11_DECODER_PROFILE_MPEG1_VLD；D3D12 没有定义它，本驱动不报）与
+ * D3D12_VIDEO_DECODE_PROFILE_MPEG1_AND_MPEG2。 */
+static const GUID guid_mpeg1 = {
+   0x6f3ec719, 0x3735, 0x42cc,
+   { 0x80, 0x63, 0x65, 0xcc, 0x3c, 0xb3, 0x66, 0x16 },
+};
+static const GUID guid_mpeg2and1 = {
+   0x86695f12, 0x340e, 0x4f04,
+   { 0x9f, 0xd3, 0x92, 0x53, 0xdd, 0x32, 0x74, 0x60 },
+};
 /* MPEG-4 Part 2 Simple（D3D12_VIDEO_DECODE_PROFILE_MPEG4PT2_SIMPLE 的原值）。 */
 static const GUID guid_mpeg4_sp = {
    0xefd64d74, 0xc9e8, 0x41d7,
@@ -1044,6 +1054,41 @@ close_record_device(void)
    d3d12_device_destroy(record_hdevice());
    rt.funcs.pfnCloseAdapter(open_args.hAdapter);
    memset(&dev, 0, sizeof dev);
+}
+
+/* VDPU121 有节点时，MPEG-1 的解码器与堆仍按"没报出"拒绝（与能力回答同一份计划）；
+ * MPEG1_AND_MPEG2 照旧建得出来。 */
+static void
+case_mpeg1_not_reported(void)
+{
+   const D3D12DDI_HPROTECTEDRESOURCESESSION_0030 none = { 0 };
+   void *mem;
+   unsigned char *dmem;
+   HRESULT hr;
+
+   open_record_device_legacy();
+   mem = heap_mem_alloc(65536);
+   dmem = calloc(1, sizeof(struct d3d12_video_decoder));
+   CHECK(mem != NULL && dmem != NULL);
+
+   sink_reset();
+   CHECK(create_decoder(&guid_mpeg1, &guid_none, 0, 0, none, dmem) ==
+         E_INVALIDARG);
+   CHECK(sink_contains("pfnCreateVideoDecoder: reject field=profile-not-reported"));
+   sink_reset();
+   hr = create_heap(&guid_mpeg1, &guid_none, 0, 0, none, 352, 288,
+                    DXGI_FORMAT_NV12, 4, mem);
+   CHECK(hr == E_INVALIDARG);
+   if (SUCCEEDED(hr)) /* 堆在登记链上，不拆就释放内存会让后面的用例走坏链 */
+      destroy_heap(mem);
+   CHECK(sink_contains(
+      "pfnCreateVideoDecoderHeap: reject field=profile-not-reported"));
+
+   CHECK(create_decoder(&guid_mpeg2and1, &guid_none, 0, 0, none, dmem) == S_OK);
+   destroy_decoder(dmem);
+   free(mem);
+   free(dmem);
+   close_record_device();
 }
 
 static HRESULT
@@ -6988,6 +7033,7 @@ main(void)
    case_fields();
    case_dpb();
    case_once();
+   case_mpeg1_not_reported();
    case_record();
    case_bind();
    case_exec();

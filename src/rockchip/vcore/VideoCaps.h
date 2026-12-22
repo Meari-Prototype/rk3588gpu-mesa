@@ -188,7 +188,7 @@ enum VideoUnit {
 };
 enum { VIDEO_UNIT_COUNT = 8 };
 
-/* 一行的状态：报出，或因五种原因之一不报。 */
+/* 一行的状态：报出，或因六种原因之一不报。 */
 enum RowStatus {
    ROW_REPORTED,          /* 报 */
    ROW_LIB_NOT_READY,     /* 寄存器库未就绪 */
@@ -196,6 +196,7 @@ enum RowStatus {
    ROW_NODE_UNAVAILABLE,  /* 视频节点不可用（0xE08 读数不满足） */
    ROW_SWITCH_OFF,        /* 专利开关关 / 缺省关 */
    ROW_D3D9_UNSUPPORTED,  /* 这一行只在 D3D11 一侧报出，D3D9 一侧的计划把它滤掉 */
+   ROW_D3D12_UNSUPPORTED, /* D3D12 没有定义这个 profile，D3D12 一侧的计划把它滤掉 */
 };
 
 /* profile 表一行：GUID、编码格式、输出格式、开关名（无开关为空）、缺省是否报、
@@ -863,6 +864,31 @@ ProfilePlanForD3d9(const ProfilePlan &in)
    return out;
 }
 
+/* D3D12 一侧的计划：滤掉 MPEG-1，原因是 d3d12-unsupported，其余行与次序不变。
+ * D3D12 的头文件没有定义 MPEG-1 单独的 profile [SDK: um/d3d12video.h]，只有
+ * D3D12_VIDEO_DECODE_PROFILE_MPEG1_AND_MPEG2；MPEG-1 的码流在 D3D12 下用后者解。
+ * 开发板实测：D3D12Core.dll 10.0.26100.10248 与 Agility 1.620.2 在 profile 清单里
+ * 见到 MPEG1_VLD 就不交出 ID3D12VideoDevice（E_NOINTERFACE），解码、处理与编码
+ * 因此全部不可用；另外五个旧格式单独报出时都不受影响。能力回答与建解码器、建堆
+ * 都取这份计划。D3D11 与 D3D9 两侧照旧报 MPEG-1。 */
+inline ProfilePlan
+ProfilePlanForD3d12(const ProfilePlan &in)
+{
+   ProfilePlan out = in;
+
+   out.reportedCount = 0;
+   for (int i = 0; i < CODEC_COUNT; ++i) {
+      if (in.rows[i].reported && in.rows[i].codec == CODEC_MPEG1) {
+         out.rows[i].reported = false;
+         out.rows[i].status = ROW_D3D12_UNSUPPORTED;
+         continue;
+      }
+      if (out.rows[i].reported)
+         out.reportedGuids[out.reportedCount++] = in.rows[i].guid;
+   }
+   return out;
+}
+
 /* GetVideoDecoderProfile：按序取第 index 个要报的 profile GUID。越界回 0。 */
 inline const CapsGuid *
 ProfileAt(const ProfilePlan &plan, uint32_t index)
@@ -874,7 +900,8 @@ ProfileAt(const ProfilePlan &plan, uint32_t index)
  * 一行的状态。库未就绪 = 该编码的寄存器库未就绪；输出未就绪 = 该行的输出路径
  * 未就绪；视频节点不可用 = 不满足 CodecNodeAvailable（汇总行另写 video-enable、
  * running 两个读数与节点映射）；开关关 = 缺省或读数不为 1；d3d9-unsupported =
- * 这一行只在 D3D11 一侧报出（JPEG 六行）。 */
+ * 这一行只在 D3D11 一侧报出（JPEG 六行）；d3d12-unsupported = D3D12 没有定义这个
+ * profile（MPEG-1）。 */
 inline const char *
 ProfileReasonText(RowStatus st)
 {
@@ -884,6 +911,7 @@ ProfileReasonText(RowStatus st)
    case ROW_OUTPUT_NOT_READY:  return "10bit-output-not-ready";
    case ROW_NODE_UNAVAILABLE:  return "node-unavailable";
    case ROW_D3D9_UNSUPPORTED:  return "d3d9-unsupported";
+   case ROW_D3D12_UNSUPPORTED: return "d3d12-unsupported";
    default:                    return "switch-off";
    }
 }

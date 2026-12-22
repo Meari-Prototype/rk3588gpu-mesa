@@ -182,8 +182,9 @@ struct d3d12_video_verdict {
 
 /* 按设备上的视频事实算三类判定（判定本身是 d3d12_video_rules.h 的纯函数）：
  * - 事实经 d3d12_adapter_video_facts 取，适配器第一次被要时读一次，此后只读；
- * - profile 计划经 C 外壳按事实算（解码两开关、0xE08 读数与节点映射），全量 12
- *   行写进 out_plan；
+ * - profile 计划经 C 外壳按事实算（解码两开关、0xE08 读数与节点映射），全量 18
+ *   行写进 out_plan；取 D3D12 的计划，MPEG-1 一行不报（D3D12 没有定义它，报出时
+ *   运行时不交出视频设备）；
  * - 编码开关的开与关经 C 外壳的 vcore_c_switch_on（存在且为 1 才开），kind 为
  *   ON 或 OFF_VALUE 时开关的值存在；H.264 长期参考的开关不按这条走：它缺省开、
  *   只有显式的非 1 取值才关，见 d3d12_video_rules.h 的
@@ -220,7 +221,7 @@ video_classes_from_facts(const struct d3d12_video_facts *f,
 
    /* profile 计划（判定的门槛在公共层 BuildProfilePlan：0xE08 读数可用、视频
     * 开、在运行、VDPU381 与该行单元的节点在、该行的开关开或没有开关）。 */
-   vcore_c_build_profile_plan(
+   vcore_c_build_profile_plan_d3d12(
       f->sw[0].kind == D3D12_VIDEO_SWITCH_ON ||
          f->sw[0].kind == D3D12_VIDEO_SWITCH_OFF_VALUE,
       f->sw[0].value,

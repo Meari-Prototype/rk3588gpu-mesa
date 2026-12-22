@@ -82,14 +82,16 @@ enum VcoreCCodec {
 
 /* profile 计划一行的状态（与 VideoCaps.h 的 RowStatus 同值）。原因短词见
  * vcore_c_build_profile_plan 的 reason 出参。d3d9_unsupported 只出现在按 D3D9 的
- * 表列过滤之后的计划里（D3D12 与 D3D11 的计划不产生它）。 */
+ * 表列过滤之后的计划里（D3D12 与 D3D11 的计划不产生它）；d3d12_unsupported 只
+ * 出现在 vcore_c_build_profile_plan_d3d12 的计划里（MPEG-1 一行）。 */
 enum VcoreCRowStatus {
    VCORE_C_ROW_REPORTED = 0,
    VCORE_C_ROW_LIB_NOT_READY = 1,
    VCORE_C_ROW_OUTPUT_NOT_READY = 2,
    VCORE_C_ROW_NODE_UNAVAILABLE = 3,
    VCORE_C_ROW_SWITCH_OFF = 4,
-   VCORE_C_ROW_D3D9_UNSUPPORTED = 5
+   VCORE_C_ROW_D3D9_UNSUPPORTED = 5,
+   VCORE_C_ROW_D3D12_UNSUPPORTED = 6
 };
 
 /* 节点元数据里的引擎类型（与 VideoCaps.h 的同名枚举同值）：加节点时按名字表核对。 */
@@ -216,6 +218,15 @@ vcore_c_build_profile_plan(int h264_present, uint32_t h264_value,
                            const struct VcoreCVideoState *state,
                            const struct VcoreCNodeMap *nodes,
                            struct VcoreCProfilePlan *out);
+
+/* 同一组入参的 D3D12 计划：在上面的结果里滤掉 D3D12 没有定义的 MPEG-1 一行（见
+ * VideoCaps.h 的 ProfilePlanForD3d12）。D3D12 的能力回答、建解码器与建堆都取它。 */
+void
+vcore_c_build_profile_plan_d3d12(int h264_present, uint32_t h264_value,
+                                 int hevc_present, uint32_t hevc_value,
+                                 const struct VcoreCVideoState *state,
+                                 const struct VcoreCNodeMap *nodes,
+                                 struct VcoreCProfilePlan *out);
 
 /* 一个编码格式的解码尺寸界与像素率界。valid 为假表示该格式没有界（一律答不支持）；
  * even_only 为真时宽高必须是偶数。 */

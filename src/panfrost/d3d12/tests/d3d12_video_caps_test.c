@@ -1334,6 +1334,82 @@ case_decode_lists(void)
    d3d12_video_facts_set_test_video_caps_env("");
 }
 
+/* 五个解码单元都有节点（开发板的形状）时的 profile 清单：十七项，没有 MPEG-1。
+ * D3D12 没有定义 MPEG-1 单独的 profile，运行时在清单里见到它就不交出视频设备。
+ * 逐 profile 的查询与清单一致：MPEG-1 答 0 项格式、不支持并写原因，MPEG-1 码流
+ * 可用的 MPEG1_AND_MPEG2 照旧支持。 */
+static void
+case_decode_no_mpeg1(void)
+{
+   static const struct node_case board = { "board", { 1, 2, 3, 4, 5 }, 1, 1 };
+   static const GUID mpeg1 = {
+      0x6f3ec719, 0x3735, 0x42cc,
+      { 0x80, 0x63, 0x65, 0xcc, 0x3c, 0xb3, 0x66, 0x16 } };
+   static const GUID mpeg2and1 = {
+      0x86695f12, 0x340e, 0x4f04,
+      { 0x9f, 0xd3, 0x92, 0x53, 0xdd, 0x32, 0x74, 0x60 } };
+   D3D12DDI_VIDEO_DECODE_PROFILE_COUNT_DATA_0032 count;
+   D3D12DDI_VIDEO_DECODE_PROFILES_DATA_0020 prof;
+   D3D12DDI_VIDEO_DECODE_FORMAT_COUNT_DATA_0032 fc;
+   D3D12DDI_VIDEO_DECODE_FORMATS_DATA_0020 ff;
+   D3D12DDI_VIDEO_DECODE_SUPPORT_DATA_0020 d;
+   static GUID profiles[20];
+   static UINT formats[4];
+   unsigned i, mpeg1_seen = 0, both_seen = 0;
+
+   d3d12_video_caps_set_test_implemented(1, 0, 0);
+   d3d12_video_facts_set_test_video_caps_env("");
+   open_case_adapter(&board, &sw_dec_both);
+
+   memset(&count, 0, sizeof count);
+   CHECK(query_type(D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_PROFILE_COUNT, &count,
+                    sizeof count) == S_OK);
+   CHECK(count.ProfileCount == 17);
+
+   memset(profiles, 0xAB, sizeof profiles);
+   memset(&prof, 0, sizeof prof);
+   prof.ProfileCount = 20;
+   prof.pProfiles = profiles;
+   CHECK(query_type(D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_PROFILES, &prof,
+                    sizeof prof) == S_OK);
+   for (i = 0; i < 20; ++i) {
+      mpeg1_seen += memcmp(&profiles[i], &mpeg1, 16) == 0;
+      both_seen += memcmp(&profiles[i], &mpeg2and1, 16) == 0;
+   }
+   CHECK(mpeg1_seen == 0);
+   CHECK(both_seen == 1);
+   /* 第 17 项写了，第 18 项没写。 */
+   CHECK(profiles[16].Data1 != 0xABABABABu);
+   CHECK(profiles[17].Data1 == 0xABABABABu);
+
+   memset(&fc, 0, sizeof fc);
+   fc.Configuration.DecodeProfile = mpeg1;
+   CHECK(query_type(D3D12DDICAPS_TYPE_VIDEO_0032_DECODE_FORMAT_COUNT, &fc,
+                    sizeof fc) == S_OK);
+   CHECK(fc.FormatCount == 0);
+
+   sink_reset();
+   memset(formats, 0xAB, sizeof formats);
+   memset(&ff, 0, sizeof ff);
+   ff.Configuration.DecodeProfile = mpeg1;
+   ff.FormatCount = 2;
+   ff.pOutputFormats = (DXGI_FORMAT *)formats;
+   CHECK(query_type(D3D12DDICAPS_TYPE_VIDEO_0020_DECODE_FORMATS, &ff,
+                    sizeof ff) == S_OK);
+   CHECK(formats[0] == 0xABABABABu);
+   CHECK(sink_contains("not supported (d3d12-unsupported)"));
+
+   CHECK(query_decode_support(&mpeg1, &test_encryption_none, 0, 352, 288,
+                              DXGI_FMT_TEST_NV12, &d) == S_OK);
+   CHECK((unsigned)d.SupportFlags == 0u);
+   CHECK(query_decode_support(&mpeg2and1, &test_encryption_none, 0, 352, 288,
+                              DXGI_FMT_TEST_NV12, &d) == S_OK);
+   CHECK((unsigned)d.SupportFlags != 0u);
+
+   d3d12_video_caps_set_test_implemented(-1, -1, -1);
+   d3d12_video_facts_set_test_video_caps_env("");
+}
+
 /* 单测 4、5：DECODE_SUPPORT。 */
 static void
 case_decode_support(void)
@@ -6576,7 +6652,7 @@ case_caps_classes(void)
    }
 
    /* 配置 A 的节点映射（VDPU381 = 1、VDPU981 = 2、无编码单元的节点、VDPU121 = 3、
-    * RKJPEGD = 4，四个开关都开）下解码计划报出十八行，其中有收 YUY2 的 JPEG
+    * RKJPEGD = 4，四个开关都开）下解码计划报出十七行，其中有收 YUY2 的 JPEG
     * 4:2:2 两行：三类判定的这一位为 1（格式能力的 YUY2 解码输出位跟它走）。 */
    {
       static const struct node_case case_a = { "A", { 1, 2, 0, 3, 4 }, 1, 1 };
@@ -6964,6 +7040,7 @@ main(void)
    case_read_once();
    case_dispatch();
    case_decode_lists();
+   case_decode_no_mpeg1();
    case_decode_support();
    case_decode_conversion();
    case_decode_histogram();

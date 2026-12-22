@@ -655,7 +655,7 @@ case_video_bits(void)
       CHECK(vcore_c_node_map_add(&nodes, "VEPU580",
                                  VCORE_C_ENGINE_TYPE_VIDEO_ENCODE, 3) ==
             VCORE_C_NODE_ADD_TAKEN);
-      vcore_c_build_profile_plan(1, 1, 1, 1, &st, &nodes, &plan);
+      vcore_c_build_profile_plan_d3d12(1, 1, 1, 1, &st, &nodes, &plan);
       CHECK(plan.reported_count == 6u);
 
       for (v = 0; v <= (unsigned)DXGI_FORMAT_A4B4G4R4_UNORM; v++) {
@@ -735,8 +735,8 @@ video_plan(uint32_t vdpu381, uint32_t vdpu981, uint32_t vepu580,
                                  rkjpegd) == VCORE_C_NODE_ADD_TAKEN);
 
    memset(&plan, 0, sizeof plan);
-   vcore_c_build_profile_plan(1, sw_h264 ? 1u : 0u, 1, sw_hevc ? 1u : 0u, &st,
-                              &nodes, &plan);
+   vcore_c_build_profile_plan_d3d12(1, sw_h264 ? 1u : 0u, 1, sw_hevc ? 1u : 0u,
+                                    &st, &nodes, &plan);
    return plan;
 }
 
@@ -787,8 +787,10 @@ case_video_plan(void)
    unsigned c, i;
 
    /* A1：配置 A（VDPU381 = 1、VDPU981 = 2、VEPU580 无节点、VDPU121 = 3、
-    * RKJPEGD = 4，两个专利开关开）报出的十八行，两两输出格式逐一核对。 */
-   CHECK(plan.reported_count == 18u);
+    * RKJPEGD = 4，两个专利开关开）报出的十七行（十八行里 MPEG-1 不报），两两输出
+    * 格式逐一核对。 */
+   CHECK(plan.reported_count == 17u);
+   CHECK(plan.rows[VCORE_C_CODEC_MPEG1].reported == 0);
    video_classes_of_plan(&plan, &classes);
    CHECK(classes.decode_reported == 1);
    CHECK(classes.decode_yuy2_reported == 1);
@@ -796,6 +798,8 @@ case_video_plan(void)
       UINT formats[2];
       unsigned n = 0;
 
+      if (c == (unsigned)VCORE_C_CODEC_MPEG1)
+         continue;
       CHECK(plan.rows[c].reported == 1);
       formats[n++] = plan.rows[c].output_format;
       if (plan.rows[c].output_format_alt != 0u)

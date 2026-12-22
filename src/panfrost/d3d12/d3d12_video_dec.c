@@ -98,7 +98,7 @@ video_dec_plan_build(const struct d3d12_video_facts *f,
    for (i = 0; i < D3D12_VIDEO_UNIT_COUNT; ++i)
       nodes.ordinal[i] = f->node_ordinal[i];
 
-   vcore_c_build_profile_plan(
+   vcore_c_build_profile_plan_d3d12(
       f->sw[0].kind == D3D12_VIDEO_SWITCH_ON ||
          f->sw[0].kind == D3D12_VIDEO_SWITCH_OFF_VALUE,
       f->sw[0].value,

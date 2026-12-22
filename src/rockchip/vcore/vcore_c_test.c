@@ -265,6 +265,36 @@ test_profile_plan(void)
          }
       }
 
+      /* 同一组入参的 D3D12 计划：只有 MPEG-1 一行不同（不报、d3d12-unsupported），
+       * 其余 17 行逐字段相同；没有 VDPU121 的节点时两份计划相同。 */
+      {
+         struct VcoreCProfilePlan p12, a3, b3;
+
+         vcore_c_build_profile_plan_d3d12(1, 1, 1, 1, &on, &all5, &p12);
+         CHECK(p12.reported_count == 17);
+         CHECK(count_reported(&p12) == 17);
+         CHECK((uint32_t)VCORE_C_ROW_D3D12_UNSUPPORTED == 6);
+         for (uint32_t i = 0; i < (uint32_t)VCORE_C_CODEC_COUNT; ++i) {
+            CHECK(memcmp(p12.rows[i].guid, p.rows[i].guid, 16) == 0);
+            CHECK(p12.rows[i].output_format == p.rows[i].output_format);
+            CHECK(p12.rows[i].output_format_alt == p.rows[i].output_format_alt);
+            if (i == (uint32_t)VCORE_C_CODEC_MPEG1) {
+               CHECK(p12.rows[i].reported == 0);
+               CHECK(p12.rows[i].status == VCORE_C_ROW_D3D12_UNSUPPORTED);
+               CHECK(strcmp(p12.rows[i].reason, "d3d12-unsupported") == 0);
+            } else {
+               CHECK(p12.rows[i].reported == 1);
+               CHECK(p12.rows[i].status == VCORE_C_ROW_REPORTED);
+            }
+         }
+         memset(&a3, 0, sizeof a3);
+         memset(&b3, 0, sizeof b3);
+         vcore_c_build_profile_plan(1, 1, 1, 1, &on, &first3, &a3);
+         vcore_c_build_profile_plan_d3d12(1, 1, 1, 1, &on, &first3, &b3);
+         CHECK(b3.reported_count == a3.reported_count);
+         CHECK(b3.rows[VCORE_C_CODEC_MPEG1].status == VCORE_C_ROW_NODE_UNAVAILABLE);
+      }
+
       /* 只起来前三个单元时六行的编码名、GUID 与单元号不变（本单元没有节点，
        * 状态 node-unavailable、不报）；JPEG 六行同理。 */
       {

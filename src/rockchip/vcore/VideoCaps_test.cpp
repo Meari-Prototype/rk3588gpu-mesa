@@ -1927,6 +1927,37 @@ test_jpeg_rows(void)
       }
    }
 
+   /* D3D12 的计划只滤掉 MPEG-1：17 个 GUID、其余次序不变，MPEG-1 一行不报、原因是
+    * d3d12-unsupported；D3D11 的原计划与 D3D9 的计划照旧报 MPEG-1。本来就不报的
+    * MPEG-1 保留自己的原因。 */
+   {
+      const ProfilePlan all = PlanWithRows(true, ROW_REPORTED);
+      const ProfilePlan d12 = ProfilePlanForD3d12(all);
+      uint32_t at = 0;
+
+      CHECK(ProfileCount(d12) == 17u);
+      for (int i = 0; i < CODEC_COUNT; ++i) {
+         if (i == CODEC_MPEG1) {
+            CHECK(!d12.rows[i].reported && d12.rows[i].status == ROW_D3D12_UNSUPPORTED);
+            CHECK(strcmp(ProfileReasonText(d12.rows[i].status), "d3d12-unsupported") == 0);
+            CHECK(DecoderConfigCount(PROFILE_TABLE[i].guid, d12) == 0u);
+            continue;
+         }
+         CHECK(d12.rows[i].reported && d12.rows[i].status == ROW_REPORTED);
+         CHECK(ProfileAt(d12, at) != 0 &&
+               GuidEqual(*ProfileAt(d12, at), PROFILE_TABLE[i].guid));
+         ++at;
+      }
+      CHECK(ProfileAt(d12, 17u) == 0);
+      CHECK(all.rows[CODEC_MPEG1].reported);
+      CHECK(ProfilePlanForD3d9(all).rows[CODEC_MPEG1].reported);
+
+      const ProfilePlan none = ProfilePlanForD3d12(PlanWithRows(false, ROW_NODE_UNAVAILABLE));
+
+      CHECK(ProfileCount(none) == 0u);
+      CHECK(none.rows[CODEC_MPEG1].status == ROW_NODE_UNAVAILABLE);
+   }
+
    /* 汇总行：18 行全部 node-unavailable 时列表长 521 字符（参考实现
     * jpeg_ref.py 的 not-reported all 18 with node-unavailable len 521），
     * 1,024 字节的列表放得下、不截断，末项是 JPEG 4:4:4；整行含末项。 */

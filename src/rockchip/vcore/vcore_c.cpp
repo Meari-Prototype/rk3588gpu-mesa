@@ -75,6 +75,7 @@ VCORE_C_CHECK_ENUM(VCORE_C_ROW_OUTPUT_NOT_READY, d3d10umd_vidcaps::ROW_OUTPUT_NO
 VCORE_C_CHECK_ENUM(VCORE_C_ROW_NODE_UNAVAILABLE, d3d10umd_vidcaps::ROW_NODE_UNAVAILABLE);
 VCORE_C_CHECK_ENUM(VCORE_C_ROW_SWITCH_OFF, d3d10umd_vidcaps::ROW_SWITCH_OFF);
 VCORE_C_CHECK_ENUM(VCORE_C_ROW_D3D9_UNSUPPORTED, d3d10umd_vidcaps::ROW_D3D9_UNSUPPORTED);
+VCORE_C_CHECK_ENUM(VCORE_C_ROW_D3D12_UNSUPPORTED, d3d10umd_vidcaps::ROW_D3D12_UNSUPPORTED);
 
 VCORE_C_CHECK_ENUM(VCORE_C_SWITCH_H264_IDX, d3d10umd_vidcaps::SWITCH_NAME_H264_IDX);
 VCORE_C_CHECK_ENUM(VCORE_C_SWITCH_HEVC_IDX, d3d10umd_vidcaps::SWITCH_NAME_HEVC_IDX);
@@ -220,20 +221,22 @@ vcore_c_iep2_available(const struct VcoreCVideoState *state,
           : 0;
 }
 
-void
-vcore_c_build_profile_plan(int h264_present, uint32_t h264_value,
-                           int hevc_present, uint32_t hevc_value,
-                           const struct VcoreCVideoState *state,
-                           const struct VcoreCNodeMap *nodes,
-                           struct VcoreCProfilePlan *out)
+static d3d10umd_vidcaps::ProfilePlan
+PlanFromC(int h264_present, uint32_t h264_value, int hevc_present,
+          uint32_t hevc_value, const struct VcoreCVideoState *state,
+          const struct VcoreCNodeMap *nodes)
 {
    d3d10umd_vidcaps::VideoState st;
-   d3d10umd_vidcaps::ProfilePlan plan;
 
    StateFromC(state, &st);
-   plan = d3d10umd_vidcaps::BuildProfilePlan(
+   return d3d10umd_vidcaps::BuildProfilePlan(
       h264_present != 0, h264_value, hevc_present != 0, hevc_value, st,
       *(const d3d10umd_vidcaps::VideoNodeMap *)nodes);
+}
+
+static void
+PlanToC(const d3d10umd_vidcaps::ProfilePlan &plan, struct VcoreCProfilePlan *out)
+{
    out->reported_count = plan.reportedCount;
    for (int i = 0; i < (int)d3d10umd_vidcaps::CODEC_COUNT; ++i) {
       const d3d10umd_vidcaps::ProfileRow &row = d3d10umd_vidcaps::PROFILE_TABLE[i];
@@ -248,6 +251,31 @@ vcore_c_build_profile_plan(int h264_present, uint32_t h264_value,
       out->rows[i].status = (uint32_t)dec.status;
       out->rows[i].reason = d3d10umd_vidcaps::ProfileReasonText(dec.status);
    }
+}
+
+void
+vcore_c_build_profile_plan(int h264_present, uint32_t h264_value,
+                           int hevc_present, uint32_t hevc_value,
+                           const struct VcoreCVideoState *state,
+                           const struct VcoreCNodeMap *nodes,
+                           struct VcoreCProfilePlan *out)
+{
+   PlanToC(PlanFromC(h264_present, h264_value, hevc_present, hevc_value, state,
+                     nodes),
+           out);
+}
+
+void
+vcore_c_build_profile_plan_d3d12(int h264_present, uint32_t h264_value,
+                                 int hevc_present, uint32_t hevc_value,
+                                 const struct VcoreCVideoState *state,
+                                 const struct VcoreCNodeMap *nodes,
+                                 struct VcoreCProfilePlan *out)
+{
+   PlanToC(d3d10umd_vidcaps::ProfilePlanForD3d12(
+              PlanFromC(h264_present, h264_value, hevc_present, hevc_value,
+                        state, nodes)),
+           out);
 }
 
 void

@@ -136,8 +136,9 @@ d3d12_video_caps_switch_from_text(const char *text, int *known)
 
 /* 一次三类判定的输入：全部来自视频事实（struct d3d12_video_facts）与由事实算出
  * 的 profile 计划，不直接包含事实结构，本头保持不引 vcore 与事实的头：
- *   - decode_rows：profile 计划报出的行数（C 外壳 vcore_c_build_profile_plan 按
- *     解码两开关、0xE08 读数与节点映射算；行数为 0 表示解码没有可报的 profile）；
+ *   - decode_rows：profile 计划报出的行数（C 外壳
+ *     vcore_c_build_profile_plan_d3d12 按解码两开关、0xE08 读数与节点映射算；
+ *     行数为 0 表示解码没有可报的 profile）；
  *   - e08_ok / e08_video_enable / e08_running：一次 0xE08 读数（读不到 ok 假，
  *     其余按 0 处理）；
  *   - vepu580_node：编码单元 VEPU580 的节点序（0 = 没有该单元的节点）；
