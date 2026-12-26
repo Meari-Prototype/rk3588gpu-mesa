@@ -18,8 +18,8 @@
  *   4. 自定义呈现时长：经假 kmod 设备的 Escape 0xC42 取内核的回答。三种应答各核
  *      一格——(416593, 500000, 0) 原样写进两个出参；(0, 0, 原因码 2) 回答 0/0 并写
  *      "target not capable"；Escape 发不出去（返回码 0xC000000D）与信封被拒
- *      （status 0xC000000D）各回答 0/0 并写出原因与返回码。设备上没有 kmod 设备时
- *      0/0 并写原因；头文件里的特殊取值（请求 0、1、0xFFFFFFFF，源号 1 与
+ *      （status 0xC000000D）各回答 0/0 并写出原因与返回码。内核设备经后端表的
+ *      kmod_device_get 取：设备上没有 kmod 设备、设备没有后端表时都 0/0 并写原因；头文件里的特殊取值（请求 0、1、0xFFFFFFFF，源号 1 与
  *      D3DDDI_ID_UNINITIALIZED）原样转交；日志前 3 次全写、之后每 256 次一行。
  *      真实输入取开发板实测的源号 0 与三个请求时长 416667、417083、333333。
  *   5. 驻留集修剪：TrimFlags 三个位逐个、全 0、三位全置与保留位，回答都是收下。
@@ -73,6 +73,7 @@
 
 #include "d3d12_dxgi.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_ddi_stubs.h"
 #include "d3d12_ddi_tables.h"
 #include "d3d12_device.h"
@@ -80,8 +81,12 @@
 #include "d3d12_fake_kmod.h"
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_present_rules.h"
 #include "d3d12_resource.h"
+#include "d3d12_rt_backend.h"
+#include "d3d12_shader_backend.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_texture.h"
 
 #include "lib/kmod/pan_wddm_kmod.h"
@@ -388,6 +393,31 @@ case_null_outputs(void)
 static struct d3d12_fake_kmod pdur_fk;
 static struct d3d12_device pdur_dev;
 
+/* 入口经后端表的 kmod_device_get 取内核设备（d3d12_device.h）；本组的表只装这一项，
+ * 回设备上挂的那一个（与假后端 tests/d3d12_fake_backend.c 同一做法）。 */
+static struct pan_kmod_dev *
+pdur_kmod_device_get(struct d3d12_device *dev)
+{
+   return dev != NULL ? dev->kmod_device : NULL;
+}
+
+/* 本文件几份字面初始化的表用不到的子表：全空，表项一个也没有（后端表的五个子表
+ * 指针在每份表里都非空）。 */
+static const struct d3d12_cmd_backend empty_cmd = { NULL };
+static const struct d3d12_shader_backend empty_shader = { NULL };
+static const struct d3d12_rt_backend empty_rt = { NULL };
+static const struct d3d12_sparse_backend empty_sparse = { NULL };
+static const struct d3d12_present_backend empty_present = { NULL };
+
+static const struct d3d12_device_backend pdur_backend = {
+   .kmod_device_get = pdur_kmod_device_get,
+   .cmd = &empty_cmd,
+   .shader = &empty_shader,
+   .rt = &empty_rt,
+   .sparse = &empty_sparse,
+   .present = &empty_present,
+};
+
 static void
 case_present_duration(void)
 {
@@ -405,6 +435,7 @@ case_present_duration(void)
    kdev = d3d12_fake_kmod_build_dev(&pdur_fk, &pdur_fk.escape_xport);
    CHECK(kdev != NULL);
    memset(&pdur_dev, 0, sizeof(pdur_dev));
+   pdur_dev.backend = &pdur_backend;
    pdur_dev.kmod_device = kdev;
 
    /* a. 内核收下并给出两个最接近值：原样写进两个出参。请求按开发板实测的三个时长
@@ -485,6 +516,19 @@ case_present_duration(void)
    CHECK(args.ClosestLargerDuration == 0);
    CHECK(sink_contains("reason=no wddm kmod device"));
    pdur_dev.kmod_device = kdev;
+
+   /*    设备没有后端表（kmod 设备挂着也取不到）：同样不发 Escape，写同一个原因。 */
+   pdur_dev.backend = NULL;
+   memset(&args, 0xdd, sizeof(args));
+   args.hDevice = (DXGI_DDI_HDEVICE)(UINT_PTR)&pdur_dev;
+   args.VidPnSourceId = 0;
+   args.DesiredPresentDuration = 416667;
+   sink_reset();
+   CHECK(d3d12_dxgi_check_present_duration_support(&args) == S_OK);
+   CHECK(args.ClosestSmallerDuration == 0);
+   CHECK(args.ClosestLargerDuration == 0);
+   CHECK(sink_contains("reason=no wddm kmod device"));
+   pdur_dev.backend = &pdur_backend;
 
    /* f. 头文件里的特殊取值与表外取值：请求时长 0、1、0xFFFFFFFF 与源号 1、
     *    D3DDDI_ID_UNINITIALIZED 都原样转交（应答由假内核给，路由与 a 相同）。 */
@@ -661,12 +705,26 @@ fake_mpo_reset(void)
    fake_mpo.overlay_caps = 0x54;
 }
 
-static const struct d3d12_device_backend mpo_backend = {
+static const struct d3d12_present_backend mpo_present = {
    .display_adapter = fake_mpo_display_adapter,
 };
-/* 没有 display_adapter 一项的后端表（全部成员为空）。 */
-static const struct d3d12_device_backend mpo_backend_without_item = {
+static const struct d3d12_device_backend mpo_backend = {
+   .cmd = &empty_cmd,
+   .shader = &empty_shader,
+   .rt = &empty_rt,
+   .sparse = &empty_sparse,
+   .present = &mpo_present,
+};
+/* 没有 display_adapter 一项的后端表（主表与各子表的表项全为空）。 */
+static const struct d3d12_present_backend mpo_present_without_item = {
    .display_adapter = NULL,
+};
+static const struct d3d12_device_backend mpo_backend_without_item = {
+   .cmd = &empty_cmd,
+   .shader = &empty_shader,
+   .rt = &empty_rt,
+   .sparse = &empty_sparse,
+   .present = &mpo_present_without_item,
 };
 static struct d3d12_device mpo_dev;
 
@@ -1265,6 +1323,11 @@ static const struct d3d12_device_backend test_backend = {
    .memory_free = test_memory_free,
    .memory_offer = test_memory_offer,
    .memory_reclaim = test_memory_reclaim,
+   .cmd = &empty_cmd,
+   .shader = &empty_shader,
+   .rt = &empty_rt,
+   .sparse = &empty_sparse,
+   .present = &empty_present,
 };
 
 /* 设备对象与堆的私有内存：堆对象就构造在 heap_mem(_b、_c) 里。让出与收回那组

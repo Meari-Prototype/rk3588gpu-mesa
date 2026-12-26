@@ -11,8 +11,8 @@ libgallium_d3d10_def = custom_target(
 
 gallium_d3d10_name = get_option('gallium-d3d10-dll-name')
 
-# panfrost 版建屏（每个 D3D 设备一个 screen）。只在
-# with_gallium_panfrost and with_panthor_win 时编 d3d10_panfrost.c 并定义
+# panfrost 版建屏（每个 D3D 设备一个 screen）。条件取 frontends/d3d10umd/meson.build
+# 的 d3d10umd_have_panfrost：成立时编 d3d10_panfrost.c 并定义
 # D3D10UMD_HAVE_PANFROST（d3d10_gdi.c 据此缺省走 panfrost，RK_D3D10_SW=1 切
 # 软件版）。driver_panfrost 带 libpanfrost / winsys / libpanfrost_lib（传递
 # libpankmod_lib：from_rt 与回调传输在里头）；静态库引用即拉入，不需要
@@ -22,7 +22,7 @@ d3d10_sources = ['d3d10_gdi.c']
 d3d10_extra_c_args = []
 d3d10_extra_deps = []
 d3d10_extra_inc = []
-if with_gallium_panfrost and with_panthor_win
+if d3d10umd_have_panfrost
   d3d10_sources += ['d3d10_panfrost.c']
   d3d10_extra_c_args += ['-DD3D10UMD_HAVE_PANFROST']
   d3d10_extra_deps += [driver_panfrost, idep_xmlconfig]

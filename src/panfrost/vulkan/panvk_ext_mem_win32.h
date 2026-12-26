@@ -57,8 +57,19 @@
 #define PANVK_EXT_MEM_WIN32_D3D12_HEAP_BIT         0x00000020u
 #define PANVK_EXT_MEM_WIN32_D3D12_RESOURCE_BIT     0x00000040u
 
-/* 行距的对齐要求：D3D 侧的线性纹理行距按 64 字节对齐（RKG_SURF_PRIV.Pitch 的粒度） */
+/* 行距的对齐要求是导入下限：带描述块的 D3D12/PanVK 导出按 64 字节对齐行距
+ * （= pan_wddm_shared_desc.h 的 PAN_WDDM_SHARED_PITCH_ALIGN = 契约头的
+ * RKG_SURF_IMPORT_PITCH_ALIGN）；D3D10/11/9 建的共享表面按创建口径 256，是 64 的
+ * 倍数，同样过这一条。 */
 #define PANVK_EXT_MEM_WIN32_PITCH_ALIGN_B 64u
+/* pan_wddm_shared_desc.h 在文件末尾 #undef 了它的 PAN_WDDM_SHARED_STATIC_ASSERT，这里直接写。 */
+#if defined(__cplusplus)
+static_assert(PANVK_EXT_MEM_WIN32_PITCH_ALIGN_B == PAN_WDDM_SHARED_PITCH_ALIGN,
+              "the PanVK import pitch is the shared description pitch");
+#else
+_Static_assert(PANVK_EXT_MEM_WIN32_PITCH_ALIGN_B == PAN_WDDM_SHARED_PITCH_ALIGN,
+               "the PanVK import pitch is the shared description pitch");
+#endif
 
 /* 共享分配的页粒度：私有数据里的 RKG_ALLOC_PRIV2.Size 是请求字节数，KMD 按
  * 4 KiB 向上取整建分配（driver/rk3588gpu_wddm.h） */
@@ -846,7 +857,7 @@ panvk_ext_mem_win32_import_size(uint32_t handle_type, uint64_t allocation_size,
  *     （不透明句柄要求导入方与创建方是同一驱动，别家的描述块不可能按它导进来）；
  *   有描述块，句柄是 D3D11_TEXTURE 或 D3D11_TEXTURE_KMT → 按描述块打开的纹理，
  *     条件与 D3D 用户态驱动按描述块打开同一份资源相同（gallium/frontends/
- *     d3d10umd/SharedDesc.h 的 PlanOf 第 2～4 步：带资源、二维纹理、单采样、单
+ *     d3d10umd/common/SharedDesc.h 的 PlanOf 第 2～4 步：带资源、二维纹理、单采样、单
  *     平面、CROSS_API、不带深度模板、跨适配器与受保护内容三种资源标志），不满足
  *     时写第一处不满足的字段与取值拒绝。D3D11 能打开 D3D12 建的共享资源，应用
  *     把这样的句柄按 D3D11 纹理句柄交来是合法的。PlanOf 第 5 步（AFBC 带 UAV）

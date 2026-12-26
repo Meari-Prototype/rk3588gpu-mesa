@@ -70,6 +70,7 @@
  * 文档：D12-GSH-COMP
  */
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_ddi_areas.h"
 #include "d3d12_device.h"
 #include "d3d12_dxbc_corpus.h"
@@ -79,8 +80,12 @@
 #include "d3d12_log.h"
 #include "d3d12_pipeline_library.h"
 #include "d3d12_pipeline_trace.h"
+#include "d3d12_present_backend.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_shader.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_so_rules.h"
+#include "d3d12_sparse_backend.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -883,8 +888,20 @@ library_gpu_info(struct d3d12_device *dev, struct d3d12_device_gpu_info *info)
    return true;
 }
 
+/* 本表只装 gpu_info（主表）；五个子表指向全空的子表（指针在每份表里都非空）。 */
+static const struct d3d12_cmd_backend empty_cmd = { NULL };
+static const struct d3d12_shader_backend empty_shader = { NULL };
+static const struct d3d12_rt_backend empty_rt = { NULL };
+static const struct d3d12_sparse_backend empty_sparse = { NULL };
+static const struct d3d12_present_backend empty_present = { NULL };
+
 static struct d3d12_device_backend library_backend = {
    .gpu_info = library_gpu_info,
+   .cmd = &empty_cmd,
+   .shader = &empty_shader,
+   .rt = &empty_rt,
+   .sparse = &empty_sparse,
+   .present = &empty_present,
 };
 
 /* 建着色器参数里的 LibraryReference 不再拒绝。库只存管线状态，没有

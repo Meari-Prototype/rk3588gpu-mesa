@@ -70,6 +70,14 @@ files_panfrost = files(
   'pan_nir_lower_constant_data.c',
 )
 
+# rk3588gpu-win：WDDM 档专用的源文件，只在 with_panthor_win 时编入，文件里不写平台条件。pan_bo.c、
+# pan_resource.c 里文件作用域的 _WIN32 代码与收成一行调用的钩子在这几个文件（pan_resource.c 的让出收回
+# 单独一个，免得它把导入辅助卷进 gallium 的调用环）；其余钩子仍在原文件的 _WIN32 里。pan_csf_wddm.c
+# 按架构编，在下面的 foreach 里。
+if with_panthor_win
+  files_panfrost += files('pan_bo_wddm.c', 'pan_bo_wddm.h', 'pan_resource_wddm.c', 'pan_resource_wddm.h', 'pan_resource_wddm_offer.c', 'pan_csf_wddm.h')
+endif
+
 panfrost_includes = [
   inc_gallium,
   inc_gallium_aux,
@@ -98,6 +106,8 @@ libpanfrost_versions = []
 foreach ver : panfrost_versions
   files_panfrost_vx = [
     'pan_cmdstream.c',
+    'pan_cmdstream_gs.c',   # rk3588gpu-win：pan_cmdstream.c 的几何着色器一路（拆分方案 v2 #24）
+    'pan_cmdstream_tess.c', # rk3588gpu-win：pan_cmdstream.c 的补丁拓扑（细分）一路
     'pan_blend_cso.c',
     'pan_fb_preload.c',
     'pan_precomp.c',
@@ -107,6 +117,10 @@ foreach ver : panfrost_versions
     files_panfrost_vx += ['pan_jm.c']
   elif ver in ['10', '12', '13']
     files_panfrost_vx += ['pan_csf.c']
+    # rk3588gpu-win：pan_csf.c 里文件作用域的 _WIN32 代码，与 pan_csf.c 同样按架构编（导出名经 GENX 带后缀）
+    if with_panthor_win
+      files_panfrost_vx += ['pan_csf_wddm.c']
+    endif
   endif
   libpanfrost_versions += static_library(
     'panfrost-v' + ver, files_panfrost_vx,
@@ -152,8 +166,8 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
 
   # BO 的每上下文访问记录（pan_bo_sync.h）：记录、去掉已完成项、CPU 与 GPU 两侧
   # 要等的点，以及驱动循环一层（CPU 等待、记访问、GPU 等待集合与分批）。pan_bo.c
-  # 的 panfrost_bo_wait、panfrost_bo_note_access、panfrost_bo_collect_gpu_waits 与
-  # pan_csf.c 的 csf_submit_gpu_wait 调用同一份；假栅栏的输入取开发板 Math 组的读数。
+  # 的 panfrost_bo_wait、pan_bo_wddm.c 的 panfrost_bo_note_access、panfrost_bo_collect_gpu_waits 与
+  # pan_csf_wddm.c 的 csf_submit_gpu_wait 调用同一份；假栅栏的输入取开发板 Math 组的读数。
   # 只用到标准头。注册方式同上一条。
   test(
     'pan_bo_sync',
@@ -181,7 +195,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
 
   # 层距、(level, layer) 的偏移、平铺资源布局的逐级核对与块拷贝的按块寻址
   # （pan_resource_layout.h）。判定与 pan_resource.c 的 panfrost_resource_get_param、
-  # panfrost_resource_create_gpu_va、panfrost_copy_blocks_gpu 共用一份；按块寻址
+  # panfrost_copy_blocks_gpu 与 pan_resource_wddm.c 的 panfrost_resource_create_gpu_va 共用一份；按块寻址
   # 与 pan_tiling.c 的软件平铺逐块核对，要链 libpanfrost_shared 与 mesautil。注册
   # 方式同上一条。
   test(
@@ -281,7 +295,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   )
 
   # fence_server_sync、fence_server_signal 与提交收尾在 GPU 等待或信号失败时的记账。
-  # 判定是 pan_sync_account.h 的纯函数，pan_context.c 的两个函数与 pan_csf.c 的
+  # 判定是 pan_sync_account.h 的纯函数，pan_context.c 的两个函数与 pan_csf_wddm.c 的
   # csf_wddm_submit_finish 用同一份。测试按一个栅栏与上下文队列的小模型逐组断言：等待
   # 之前入队的命令不被扣在等待之后、饱和与排等待失败记上下文失败、信号失败时等待方不
   # 挂住、提交成功而信号失败时本批的 BO 仍记上本批的完成点且这个点会到；旧写法的记账
@@ -524,7 +538,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # panfrost_nir_lower_sysvals），逐层核剩下的 *_poly 指令名与 sysval 映射；
   # pan_nir_lower_sysvals.c 直接编进测试，poly 的改写链 libpoly_nir，编译器选项
   # 来自 libpanfrost_compiler。注册方式同 pan_tess_caps（默认档由
-  # src/panfrost/lib/kmod/meson.build 注册，用 not with_gallium_panfrost 避免撞名）。
+  # src/gallium/drivers/panfrost/hosttest/meson.build 注册，用 not with_gallium_panfrost 避免撞名）。
   test(
     'pan_tess_poly',
     executable(
@@ -543,7 +557,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 末段照 panfrost_shader_compile 对计算程序的次序编过 v10。poly 的改写链
   # libpoly_nir；pan_nir_lower_sysvals.c 与 pan_nir_lower_res_indices.c 直接编进
   # 测试（编译器与 pre/postprocess 来自 libpanfrost_compiler）。注册方式同
-  # pan_tess_poly（默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # pan_tess_poly（默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_tess_compile',
     executable(
@@ -560,7 +574,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 子组数降级的单测。降级是 pan_nir_lower_num_subgroups.h 的内联函数，
   # panfrost_shader_compile 对计算程序在进编译器之前调它；工作组大小可变与固定两种
   # 内核各核一遍，再照驱动的次序把可变内核编过 v10。链法与注册方式同
-  # pan_tess_compile（默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # pan_tess_compile（默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_nir_lower_num_subgroups',
     executable(
@@ -624,7 +638,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 参照是 gallium 的微软参考细分器（auxiliary/tessellator），Windows 档的
   # libgallium 只在带 LLVM 时编它（auxiliary/meson.build 的 llvm 分支），这里把
   # 两份源直接编进测试目标，按开发板实测的索引数核换算结果。注册方式同
-  # pan_tess_caps（默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # pan_tess_caps（默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_tess_params',
     executable(
@@ -641,7 +655,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 每笔补丁绘制的计划的单测。计划是 pan_tess_plan.h 的纯函数，驱动与单测共用：
   # 由绘制的顶点数与实例数、两个控制点数与外壳的输出步长算各缓冲的字节数与三段
   # 网格。不链其它目标，只用到标准头与 util 的输出掩码位数。注册方式同
-  # pan_tess_params（默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # pan_tess_params（默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_tess_plan',
     executable(
@@ -672,7 +686,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 与单测共用：把计划与两个阶段的声明落成 poly 的 poly_vertex_params 与
   # poly_tess_params（细分器内核按固定偏移读整份，字段错一个就是开发板读错缓冲）。
   # 不链其它目标，只用到标准头、poly 的参数结构与 util 的输出掩码位数。注册方式
-  # 同 pan_tess_plan（默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # 同 pan_tess_plan（默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_tess_chain',
     executable(
@@ -688,7 +702,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 判据是 pan_tess_cull.h 的纯函数，细分接几何着色器的三遍与不带细分的几何着色器
   # 那一路共用同一份；剪空时写不写流输出决定是整笔跳过还是只丢光栅化的产物。不链
   # 其它目标，只用到标准头与 pan_fb_size.h 的尺寸换算。注册方式同 pan_fb_size
-  # （默认档不在 src/panfrost/lib/kmod/meson.build 注册，与 pan_fb_size 一致）。
+  # （默认档不在 src/gallium/drivers/panfrost/hosttest/meson.build 注册，与 pan_fb_size 一致）。
   test(
     'pan_tess_cull',
     executable(
@@ -717,8 +731,8 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 管线统计 GPU 计数的单测。计数缓冲的布局、输入装配统计内核按路径写哪几格与查询
   # 结果的换算是 pan_tess_stats.h 的纯函数，驱动与单测共用：查询结果由开始 / 结束两份
   # 快照按字段相减（32 位按回绕算）。不链其它目标，
-  # 只用到标准头。注册方式同 pan_tess_chain（默认档由 src/panfrost/lib/kmod/
-  # meson.build 注册）。
+  # 只用到标准头。注册方式同 pan_tess_chain（默认档由
+  # src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_tess_stats',
     executable(
@@ -733,7 +747,7 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 函数里，驱动与单测共用：查询结果按流由开始 / 结束两份快照相减（GPU 侧 32 位按
   # 回绕算、CPU 侧两格只在 0 号流上加），DrawAuto 的顶点数由目标已写到的字节位置与
   # 0 号顶点缓冲的步长除出来。不链其它目标，只用到标准头。注册方式同 pan_tess_stats
-  # （默认档由 src/panfrost/lib/kmod/meson.build 注册）。
+  # （默认档由 src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_so_stats',
     executable(
@@ -792,8 +806,8 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   # 只有 GPU 地址的资源（平铺资源，bo 为 NULL）的两条判定（pan_gpu_va_only.h）：
   # 视图与存储缓冲的地址取 plane.base，批次跟踪按"每个批次都可能用到"处理。判定与
   # pan_cmdstream.c、pan_job.c 共用一份，输入取开发板 fl11probe -tile 的块数与段长。
-  # 只用到标准头。注册方式同 pan_so_stats（默认档由 src/panfrost/lib/kmod/meson.build
-  # 注册）。
+  # 只用到标准头。注册方式同 pan_so_stats（默认档由
+  # src/gallium/drivers/panfrost/hosttest/meson.build 注册）。
   test(
     'pan_gpu_va_only',
     executable(

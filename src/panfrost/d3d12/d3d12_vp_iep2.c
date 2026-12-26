@@ -12,9 +12,15 @@
  * 内部状态缓冲。尺寸变更时先同步销毁旧会话再重建；处理器销毁时对仍有在途作业的
  * 会话先等 HW_IEP2 作业围栏完成，再销毁全部内部资源。
  *
- * 本文件编进 libd3d12_panvk_dev，以便后续执行路径直接访问 dev->kmod_device /
- * dev->physical_device->kmod.dev 调 K5 与 K6；同时通过队列先拆通知回调防止会话持有的
+ * 本文件编进 libd3d12_panvk_dev。执行路径调 K5 与 K6 要设备持有的 kmod 设备，经
+ * d3d12_device.h 的 d3d12_panvk_kmod_device 取（建物理设备之前是 dev->kmod_device，
+ * 之后归物理设备），本文件不包含 PanVK 的头；同时通过队列先拆通知回调防止会话持有的
  * queue->video_group 成为悬空指针。
+ *
+ * 一次运行的编排在 vcore 的 vcore_iep2_runner，与 D3D11/D3D9 共用；本文件做会话资源、
+ * 三帧与内部取址、组提交与接力、0xE0C 取数，用户序号按队列分配
+ * （d3d12_vp_hw_next_iep2_user_seq）。失败只作废复用状态，画面不连续与源行距变化
+ * 才重置会话；提交成功即记作业围栏。
  *
  * 文档：VID-D12V
  */
@@ -39,21 +45,11 @@
 #include "lib/kmod/pan_wddm_kmod_video.h"
 
 #include "rockchip/iep2/iep2_regs.h"
-#include "rockchip/iep2/iep2_session.h"
-#include "rockchip/iep2/iep2_wtab.h"
+#include "rockchip/vcore/vcore_iep2_runner.h"
 #include "util/u_atomic.h"
 
-/* 读物理设备的 kmod 一项（struct panvk_physical_device 的 kmod.dev）：
- * panvk_physical_device.h 不定义 PAN_ARCH 就报错。这里取 10，理由与
- * d3d12_video_enc_exec.c 相同：要读的字段在 v10、v12、v13 上相同。 */
-#ifndef PAN_ARCH
-#define PAN_ARCH 10
-#endif
-
-#include "panvk_physical_device.h"
-
 struct d3d12_vp_iep2_session {
-   struct iep2_session iep2;
+   struct vcore_iep2_runner runner;
    struct d3d12_device *dev;
    struct d3d12_resource *dst[2];
    struct d3d12_resource *md;
@@ -210,8 +206,8 @@ d3d12_vp_iep2_session_get(struct d3d12_device *dev,
 
    cur = proc->iep2_sessions[stream];
    if (cur != NULL) {
-      if (cur->dev == dev && cur->iep2.width == width &&
-          cur->iep2.height == height)
+      if (cur->dev == dev && cur->runner.iep2.width == width &&
+          cur->runner.iep2.height == height)
          return cur;
 
       /* 尺寸与已有会话不同时先同步拆掉旧会话再新建，释放原有内部资源占用的显存。 */
@@ -271,8 +267,8 @@ d3d12_vp_iep2_session_get(struct d3d12_device *dev,
       goto fail;
    }
 
-   iep2_session_init(&session->iep2, width, height, layout.row_pitch,
-                     layout.row_pitch);
+   vcore_iep2_runner_init(&session->runner, width, height, layout.row_pitch,
+                          layout.row_pitch);
    proc->iep2_sessions[stream] = session;
    return session;
 
@@ -340,7 +336,7 @@ d3d12_vp_iep2_session_get_resources(
 const struct iep2_session *
 d3d12_vp_iep2_session_iep2(const struct d3d12_vp_iep2_session *session)
 {
-   return session != NULL ? &session->iep2 : NULL;
+   return session != NULL ? &session->runner.iep2 : NULL;
 }
 
 enum vp_iep2_log_bit {
@@ -369,28 +365,6 @@ vp_iep2_claim_log_bit(struct d3d12_video_processor *proc,
          return false;
    } while (p_atomic_cmpxchg(&proc->iep2_log_mask, old, old | mask) != old);
    return true;
-}
-
-static struct pan_kmod_dev *
-vp_iep2_kmod_dev(struct d3d12_device *dev)
-{
-   if (dev == NULL)
-      return NULL;
-   if (dev->kmod_device != NULL)
-      return dev->kmod_device;
-   if (dev->physical_device == NULL)
-      return NULL;
-   return dev->physical_device->kmod.dev;
-}
-
-static void
-vp_iep2_reset_session_unlocked(struct d3d12_vp_iep2_session *session)
-{
-   if (session == NULL)
-      return;
-   iep2_session_init(&session->iep2, session->iep2.width,
-                     session->iep2.height, session->iep2.src_stride,
-                     session->iep2.dst_stride);
 }
 
 /* 解析输入或内部输出 NV12 资源的 32 位首帧/子资源亮度与色度地址及行距；失败时
@@ -511,14 +485,28 @@ vp_iep2_find_hcontext(struct d3d12_video_exec *ex)
    return 0u;
 }
 
-static void
-vp_iep2_feed_prev_result(struct d3d12_video_exec *ex,
-                         struct d3d12_vp_iep2_session *session,
-                         uint64_t hcontext)
+/* 一次运行交给 vcore 编排的上下文：执行器、处理器、会话、段记录、本队列组的
+ * HW_IEP2 上下文句柄，与提交回调记下的设备移除 HRESULT。 */
+struct vp_iep2_run_ctx {
+   struct d3d12_video_exec *ex;
+   struct d3d12_video_processor *proc;
+   struct d3d12_vp_iep2_session *session;
+   const struct d3d12_vp_iep2_rec *rec;
+   uint64_t iep2_hcontext;
+   HRESULT hr;
+};
+
+/* 编排的结果读回回调：按用户序号非阻塞地读上一作业的 K5 反馈（0xE0C）。kmod 取不到、
+ * 上下文句柄为 0、读回无效（ReadOk 为 0）时按取不到。上一个作业交在别的队列组上
+ * （同一张命令列表换队列执行，或那条队列已拆）时也按取不到：用户序号按队列分配，
+ * 拿它查本队列组的结果环会取到别的作业的直方图。 */
+static bool
+vp_iep2_result_read(void *opaque, uint64_t user_seq, struct iep2_result *out)
 {
-   struct pan_kmod_dev *kmod = vp_iep2_kmod_dev(ex->dev);
+   const struct vp_iep2_run_ctx *rc = (const struct vp_iep2_run_ctx *)opaque;
+   struct pan_kmod_dev *kmod = d3d12_panvk_kmod_device(rc->ex->dev);
    rkgpu_video_iep_result kres;
-   struct iep2_result res;
+   void *last_group = NULL;
    int32_t nt = 0;
    int ret;
 
@@ -527,27 +515,132 @@ vp_iep2_feed_prev_result(struct d3d12_video_exec *ex,
    _Static_assert(RKGPU_VIEP_MV_COUNT == IEP2_HIST_WORDS,
                   "rkgpu_video_iep_result.MvHist size must match iep2_result");
 
-   if (session->iep2.last_seq == 0u)
-      return;
-
-   if (kmod == NULL || hcontext == 0u) {
-      iep2_session_feedback(&session->iep2, session->iep2.last_seq, NULL);
-      return;
-   }
+   if (kmod == NULL || rc->iep2_hcontext == 0u)
+      return false;
+   d3d12_vp_iep2_session_get_fence(rc->session, &last_group, NULL);
+   if (last_group != rc->ex->group)
+      return false;
 
    memset(&kres, 0, sizeof(kres));
-   ret = pan_wddm_kmod_video_iep_result(kmod, hcontext, session->iep2.last_seq,
+   ret = pan_wddm_kmod_video_iep_result(kmod, rc->iep2_hcontext, user_seq,
                                         &kres, &nt);
    (void)nt;
-   if (ret == 0 && kres.ReadOk != 0u) {
-      res.int_sts = kres.Status;
-      memcpy(res.dect, kres.Dect, sizeof(res.dect));
-      memcpy(res.mv_hist, kres.MvHist, sizeof(res.mv_hist));
-      iep2_session_feedback(&session->iep2, session->iep2.last_seq, &res);
-   } else {
-      iep2_session_feedback(&session->iep2, session->iep2.last_seq, NULL);
-   }
+   if (ret != 0 || kres.ReadOk == 0u)
+      return false;
+   out->int_sts = kres.Status;
+   memcpy(out->dect, kres.Dect, sizeof(out->dect));
+   memcpy(out->mv_hist, kres.MvHist, sizeof(out->mv_hist));
+   return true;
 }
+
+/* 编排的输出回调：经 S1 取会话两张内部输出纹理（行距串起核对）与 MD、MV、ROI 三块
+ * 缓冲的 32 位地址；失败时按日志位写一次原因并回假。输出行距交给编排写进会话。 */
+static bool
+vp_iep2_outputs(void *opaque, struct vcore_iep2_outputs *out)
+{
+   const struct vp_iep2_run_ctx *rc = (const struct vp_iep2_run_ctx *)opaque;
+   struct d3d12_video_exec *ex = rc->ex;
+   struct d3d12_vp_iep2_session *session = rc->session;
+   const struct d3d12_vp_iep2_rec *rec = rc->rec;
+   uint32_t dst0_stride = 0u, dst1_stride = 0u;
+   D3D12DDI_HRESOURCE hdst0, hdst1;
+   const char *bad_field = NULL;
+   uint64_t bad_val = 0u;
+
+   memset(&hdst0, 0, sizeof(hdst0));
+   memset(&hdst1, 0, sizeof(hdst1));
+   hdst0.pDrvPrivate = session->dst[0];
+   hdst1.pDrvPrivate = session->dst[1];
+   if (!vp_iep2_resolve_nv12(ex->dev, hdst0, 0u, rec->width, rec->height, 0u,
+                             &out->top_y, &out->top_c, &dst0_stride, &bad_field,
+                             &bad_val) ||
+       !vp_iep2_resolve_nv12(ex->dev, hdst1, 0u, rec->width, rec->height,
+                             dst0_stride, &out->bot_y, &out->bot_c, &dst1_stride,
+                             &bad_field, &bad_val) ||
+       !vp_iep2_resolve_buf_va32(ex->dev, session->md, &out->md, &bad_val) ||
+       !vp_iep2_resolve_buf_va32(ex->dev, session->mv, &out->mv, &bad_val) ||
+       !vp_iep2_resolve_buf_va32(ex->dev, session->roi, &out->roi, &bad_val)) {
+      if (vp_iep2_claim_log_bit(rc->proc, VP_IEP2_LOG_INTERNAL_VA)) {
+         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u reason=s1-va32 "
+                   "field=%s value=0x%llx, fallback=bob",
+                   (const void *)rc->proc, (unsigned)rec->stream,
+                   bad_field != NULL ? bad_field : "internal",
+                   (unsigned long long)bad_val);
+      }
+      return false;
+   }
+   (void)dst1_stride;
+   out->dst_stride = dst0_stride;
+   return true;
+}
+
+/* 编排的用户序号回调：按队列分配（同一队列组的处理器共用一个 HW_IEP2 上下文）。 */
+static uint64_t
+vp_iep2_next_user_seq(void *opaque)
+{
+   const struct vp_iep2_run_ctx *rc = (const struct vp_iep2_run_ctx *)opaque;
+
+   return d3d12_vp_hw_next_iep2_user_seq(rc->ex);
+}
+
+/* 编排的提交回调：组提交 HW_IEP2 作业、记会话围栏、主上下文接力。提交或接力属于
+ * 设备移除时记下 HRESULT 回 LOST（不作废复用状态），其余失败按日志位写一次原因
+ * 回 BOB。提交成功就记围栏并置 *out_submitted：作业已经在硬件上跑，接力失败时
+ * 拆会话同样要等它，下一个作业也要按它的用户序号取结果。 */
+static enum vcore_iep2_result
+vp_iep2_submit(void *opaque, const RKG_VID_SUB_ENC_PRIV *priv,
+               uint64_t user_seq, bool *out_submitted)
+{
+   struct vp_iep2_run_ctx *rc = (struct vp_iep2_run_ctx *)opaque;
+   struct d3d12_video_exec *ex = rc->ex;
+   uint64_t fence = 0u;
+   HRESULT hr;
+
+   (void)user_seq;
+   hr = d3d12_video_exec_submit(ex, D3D12_VIDEO_ROLE_HW_IEP2,
+                                (const RKG_VID_SUB_PRIV *)priv,
+                                (uint32_t)sizeof(*priv), ex->segment, "iep2",
+                                &fence);
+   if (FAILED(hr)) {
+      if (d3d12_removed_hr_means_removed(hr)) {
+         rc->hr = hr;
+         return VCORE_IEP2_LOST;
+      }
+      if (vp_iep2_claim_log_bit(rc->proc, VP_IEP2_LOG_SUBMIT_FAIL)) {
+         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u submit failed "
+                   "field=hresult value=0x%08lx, fallback=bob",
+                   (const void *)rc->proc, (unsigned)rc->rec->stream,
+                   (unsigned long)hr);
+      }
+      return VCORE_IEP2_BOB;
+   }
+
+   d3d12_vp_iep2_session_set_fence(rc->session, ex->group, fence);
+   *out_submitted = true;
+
+   hr = d3d12_video_exec_join(ex, D3D12_VIDEO_ROLE_HW_IEP2, fence);
+   if (FAILED(hr)) {
+      if (d3d12_removed_hr_means_removed(hr)) {
+         rc->hr = hr;
+         return VCORE_IEP2_LOST;
+      }
+      if (vp_iep2_claim_log_bit(rc->proc, VP_IEP2_LOG_JOIN_FAIL)) {
+         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u join failed "
+                   "field=hresult value=0x%08lx, fallback=bob",
+                   (const void *)rc->proc, (unsigned)rc->rec->stream,
+                   (unsigned long)hr);
+      }
+      return VCORE_IEP2_BOB;
+   }
+   return VCORE_IEP2_DONE;
+}
+
+static const struct vcore_iep2_runner_ops vp_iep2_runner_ops = {
+   vp_iep2_outputs,
+   vp_iep2_result_read,
+   vp_iep2_next_user_seq,
+   vp_iep2_submit,
+};
 
 HRESULT
 d3d12_video_vp_iep2_seg_begin(
@@ -601,25 +694,13 @@ d3d12_vp_iep2_run(struct d3d12_video_exec *ex, const struct d3d12_vp_hw_seg *s)
    struct d3d12_video_processor *proc = NULL;
    struct d3d12_vp_iep2_session *session;
    uint64_t iep2_hcontext;
-   uint32_t cur_y = 0u, cur_uv = 0u, cur_stride = 0u;
-   uint32_t pre_y = 0u, pre_uv = 0u;
-   uint32_t nxt_y = 0u, nxt_uv = 0u;
-   uint32_t top_y = 0u, top_c = 0u, bot_y = 0u, bot_c = 0u;
-   uint32_t md_va = 0u, mv_va = 0u, roi_va = 0u;
-   uint32_t dst0_stride = 0u, dst1_stride = 0u;
-   uint32_t use_dst = 0u;
-   enum iep2_step step;
-   struct iep2_job job;
-   uint64_t seq;
-   RKG_VID_REG_ENTRY entries[IEP2_WTAB_ENTRIES];
-   uint32_t count = 0u;
-   enum iep2_build_status bstat;
-   RKG_VID_SUB_ENC_PRIV priv;
-   D3D12DDI_HRESOURCE hdst0, hdst1;
+   uint32_t cur_stride = 0u;
+   struct vcore_iep2_frames frames;
+   struct vcore_iep2_run_info info;
+   struct vp_iep2_run_ctx rc;
+   enum vcore_iep2_result res;
    const char *bad_field = NULL;
    uint64_t bad_val = 0u;
-   uint64_t fence = 0u;
-   HRESULT hr;
 
    if (ex == NULL || ex->dev == NULL || s == NULL || s->rec == NULL ||
        s->rec_bytes != sizeof(*rec)) {
@@ -645,13 +726,14 @@ d3d12_vp_iep2_run(struct d3d12_video_exec *ex, const struct d3d12_vp_hw_seg *s)
       return S_FALSE;
    }
 
-   /* 1. 队列必须有 HW_IEP2 上下文；否则本段退回 bob 后备，保持后续可重新判断。 */
+   /* 1. 队列必须有 HW_IEP2 上下文；否则本段退回 bob 后备并作废复用状态（真运动矢量
+    * 表与作业序号保留），保持后续可重新判断。 */
    iep2_hcontext = vp_iep2_find_hcontext(ex);
    if (iep2_hcontext == 0u) {
       session = proc->iep2_sessions[rec->stream];
       if (session != NULL) {
          AcquireSRWLockExclusive(&session->run_lock);
-         vp_iep2_reset_session_unlocked(session);
+         vcore_iep2_runner_cancel(&session->runner);
          ReleaseSRWLockExclusive(&session->run_lock);
       }
       if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_NO_CONTEXT)) {
@@ -676,24 +758,70 @@ d3d12_vp_iep2_run(struct d3d12_video_exec *ex, const struct d3d12_vp_hw_seg *s)
 
    AcquireSRWLockExclusive(&session->run_lock);
 
-   /* 2. 不连续标志复位会话（清真运动矢量表、序号与复用历史）。 */
+   /* 2. 不连续标志复位会话（清真运动矢量表、序号、复用历史与上一作业的两个序号）。 */
    if ((rec->flags &
         D3D12DDI_VIDEO_PROCESS_INPUT_STREAM_FLAG_0020_FRAME_DISCONTINUITY) !=
        0u) {
-      vp_iep2_reset_session_unlocked(session);
+      vcore_iep2_runner_init(&session->runner, session->runner.iep2.width,
+                             session->runner.iep2.height,
+                             session->runner.iep2.src_stride,
+                             session->runner.iep2.dst_stride);
    }
 
-   /* 3. 取当前、过去与将来三帧的 S1 32 位亮度地址，交会话判定提交或复用。 */
-   if (!vp_iep2_resolve_nv12(ex->dev, rec->cur_res, rec->cur_subresource,
-                             rec->width, rec->height, 0u, &cur_y, &cur_uv,
-                             &cur_stride, &bad_field, &bad_val) ||
-       !vp_iep2_resolve_nv12(ex->dev, rec->past_res, rec->past_subresource,
-                             rec->width, rec->height, cur_stride, &pre_y,
-                             &pre_uv, NULL, &bad_field, &bad_val) ||
-       !vp_iep2_resolve_nv12(ex->dev, rec->future_res, rec->future_subresource,
-                             rec->width, rec->height, cur_stride, &nxt_y,
-                             &nxt_uv, NULL, &bad_field, &bad_val)) {
-      vp_iep2_reset_session_unlocked(session);
+   /* 3. 取当前、过去与将来三帧的 S1 32 位亮度与色度地址，结论交给编排：编排先做
+    * 复用判定（复用不读输入），只有不复用时才采纳它。源行距变了时按新行距重建
+    * 会话状态。 */
+   memset(&frames, 0, sizeof(frames));
+   frames.inputs_ok =
+      vp_iep2_resolve_nv12(ex->dev, rec->cur_res, rec->cur_subresource,
+                           rec->width, rec->height, 0u, &frames.cur_y,
+                           &frames.cur_uv, &cur_stride, &bad_field, &bad_val) &&
+      vp_iep2_resolve_nv12(ex->dev, rec->past_res, rec->past_subresource,
+                           rec->width, rec->height, cur_stride, &frames.pre_y,
+                           &frames.pre_uv, NULL, &bad_field, &bad_val) &&
+      vp_iep2_resolve_nv12(ex->dev, rec->future_res, rec->future_subresource,
+                           rec->width, rec->height, cur_stride, &frames.nxt_y,
+                           &frames.nxt_uv, NULL, &bad_field, &bad_val);
+   frames.field_order = rec->field_order;
+   frames.output_index = rec->output_index;
+
+   if (frames.inputs_ok && session->runner.iep2.src_stride != cur_stride) {
+      vcore_iep2_runner_init(&session->runner, session->runner.iep2.width,
+                             session->runner.iep2.height, cur_stride,
+                             session->runner.iep2.dst_stride);
+   }
+
+   /* 4. 编排（vcore 的 vcore_iep2_runner，与 D3D11/D3D9 共用）：复用判定、非阻塞读
+    * 上一作业的 K5 反馈、经 S1 取内部资源地址、建表、分配本队列的用户序号、提交与
+    * 接力。任何一步退回 bob 都只作废复用状态，设备移除时不动。 */
+   memset(&rc, 0, sizeof(rc));
+   rc.ex = ex;
+   rc.proc = proc;
+   rc.session = session;
+   rc.rec = rec;
+   rc.iep2_hcontext = iep2_hcontext;
+   rc.hr = S_OK;
+   res = vcore_iep2_runner_run(&session->runner, &frames, &vp_iep2_runner_ops,
+                               &rc, &info);
+
+   if (res == VCORE_IEP2_REUSE) {
+      ReleaseSRWLockExclusive(&session->run_lock);
+      d3d12_vp_hw_note_iep2_reuse(ex);
+      return S_OK;
+   }
+   if (res == VCORE_IEP2_DONE) {
+      ReleaseSRWLockExclusive(&session->run_lock);
+      d3d12_vp_hw_note_iep2_run(ex);
+      return S_OK;
+   }
+   if (res == VCORE_IEP2_LOST) {
+      ReleaseSRWLockExclusive(&session->run_lock);
+      return FAILED(rc.hr) ? rc.hr : S_FALSE;
+   }
+
+   /* 退回 bob：取址与建表两步的原因在这里写，内部取址、提交与接力的原因已在回调里
+    * 按日志位写过。 */
+   if (info.stage == VCORE_IEP2_STAGE_INPUT) {
       if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_INPUT_VA)) {
          d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u reason=input-va "
                    "field=%s value=0x%llx, fallback=bob",
@@ -701,126 +829,14 @@ d3d12_vp_iep2_run(struct d3d12_video_exec *ex, const struct d3d12_vp_hw_seg *s)
                    bad_field != NULL ? bad_field : "unknown",
                    (unsigned long long)bad_val);
       }
-      ReleaseSRWLockExclusive(&session->run_lock);
-      return S_FALSE;
-   }
-
-   if (session->iep2.src_stride != cur_stride) {
-      iep2_session_init(&session->iep2, session->iep2.width,
-                        session->iep2.height, cur_stride,
-                        session->iep2.dst_stride);
-   }
-
-   step = iep2_session_step(&session->iep2, cur_y, nxt_y, pre_y,
-                            rec->field_order, rec->output_index, &use_dst);
-   if (step == IEP2_STEP_REUSE) {
-      ReleaseSRWLockExclusive(&session->run_lock);
-      d3d12_vp_hw_note_iep2_reuse(ex);
-      return S_OK;
-   }
-
-   /* 4. RUN：先非阻塞读上一作业 K5 反馈，再经 S1 取内部资源地址并建表提交。 */
-   vp_iep2_feed_prev_result(ex, session, iep2_hcontext);
-
-   memset(&hdst0, 0, sizeof(hdst0));
-   memset(&hdst1, 0, sizeof(hdst1));
-   hdst0.pDrvPrivate = session->dst[0];
-   hdst1.pDrvPrivate = session->dst[1];
-   if (!vp_iep2_resolve_nv12(ex->dev, hdst0, 0u, rec->width, rec->height, 0u,
-                             &top_y, &top_c, &dst0_stride, &bad_field,
-                             &bad_val) ||
-       !vp_iep2_resolve_nv12(ex->dev, hdst1, 0u, rec->width, rec->height,
-                             dst0_stride, &bot_y, &bot_c, &dst1_stride,
-                             &bad_field, &bad_val) ||
-       !vp_iep2_resolve_buf_va32(ex->dev, session->md, &md_va, &bad_val) ||
-       !vp_iep2_resolve_buf_va32(ex->dev, session->mv, &mv_va, &bad_val) ||
-       !vp_iep2_resolve_buf_va32(ex->dev, session->roi, &roi_va, &bad_val)) {
-      vp_iep2_reset_session_unlocked(session);
-      if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_INTERNAL_VA)) {
-         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u reason=s1-va32 "
-                   "field=%s value=0x%llx, fallback=bob",
-                   (const void *)proc, (unsigned)rec->stream,
-                   bad_field != NULL ? bad_field : "internal",
-                   (unsigned long long)bad_val);
-      }
-      ReleaseSRWLockExclusive(&session->run_lock);
-      return S_FALSE;
-   }
-   (void)dst1_stride;
-   session->iep2.dst_stride = dst0_stride;
-
-   memset(&job, 0, sizeof(job));
-   job.field_order = rec->field_order;
-   job.cur_y = cur_y;
-   job.cur_uv = cur_uv;
-   job.nxt_y = nxt_y;
-   job.nxt_uv = nxt_uv;
-   job.pre_y = pre_y;
-   job.pre_uv = pre_uv;
-   job.top_y = top_y;
-   job.top_c = top_c;
-   job.bot_y = bot_y;
-   job.bot_c = bot_c;
-   job.md = md_va;
-   job.mv = mv_va;
-   job.roi = roi_va;
-
-   seq = iep2_session_prepare(&session->iep2, &job);
-   bstat = iep2_build(&job, entries, IEP2_WTAB_ENTRIES, &count);
-   if (bstat != IEP2_BUILD_OK || count != IEP2_WTAB_ENTRIES) {
-      vp_iep2_reset_session_unlocked(session);
+   } else if (info.stage == VCORE_IEP2_STAGE_BUILD) {
       if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_BUILD_FAIL)) {
          d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u reason=build "
                    "field=%s value=%u, fallback=bob",
                    (const void *)proc, (unsigned)rec->stream,
-                   iep2_build_status_text(bstat), (unsigned)bstat);
+                   iep2_build_status_text(info.build), (unsigned)info.build);
       }
-      ReleaseSRWLockExclusive(&session->run_lock);
-      return S_FALSE;
    }
-
-   iep2_fill_priv(&priv, count, seq);
-   memcpy(priv.Table.Entry, entries, (size_t)count * sizeof(entries[0]));
-
-   hr = d3d12_video_exec_submit(ex, D3D12_VIDEO_ROLE_HW_IEP2,
-                                (const RKG_VID_SUB_PRIV *)&priv,
-                                (uint32_t)sizeof(priv), ex->segment, "iep2",
-                                &fence);
-   if (FAILED(hr)) {
-      if (d3d12_removed_hr_means_removed(hr)) {
-         ReleaseSRWLockExclusive(&session->run_lock);
-         return hr;
-      }
-      vp_iep2_reset_session_unlocked(session);
-      if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_SUBMIT_FAIL)) {
-         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u submit failed "
-                   "field=hresult value=0x%08lx, fallback=bob",
-                   (const void *)proc, (unsigned)rec->stream,
-                   (unsigned long)hr);
-      }
-      ReleaseSRWLockExclusive(&session->run_lock);
-      return S_FALSE;
-   }
-
-   hr = d3d12_video_exec_join(ex, D3D12_VIDEO_ROLE_HW_IEP2, fence);
-   if (FAILED(hr)) {
-      if (d3d12_removed_hr_means_removed(hr)) {
-         ReleaseSRWLockExclusive(&session->run_lock);
-         return hr;
-      }
-      vp_iep2_reset_session_unlocked(session);
-      if (vp_iep2_claim_log_bit(proc, VP_IEP2_LOG_JOIN_FAIL)) {
-         d3d12_log("d3d12: video-hw iep2 proc=%p stream=%u join failed "
-                   "field=hresult value=0x%08lx, fallback=bob",
-                   (const void *)proc, (unsigned)rec->stream,
-                   (unsigned long)hr);
-      }
-      ReleaseSRWLockExclusive(&session->run_lock);
-      return S_FALSE;
-   }
-
-   d3d12_vp_iep2_session_set_fence(session, ex->group, fence);
    ReleaseSRWLockExclusive(&session->run_lock);
-   d3d12_vp_hw_note_iep2_run(ex);
-   return S_OK;
+   return S_FALSE;
 }

@@ -11,9 +11,10 @@
  * 不录。签名带索引缓冲项时同一条命令按索引位宽录两遍，各遍的位宽与图元重启是 CPU
  * 已知的常数，读取处按这一遍的值补参数。
  *
- * 补丁表的布局在 panvk_d3d12.h（内部接口的头，只含类型与宏，可以单独包含）：状态
- * 按指针存表，帮助函数按项读表。D3D12 前端（src/panfrost/d3d12/）另写一份相同的
- * 布局，两份由编译期断言核对。
+ * 补丁表的布局在 panvk_d3d12_core.h（内部接口头 panvk_d3d12.h 里 PanVK 核心也要用的
+ * 小头，只含类型、宏与纯内联函数，可以单独包含；本头经 csf/panvk_cmd_buffer.h 进
+ * PanVK 核心，因此只包含它、不包含 panvk_d3d12.h）：状态按指针存表，帮助函数按项
+ * 读表。D3D12 前端（src/panfrost/d3d12/）另写一份相同的布局，两份由编译期断言核对。
  */
 // 文档：D12-X12-ISTAT
 
@@ -24,7 +25,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "vulkan/panvk_d3d12.h"
+#include "vulkan/panvk_d3d12_core.h"
 
 /* 补丁的目标（见 struct panvk_istat_state 的 rt_variant）：本头只存指针，不解引用，
  * 因此不必引 panvk_shader.h（它由包含本头的编译单元按需引入）。 */

@@ -11,16 +11,16 @@
  * 本文件只提供"读一次"）。四件只读的事与 D3D9 的适配器层读数同一组做法
  * （d3d10umd 的 D3D9VideoCaps.cpp）：
  *   1. 按 QKGR 枚举出本 GPU 的 KMT 适配器（认法与 D3D11 一侧同一处：
- *      UmdPolicy.h 的 ClassifyPvAdapterEntry）。D3D12 的适配器私有信息应答
+ *      UmdAdapterRules.h 的 ClassifyPvAdapterEntry）。D3D12 的适配器私有信息应答
  *      （d3d12_adapter.c 的 VERSION 载荷 168 字节）不带 LUID（载荷 176 才带），
  *      这里没有可对的 LUID：按枚举次序取第一台本驱动的渲染侧，与 D3D9 运行时
  *      没带 LUID 时的取法相同。
  *   2. 在它上面查节点元数据建节点映射（AdapterPvQuery.h 的 AdapterPvQueryNodes，
  *      与 D3D11、D3D9 同一份）。
  *   3. 在它上面读四个专利开关（适配器键的 REG_DWORD；KMTQAITYPE_QUERYREGISTRY，
- *      解析走 UmdPolicy.h 的 ParseAdapterRegistrySwitch，D3DKMT 的 NTSTATUS 到
- *      读数的换算照 D3D9VideoCaps.h 的 RegSwitchReadFromKmt 同一次序——那份头
- *      带 D3D9 的格式表，本层不包含它）。
+ *      解析走 UmdAdapterRules.h 的 ParseAdapterRegistrySwitch；D3DKMT 的 NTSTATUS
+ *      到读数的换算与 D3D9 共用 win32_umd_common/UmdAdapterRules.h 的
+ *      RegSwitchReadFromKmt）。
  *   4. 在它上面读一次 0xE08 VIDEO_STATE：请求的填写与读数的解析经 C 外壳
  *      vcore_c.h（信封与门槛在公共层 vcore_state.h，三侧同一份）；D3DKMTEscape
  *      不传设备句柄、不置 HardwareAccess。
@@ -40,7 +40,6 @@
 
 #include "d3d12_video_facts.h"
 
-#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -60,17 +59,16 @@ typedef LONG NTSTATUS;
 
 #include "d3d12_log.h"
 
-/* d3d10umd 的纯逻辑头（只包含、不修改）：开关读数的解析与适配器识别。 */
-#include "gallium/frontends/d3d10umd/UmdPolicy.h"
-/* 公共层的判定：开关读数的种类与短词、节点映射的文本、0xE08 的门槛。 */
+/* win32_umd_common 的纯逻辑头（与 D3D11、D3D9 共用，只包含、不修改）：开关读数的
+ * 解析、D3DKMT 结果的换算与适配器识别。 */
+#include "panfrost/win32_umd_common/UmdAdapterRules.h"
+/* 公共层的判定：种类的短词、节点映射的文本、0xE08 的门槛。 */
 #include "rockchip/vcore/VideoCaps.h"
-/* 一次适配器读数（D3D11 与 D3D9 共用同一份）：按 'QKGR' 认本 GPU 的渲染适配器
- * 与节点元数据的查询。它按同目录取 UmdPolicy.h（meson.build 给了那份包含目录），
- * 并要 DebugPrintf 先声明——本文件给一份定义接到 d3d12_log（本 DLL 不链 gallium
- * 的日志模块）。 */
-extern "C" void
-DebugPrintf(const char *format, ...);
-#include "gallium/frontends/d3d10umd/AdapterPvQuery.h"
+/* 开关读数 → 种类（SwitchKindFromRead），与 D3D11、D3D9 共用。 */
+#include "panfrost/win32_umd_common/VideoCapsWire.h"
+/* 一次适配器读数（与 D3D11、D3D9 共用同一份）：按 'QKGR' 认本 GPU 的渲染适配器
+ * 与节点元数据的查询；节点映射的拒绝行经调用时传入的 d3d12_log 写。 */
+#include "panfrost/win32_umd_common/AdapterPvQuery.h"
 
 /* C 外壳：0xE08 的请求填写与读数解析（信封与门槛在公共层 vcore_state.h）。 */
 #include "rockchip/vcore/vcore_c.h"
@@ -232,43 +230,6 @@ VideoFindAdapter(const VideoKmt &fns, char *why, size_t why_size)
 
 /* ---- 四个专利开关 ---------------------------------------------------------- */
 
-/* D3DKMTQueryAdapterInfo 的 NTSTATUS 与回执换成 RegSwitchRead：nt 为 0 时交
- * UmdPolicy.h 的 ParseAdapterRegistrySwitch（与 D3D11 一侧同一份解析）；键里
- * 没有值（0xC0000034）与类型不符（0xC000000D）两个 NTSTATUS 解析判不出，按
- * D3D9VideoCaps.h 的 RegSwitchReadFromKmt 同一次序直接归类，其余非 0 按
- * CALL_FAILED。 */
-static d3d10umd_policy::RegSwitchRead
-RegSwitchReadFromKmt(long nt, unsigned status, unsigned size, unsigned dword)
-{
-   if (nt == 0) {
-      d3d10umd_policy::RegSwitchQuery q = {};
-
-      q.query_type = d3d10umd_policy::QUERY_REG_TYPE_ADAPTERKEY;
-      q.adapter_query_type = d3d10umd_policy::QUERY_ADAPTER_TYPE_REGISTRY;
-      q.cb_present = true;   /* 查询已发出，成败看 nt 与回执 */
-      q.after_open = true;   /* 这条读发生在打开适配器返回之后 */
-      q.cb_hr = 0;
-      q.status = status;
-      q.size = size;
-      q.dword = dword;
-      return d3d10umd_policy::ParseAdapterRegistrySwitch(q);
-   }
-
-   d3d10umd_policy::RegSwitchRead r = {};
-
-   r.size = size;
-   r.dword = dword;
-   r.status = status;
-   r.hr = (unsigned)nt;
-   if (nt == (long)0xC0000034L)
-      r.why = d3d10umd_policy::REG_SWITCH_WHY_NOT_FOUND;
-   else if (nt == (long)0xC000000DL)
-      r.why = d3d10umd_policy::REG_SWITCH_WHY_NOT_DWORD;
-   else
-      r.why = d3d10umd_policy::REG_SWITCH_WHY_CALL_FAILED;
-   return r;
-}
-
 /* 一次适配器键的 REG_DWORD 查询（写法照 D3D9VideoCaps.cpp 的 D3D9VideoRegSwitch）：
  * 回执接在 D3DDDI_QUERYREGISTRY_INFO 之后多给 8 字节，比 4 字节长的值也能读到
  * 实际长度。 */
@@ -299,9 +260,9 @@ ReadRegSwitch(const VideoKmt &fns, D3DKMT_HANDLE hAdapter, const WCHAR *value_na
    query.PrivateDriverDataSize = sizeof q;
    nt = fns.query_adapter_info(&query);
 
-   return RegSwitchReadFromKmt((long)nt, (unsigned)q.info.Status,
-                               (unsigned)q.info.OutputValueSize,
-                               (unsigned)q.info.OutputDword);
+   return d3d10umd_policy::RegSwitchReadFromKmt((long)nt, (unsigned)q.info.Status,
+                                                (unsigned)q.info.OutputValueSize,
+                                                (unsigned)q.info.OutputDword);
 }
 
 /* ---- 一次 0xE08 读数 -------------------------------------------------------- */
@@ -479,7 +440,8 @@ d3d12_video_facts_read(struct d3d12_video_facts *out)
          static_assert(sizeof out->node_ordinal / sizeof out->node_ordinal[0] ==
                           (size_t)d3d10umd_vidcaps::VIDEO_UNIT_COUNT,
                        "one ordinal per video unit");
-         AdapterPvQueryNodes(fns.query_adapter_info, h, "video facts", &nodes);
+         AdapterPvQueryNodes(fns.query_adapter_info, h, "video facts", d3d12_log,
+                             &nodes);
          out->nodes_read = nodes.read ? 1u : 0u;
          for (i = 0; i < D3D12_VIDEO_UNIT_COUNT; ++i)
             out->node_ordinal[i] = nodes.map.ordinal[i];
@@ -534,20 +496,4 @@ d3d12_video_facts_read(struct d3d12_video_facts *out)
    }
 
    WriteSummary(out);
-}
-
-/* ---- AdapterPvQuery.h 的拒绝行 ----------------------------------------------
- * 节点元数据里引擎类型不符与重复的拒绝行经 DebugPrintf 写（AdapterPvQuery.h 的
- * 共用代码）。本 DLL 不链接 gallium 的日志模块，这里给一份定义接到 d3d12_log；
- * 同一原因只写第一次由 AdapterPvQuery.h 自己的互锁位保证。 */
-extern "C" void
-DebugPrintf(const char *format, ...)
-{
-   char line[1024];
-   va_list ap;
-
-   va_start(ap, format);
-   vsnprintf(line, sizeof(line), format, ap);
-   va_end(ap);
-   d3d12_log("%s", line);
 }

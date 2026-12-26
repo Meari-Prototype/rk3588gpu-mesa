@@ -29,7 +29,7 @@
  * - present_blt_register 按设备懒建 Blt 类呈现的拷贝程序，并把它登记给队列的内核
  *   上下文；queue_point_done 按 0 超时查一个提交点是否完成，Blt 呈现的中转资源
  *   据此判旧资源能不能释放（模块文档 rk3588gpu-win/docs/d3d12/present/flip-present/）。
- * - VkResult 折算成 HRESULT 按 d3d12_device.h 队列一节的规则：内存不足折算成
+ * - VkResult 折算成 HRESULT 按 d3d12_device_backend.h 队列一节的规则：内存不足折算成
  *   E_OUTOFMEMORY，VK_ERROR_DEVICE_LOST 折算成 DXGI_ERROR_DEVICE_REMOVED，
  *   VK_TIMEOUT 折算成 DXGI_ERROR_WAIT_TIMEOUT，其余失败折算成 E_FAIL。后两个码
  *   只由 queue_submit 与 queue_destroy 交回，都说明最后一次提交不再保证完成。

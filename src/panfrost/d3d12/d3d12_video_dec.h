@@ -422,6 +422,12 @@ d3d12_video_dec_heap_bind_locked(struct d3d12_video_decoder_heap *heap,
 void
 d3d12_video_dec_heap_core_destroy(struct d3d12_video_decoder_heap *heap);
 
+/* 拆堆时放掉堆里的全部紧凑参考面（d3d12_video_dec.c 在公共层的拆除之后调）。实现
+ * 在 d3d12_video_dec_core.cpp（C++，按 C 的链接名导出）；堆为空或魔数不对时什么
+ * 也不做。 */
+void
+d3d12_video_dec_heap_surfaces_release(struct d3d12_video_decoder_heap *heap);
+
 /* 后处理块：保证有一块的输出宽与高都不小于 width 与 height（实现在
  * d3d12_video_dec_core.cpp，调用方持堆锁）。已有一块的宽高都够时直接成功；否则
  * 先 CPU 等这个堆的最后一个作业，再拆旧建新。等待失败时旧块与地址都留着，回它的
@@ -522,6 +528,12 @@ d3d12_video_dec_core_frame(struct d3d12_video_decoder_heap *heap,
                            const struct d3d12_video_dec_cmd *cmd, uint32_t slot,
                            struct d3d12_video_dec_result *out,
                            const char **out_stage);
+
+/* 堆绑定的队列的上下文组里有没有某个角色（role 是 enum d3d12_video_role 的数值）：
+ * 工作线程（d3d12_video_dec_exec.c）按格式的两个角色各问一次。实现在
+ * d3d12_video_dec_core.cpp（C++，按 C 的链接名导出）。返回 1 有、0 没有。 */
+int
+d3d12_video_dec_core_queue_has_role(struct d3d12_queue *queue, uint32_t role);
 
 /* 解码之后的后处理（实现在 d3d12_video_dec_post.c）：工作线程的一帧在结束帧之后、
  * 放堆锁之前调它。记录里给了直方图缓冲的分量在 W 专用队列上清零与累计两趟内部

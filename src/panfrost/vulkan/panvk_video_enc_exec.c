@@ -119,6 +119,8 @@
 #include "venc_h264.h"
 #include "venc_h265.h"
 #include "venc_rc.h"
+/* 只用来算片头改写的主机工作区大小（vcore_enc_h264_poc2_host_bytes）。 */
+#include "rockchip/vcore/vcore_encode.h"
 
 #include "panvk_buffer.h"
 #include "panvk_device.h"
@@ -1143,20 +1145,16 @@ enc_stream_invalidate_after_encode(const struct panvk_video_cmd_encode *encode,
    enc_stream_unmap(buffer, encode->dst_offset, base);
 }
 
-/* 改写一帧的片头：映射码流缓冲，按改写的长度上界给暂存区，调格式的 rewrite 接点。
- * 回 0 通过（*pass 已换成改写后的字节数与位数），1 改写后装不下码流范围，-1 其余
- * 失败；不通过时写一行原因（同一原因只写第一次）。
+/* 改写一帧的片头：映射码流缓冲，按 vcore_enc_h264_poc2_host_bytes 分配主机工作区，
+ * 调格式的 rewrite 接点。回 0 通过（*pass 已换成改写后的字节数与位数），1 改写后装
+ * 不下码流范围，-1 其余失败；不通过时写一行原因（同一原因只写第一次）。
  *
- * 暂存区的上界：改写去掉片头的 pic_order_cnt_lsb，RBSP 不会变长；重新转义时每个
- * 防竞争字节前面至少有两个零字节，n 字节的 RBSP 转义后不超过 n + n / 2 + 1 字节。
- * 取 min(码流容量, 原长 + 原长 / 2 + 16)：超过码流容量的结果本来就装不下。
- *
- * 改写在主机内存的副本上做：码流缓冲的 CPU 映射是写合并（WC）、不经缓存，改写逐位
- * 读片头与片数据，在映射上直接读每字节要多次不经缓存的读，1080p 的 IDR 一帧要数十
- * 毫秒以上，而本函数在持会话锁的工作线程里运行。所以先把本帧码流整段拷进副本，
- * 改写读副本、写暂存区，通过后再整段拷回映射（连续写，WC 合并）。副本的容量与暂存区
- * 相同，作为 stream_cap 交给改写：改写的结果本来就要装进暂存区，装不下时库报
- * BUFFER，与按码流容量判同一结局。 */
+ * 改写在主机内存上做：码流缓冲的 CPU 映射是写合并（WC）、不经缓存，改写逐位读片头
+ * 与片数据，在映射上直接读每字节要多次不经缓存的读，1080p 的 IDR 一帧要数十毫秒
+ * 以上，而本函数在持会话锁的工作线程里运行。拷进拷出在 vcore（格式的改写调
+ * vcore_enc_h264_poc2：本帧码流整段拷进工作区的副本，改写读副本、写工作区的后段，
+ * 通过后再整段拷回映射，连续写、WC 合并）；工作区的上界与理由见 vcore_encode.h 的
+ * 文件头。本函数只管映射、缓存维护与工作区的分配。 */
 static int
 enc_slice_rewrite(const struct panvk_video_cmd_encode *encode,
                   const struct panvk_video_session *session, uint32_t frame,
@@ -1164,10 +1162,9 @@ enc_slice_rewrite(const struct panvk_video_cmd_encode *encode,
                   uint32_t stream_cap, struct panvk_video_enc_pass *pass)
 {
    struct panvk_buffer *buffer = panvk_buffer_from_handle(encode->dst_buffer);
-   uint64_t scratch_cap;
+   size_t host_bytes;
    uint32_t copy_len;
-   uint8_t *work;
-   uint8_t *scratch;
+   uint8_t *host;
    uint8_t *stream;
    void *base = NULL;
    char why[192];
@@ -1190,38 +1187,34 @@ enc_slice_rewrite(const struct panvk_video_cmd_encode *encode,
       return -1;
    }
 
-   scratch_cap = (uint64_t)pass->bytes + pass->bytes / 2u + 16u;
-   if (scratch_cap > stream_cap)
-      scratch_cap = stream_cap;
-   /* 一次分配两块同样大小的主机内存：前一块是码流的副本（work），后一块是暂存区。 */
-   work = malloc((size_t)scratch_cap * 2u);
-   if (work == NULL) {
+   /* 工作区：本帧码流的副本在前、改写结果的上界在后。接点的 scratch_cap 是 32 位：
+    * 超过 UINT32_MAX 时按分配失败处理，不截断。 */
+   host_bytes = vcore_enc_h264_poc2_host_bytes(pass->bytes, stream_cap);
+   host = host_bytes <= UINT32_MAX ? malloc(host_bytes) : NULL;
+   if (host == NULL) {
       enc_stream_unmap(buffer, encode->dst_offset, base);
       enc_fail(PANVK_VIDEO_ENC_REASON_REWRITE, encode, session, frame, "none",
-               "scratch", scratch_cap * 2u,
+               "scratch", (uint64_t)host_bytes,
                "the host memory for rewriting the slice header could not be "
                "allocated; the frame is not encoded");
       return -1;
    }
-   scratch = work + scratch_cap;
-   copy_len = pass->bytes < scratch_cap ? pass->bytes : (uint32_t)scratch_cap;
+   copy_len = pass->bytes < stream_cap ? pass->bytes : stream_cap;
    /* 硬件刚写完这一段：读之前请内核把它从内存重新取回（映射是写合并、不经缓存），
     * 否则 CPU 读到的可能是缓存里的旧值（0xE12 的 CLEAN_INVALIDATE）。 */
    enc_stream_cache_sync(buffer, encode->dst_offset, stream, copy_len, false);
-   memcpy(work, stream, copy_len);
 
    why[0] = '\0';
    ret = ops->rewrite((struct panvk_video_session *)session, out,
-                      PANVK_VIDEO_ENC_PASS_BYTES, work, (uint32_t)scratch_cap,
-                      scratch, (uint32_t)scratch_cap, pass, why, sizeof(why));
+                      PANVK_VIDEO_ENC_PASS_BYTES, stream, stream_cap, host,
+                      (uint32_t)host_bytes, pass, why, sizeof(why));
    if (ret == 0) {
-      memcpy(stream, work, pass->bytes);
       /* 改写之后这一段既给重编的第二遍（GPU 读）、也给应用读：写回（0xE12 的
        * CLEAN）。改写的字节数已经确定，按它维护。 */
       enc_stream_cache_sync(buffer, encode->dst_offset, stream, pass->bytes,
                             true);
    }
-   free(work);
+   free(host);
    enc_stream_unmap(buffer, encode->dst_offset, base);
    if (ret != 0) {
       enc_fail(PANVK_VIDEO_ENC_REASON_REWRITE, encode, session, frame, "none",

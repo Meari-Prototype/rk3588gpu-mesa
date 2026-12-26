@@ -37,6 +37,7 @@
 
 #include "d3d12_cmd_resolve.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
 #include "d3d12_device.h"
@@ -356,7 +357,7 @@ resolve_feedback_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       next_mip = feedback->all && !feedback->min_mip &&
                  (pass % feedback->mip_levels) + 1u < feedback->mip_levels;
       if (next_mip) {
-         if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+         if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
             d3d12_log_once(entry, "resolve feedback no barrier backend",
                            "%s: command list %p: this build has no command "
                            "barrier backend, the transcode between mip levels "
@@ -365,7 +366,7 @@ resolve_feedback_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return false;
          }
-         hr = dev->backend->cmd_barrier(
+         hr = dev->backend->cmd->cmd_barrier(
             dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER,
             D3D12_CMD_ACCESS_SHADER_WRITE, D3D12_CMD_STAGE_COMPUTE_SHADER,
             D3D12_CMD_ACCESS_SHADER_WRITE | D3D12_CMD_ACCESS_SHADER_READ);
@@ -546,7 +547,7 @@ d3d12_cmd_resolve_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       width = plan.feedback.width;
       height = plan.feedback.height;
    } else if (plan.path == D3D12_RESOLVE_PATH_COPY) {
-      if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
          D3D12_LOG_ONCE("no command copy image backend",
                         "%s: command list %p: this build has no command copy "
                         "image backend, the decompress copy is not recorded",
@@ -555,7 +556,7 @@ d3d12_cmd_resolve_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_predicate_end(hCommandList, dev, cmdbuf, begun);
          return;
       }
-      hr = dev->backend->cmd_copy_image(dev, cmdbuf, src->texture.image,
+      hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src->texture.image,
                                         dst->texture.image, 1, &plan.copy);
       d3d12_cmd_predicate_end(hCommandList, dev, cmdbuf, begun);
       if (FAILED(hr)) {
@@ -577,7 +578,7 @@ d3d12_cmd_resolve_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       width = plan.copy.extent[0];
       height = plan.copy.extent[1];
    } else {
-      if (dev->backend == NULL || dev->backend->cmd_resolve_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_resolve_image == NULL) {
          D3D12_LOG_ONCE("no command resolve image backend",
                         "%s: command list %p: this build has no command "
                         "resolve image backend, the resolve is not recorded",
@@ -586,7 +587,7 @@ d3d12_cmd_resolve_record(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_predicate_end(hCommandList, dev, cmdbuf, begun);
          return;
       }
-      hr = dev->backend->cmd_resolve_image(dev, cmdbuf, src->texture.image,
+      hr = dev->backend->cmd->cmd_resolve_image(dev, cmdbuf, src->texture.image,
                                            dst->texture.image, &plan.resolve);
       d3d12_cmd_predicate_end(hCommandList, dev, cmdbuf, begun);
       if (FAILED(hr)) {

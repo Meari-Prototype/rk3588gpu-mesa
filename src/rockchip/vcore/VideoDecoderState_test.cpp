@@ -76,7 +76,7 @@ extern "C" {
 }
 
 /* 真实输入：六段的逐帧图像参数、表面地址与片数（生成物，不改）。 */
-#include "../../../rockchip/vcodec/vcodec_h264_vectors_data.h"
+#include "vcodec_h264_vectors_data.h"
 
 #include <stdio.h>
 #include <stdlib.h>

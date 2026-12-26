@@ -43,6 +43,11 @@
  *      第三份两段都命中、判 NOPERSPECTIVE（0x0 对 0x2）、写一行原因并重编，
  *      汇总计一次配对不符；运行时回 ALREADY_EXISTS 时同一组合再建仍重编；
  *      (VS, PS 缺省) 再建两段命中且相容。0021 与 0118 两种值各走一遍。
+ *  10. 反汇编开关经桥传参（真后端，模块文档 docs/d3d12/integration/capture-replay/）：
+ *      d3d12_shader_comment_set_asm_capture(true) 之后经后端表的 shader_compile 编出
+ *      的计算着色器，经 pipeline_describe 取回时带反汇编；置回 false 再编一次没有
+ *      反汇编；用例结束时快照置回 false。段数超过 D3D12_SHADER_COMMENT_STAGES 的段表
+ *      交给真后端表的 pipeline_describe：桥回 E_FAIL 并写一行原因，sink 不被调用。
  *
  * 日志走收集用的钩子，断言原因行的原文；末行 PASS (0 checks failed)，退出码非 0
  * 表示失败。
@@ -56,6 +61,8 @@
 #include "d3d12_asd.h"
 #include "d3d12_cache_rules.h"
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_fake_backend.h"
 #include "d3d12_fake_rt.h"
@@ -66,6 +73,7 @@
 #include "d3d12_root_signature.h"
 #include "d3d12_shader.h"
 #include "d3d12_shader_cache.h"
+#include "d3d12_shader_comment.h"
 #include "d3d12_shader_dxil.h"
 
 #include "util/blob.h"
@@ -372,7 +380,7 @@ cache_compile_shader(struct panvk_device *ldev,
    }
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-      layouts, 0, &shader, &info);
+      layouts, 0, false, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
          "cs_empty compiled to a PanVK shader object");
    d3d12_shader_dxil_output_free(&out);
@@ -398,13 +406,19 @@ static struct d3d12_cache_key cache_key_base;
  * 与 pfnDestroyDevice 的实现），对象放在静态区（与 d3d12_device_test 的写法相同）。 */
 static struct d3d12_device destroy_dev_mem;
 
-/* 把假运行时与回调表绑进设备对象：缓存模块只读这四个字段（d3d12_shader_cache.h
- * 的说明）。hRTDevice 放 rt 自己，回调经它取回预设与存储项。 */
+/* 真的后端表（d3d12_device_panvk.c 定义，d3d12_device.c 以同一写法引用）。 */
+extern const struct d3d12_device_backend d3d12_device_backend_panvk;
+
+/* 把假运行时与回调表绑进设备对象：缓存模块读这五个字段（d3d12_shader_cache.h
+ * 的说明）。hRTDevice 放 rt 自己，回调经它取回预设与存储项。序列化与读回经后端表
+ * 的 shader_serialize / shader_deserialize（d3d12_shader_backend.h），这组用例要走真
+ * PanVK，因此装真后端表。 */
 static void
 cache_device_bind(struct panvk_device *ldev)
 {
    memset(&cache_dev, 0, sizeof(cache_dev));
    cache_dev.hRTDevice.handle = &rt;
+   cache_dev.backend = &d3d12_device_backend_panvk;
    cache_dev.logical_device = ldev;
    cache_dev.shader_cache_enabled = true;
    d3d12_fake_rt_get_shader_cache_callbacks(&rt,
@@ -946,13 +960,11 @@ case_summary(void)
  * 调；对象内容与启用缓存时相同（行为与接入缓存之前相同）。
  */
 
-/* 真的后端表（d3d12_device_panvk.c 定义，d3d12_device.c 以同一写法引用）。 */
-extern const struct d3d12_device_backend d3d12_device_backend_panvk;
-
 /* 组 8～10 的设备与套过计数的后端表。后端表按值拷一份，两个编译入口换成计数
  * 版本，其余项照真后端表（含两项读回摘要）。 */
 static struct d3d12_device pipe_dev;
 static struct d3d12_device_backend pipe_backend;
+static struct d3d12_shader_backend pipe_shader;
 static unsigned pipe_compute_compiles;
 static unsigned pipe_gfx_compiles;
 static int pipe_error_count;
@@ -986,7 +998,7 @@ pipe_counted_shader_compile(struct d3d12_device *dev, const void *spirv,
                             struct d3d12_device_shader_info *out_info)
 {
    pipe_compute_compiles++;
-   return d3d12_device_backend_panvk.shader_compile(
+   return d3d12_device_backend_panvk.shader->shader_compile(
       dev, spirv, spirv_size, entry_point, push_constant_size, out_shader,
       out_info);
 }
@@ -1018,7 +1030,7 @@ pipe_counted_gfx_shader_compile(
    void **out_fragment_shader, struct d3d12_device_gfx_shader_info *out_info)
 {
    pipe_gfx_compiles++;
-   return d3d12_device_backend_panvk.gfx_shader_compile(
+   return d3d12_device_backend_panvk.shader->gfx_shader_compile(
       dev, vertex_spirv, vertex_spirv_size, vertex_entry_point, task_spirv,
       task_spirv_size, task_entry_point, mesh_spirv, mesh_spirv_size,
       mesh_entry_point, hull_spirv, hull_spirv_size, hull_entry_point,
@@ -1041,8 +1053,10 @@ pipe_device_build(bool cache_enabled)
    pipe_dev.hRTDevice.handle = &rt;
    pipe_dev.um_callbacks.pfnSetErrorCb = pipe_set_error_cb;
    pipe_backend = d3d12_device_backend_panvk;
-   pipe_backend.shader_compile = pipe_counted_shader_compile;
-   pipe_backend.gfx_shader_compile = pipe_counted_gfx_shader_compile;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.shader_compile = pipe_counted_shader_compile;
+   pipe_shader.gfx_shader_compile = pipe_counted_gfx_shader_compile;
+   pipe_backend.shader = &pipe_shader;
    pipe_dev.backend = &pipe_backend;
    pipe_dev.logical_device = cache_ldev;
    pipe_dev.shader_cache_enabled = cache_enabled;
@@ -1489,18 +1503,18 @@ pipe_dispatch(void *shader)
    HRESULT hr;
    bool ok;
 
-   hr = pipe_backend.cmd_pool_create(&pipe_dev, &pool);
+   hr = pipe_backend.cmd->cmd_pool_create(&pipe_dev, &pool);
    if (hr == S_OK)
-      hr = pipe_backend.cmdbuf_acquire(&pipe_dev, pool, NULL, &cmdbuf);
+      hr = pipe_backend.cmd->cmdbuf_acquire(&pipe_dev, pool, NULL, &cmdbuf);
    if (hr == S_OK)
-      hr = pipe_backend.cmd_bind_compute_shader(&pipe_dev, cmdbuf, shader);
+      hr = pipe_backend.cmd->cmd_bind_compute_shader(&pipe_dev, cmdbuf, shader);
    if (hr == S_OK)
-      hr = pipe_backend.cmd_dispatch(&pipe_dev, cmdbuf, 1, 1, 1);
+      hr = pipe_backend.cmd->cmd_dispatch(&pipe_dev, cmdbuf, 1, 1, 1);
    if (hr == S_OK)
-      hr = pipe_backend.cmdbuf_end(&pipe_dev, cmdbuf);
+      hr = pipe_backend.cmd->cmdbuf_end(&pipe_dev, cmdbuf);
    ok = hr == S_OK;
    if (pool != NULL)
-      pipe_backend.cmd_pool_destroy(&pipe_dev, pool);
+      pipe_backend.cmd->cmd_pool_destroy(&pipe_dev, pool);
    return ok;
 }
 
@@ -2497,15 +2511,19 @@ case_pipeline_gfx_pairing(bool use_0118)
 
    /* 7：后端表没有 gfx_shader_pair_interface：两段命中后取不到接口，仍然重编；
     * 存缓存时同样取不到记录，两段不存。 */
-   pipe_backend.gfx_shader_pair_interface = NULL;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_pair_interface = NULL;
+   pipe_backend.shader = &pipe_shader;
    d3d12_shader_cache_counts(&pipe_dev, &before);
    cache_log_begin();
    unused_before = d3d12_fake_rt_cache_unused_count(&rt);
    h_pso[6] = pipe_create_gfx_pso(h_rs, h_vs, h_none, h_ps_lin, h_blend, h_ds,
                                   h_raster, 1, pso_mem[6]);
    d3d12_shader_cache_counts(&pipe_dev, &after);
-   pipe_backend.gfx_shader_pair_interface =
-      d3d12_device_backend_panvk.gfx_shader_pair_interface;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_pair_interface =
+      d3d12_device_backend_panvk.shader->gfx_shader_pair_interface;
+   pipe_backend.shader = &pipe_shader;
    snprintf(what, sizeof(what),
             "pairing %s: the pair without an interface entry reports %d unused "
             "values",
@@ -2687,7 +2705,9 @@ case_pipeline_gfx_summary_unavailable(bool use_0118)
 
    /* 重编之后再存时运行时对已有的键回 ALREADY_EXISTS（真实运行时的行为）。 */
    d3d12_fake_rt_set_cache_store_hr(&rt, DXGI_ERROR_ALREADY_EXISTS);
-   pipe_backend.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
 
    CHECK(d3d12_pipeline_gfx_get_cache_key(pso_mem[0], D3D12_GFX_SHADER_VERTEX,
                                           &vs_key) &&
@@ -2794,8 +2814,10 @@ case_pipeline_gfx_summary_unavailable(bool use_0118)
          "its vertex stage");
 
    /* 换回真后端的一项：同一对条目仍然换用，命中照计。 */
-   pipe_backend.gfx_shader_cache_info =
-      d3d12_device_backend_panvk.gfx_shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_cache_info =
+      d3d12_device_backend_panvk.shader->gfx_shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
    d3d12_fake_rt_set_cache_store_hr(&rt, S_OK);
    d3d12_shader_cache_counts(&pipe_dev, &before);
    unused_before = d3d12_fake_rt_cache_unused_count(&rt);
@@ -3018,13 +3040,17 @@ case_pipeline_compute_summary_unavailable(bool use_0118)
          "stores one entry");
 
    d3d12_fake_rt_set_cache_store_hr(&rt, DXGI_ERROR_ALREADY_EXISTS);
-   pipe_backend.shader_cache_info = pipe_failing_shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.shader_cache_info = pipe_failing_shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
    d3d12_shader_cache_counts(&pipe_dev, &before);
    cache_log_begin();
    unused_before = d3d12_fake_rt_cache_unused_count(&rt);
    h_pso2 = pipe_create_compute_pso(h_rs, h_shader, pso2_mem);
    d3d12_shader_cache_counts(&pipe_dev, &after);
-   pipe_backend.shader_cache_info = d3d12_device_backend_panvk.shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.shader_cache_info = d3d12_device_backend_panvk.shader->shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
    d3d12_fake_rt_set_cache_store_hr(&rt, S_OK);
    printf("  info compute summary unavailable %s: unused-value calls +%d\n",
           tag, d3d12_fake_rt_cache_unused_count(&rt) - unused_before);
@@ -3599,6 +3625,193 @@ case_pipeline_cache_disabled(void)
    cache_log_discard();
 }
 
+/* 组 10 的记录型 sink：数三个回调各被调了几次，记 assembly 收到空的次数与文本的
+ * 总字节数。 */
+struct bridge_comment_record {
+   unsigned stages;
+   unsigned stats;
+   unsigned assemblies;
+   unsigned assembly_null;
+   size_t assembly_bytes;
+};
+
+static void
+bridge_comment_stage(void *context, const char *name, uint64_t hash)
+{
+   (void)name;
+   (void)hash;
+   ((struct bridge_comment_record *)context)->stages++;
+}
+
+static void
+bridge_comment_stat(void *context, const char *name, const char *value)
+{
+   (void)name;
+   (void)value;
+   ((struct bridge_comment_record *)context)->stats++;
+}
+
+static void
+bridge_comment_assembly(void *context, const char *text)
+{
+   struct bridge_comment_record *rec = context;
+
+   rec->assemblies++;
+   if (text == NULL)
+      rec->assembly_null++;
+   else
+      rec->assembly_bytes += strlen(text);
+}
+
+/* 经后端表编一份 cs_root_constants（根常量 4 个加根 UAV u0，二进制非空），再经
+ * pipeline_describe 取回这一段的统计与反汇编，交回记录。快照由调用方先置好。 */
+static bool
+bridge_compile_describe(const struct d3d12_root_signature *rs,
+                        struct bridge_comment_record *rec)
+{
+   const struct d3d12_dxil_corpus_entry *e =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_ROOT_CONSTANTS];
+   struct d3d12_root_signature_layout layout;
+   struct d3d12_dxil_program prog;
+   struct d3d12_shader_dxil_output out;
+   struct d3d12_device_shader_info info;
+   struct d3d12_shader_comment_stage stage;
+   struct d3d12_shader_comment_pipeline pipeline;
+   struct d3d12_shader_comment_sink sink;
+   void *shader = NULL;
+   const char *reason;
+   HRESULT hr;
+
+   memset(rec, 0, sizeof(*rec));
+   memset(&out, 0, sizeof(out));
+   memset(&info, 0, sizeof(info));
+   memset(&layout, 0, sizeof(layout));
+   d3d12_root_signature_get_layout(rs, &layout);
+   reason = d3d12_dxil_program_read(e->code, e->size, D3D12_DXIL_SHADER_COMPUTE,
+                                    pipe_zero_hash, &prog);
+   if (reason == NULL)
+      reason = d3d12_shader_dxil_translate(&prog, rs, &out);
+   CHECK(reason == NULL && out.spirv != NULL,
+         "cs_root_constants translated to SPIR-V for the bridge case");
+   if (reason != NULL || out.spirv == NULL) {
+      d3d12_shader_dxil_output_free(&out);
+      return false;
+   }
+   hr = pipe_backend.shader->shader_compile(&pipe_dev, out.spirv, out.spirv_size,
+                                    "main", layout.push_constant_dwords * 4u,
+                                    &shader, &info);
+   d3d12_shader_dxil_output_free(&out);
+   CHECK(hr == S_OK && shader != NULL && info.binary_size > 0,
+         "the bridge compiles cs_root_constants to a non-empty Mali binary");
+   if (hr != S_OK || shader == NULL)
+      return false;
+
+   stage.name = "compute";
+   stage.hash = 0x0123456789abcdefull;
+   stage.shader = shader;
+   pipeline.stage_count = 1;
+   pipeline.stages = &stage;
+   sink.context = rec;
+   sink.stage = bridge_comment_stage;
+   sink.stat = bridge_comment_stat;
+   sink.assembly = bridge_comment_assembly;
+   hr = pipe_backend.shader->pipeline_describe(&pipe_dev, &pipeline, &sink);
+   CHECK(hr == S_OK && rec->stages == 1 && rec->assemblies == 1 &&
+            rec->stats > 0,
+         "the bridge describes the stage: one stage line, statistics and one "
+         "assembly callback");
+   pipe_backend.shader->shader_destroy(&pipe_dev, shader);
+   return hr == S_OK;
+}
+
+/* 组 10：反汇编开关经桥传参，以及桥对段数的核对。 */
+static void
+case_bridge_capture_ir(void)
+{
+   static unsigned char rsig_mem[8192];
+   D3D12DDI_ROOT_PARAMETER_0013 params[2];
+   D3D12DDI_HROOTSIGNATURE h_rs;
+   const struct d3d12_root_signature *rs;
+   struct bridge_comment_record rec;
+   struct d3d12_shader_comment_stage stages[D3D12_SHADER_COMMENT_STAGES + 1u];
+   struct d3d12_shader_comment_pipeline pipeline;
+   struct d3d12_shader_comment_sink sink;
+   unsigned i;
+   HRESULT hr;
+
+   printf("  -- case: the bridge hands the disassembly snapshot to PanVK as "
+          "capture_ir\n");
+   cache_log_begin();
+   d3d12_fake_rt_cache_clear(&rt);
+   pipe_compute_compiles = 0;
+   pipe_gfx_compiles = 0;
+   pipe_error_count = 0;
+
+   CHECK(pipe_device_build(false),
+         "pipeline device built on the real backend for the capture_ir case");
+   memset(params, 0, sizeof(params));
+   params[0].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+   params[0].ShaderVisibility = D3D12DDI_SHADER_VISIBILITY_ALL;
+   params[0].Constants.ShaderRegister = 0;
+   params[0].Constants.RegisterSpace = 0;
+   params[0].Constants.Num32BitValues = 4;
+   params[1].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_UAV;
+   params[1].ShaderVisibility = D3D12DDI_SHADER_VISIBILITY_ALL;
+   params[1].Descriptor.ShaderRegister = 0;
+   params[1].Descriptor.RegisterSpace = 0;
+   params[1].Descriptor.Flags = D3D12DDI_ROOT_DESCRIPTOR_FLAG_0013_NONE;
+   h_rs = pipe_create_root_signature(rsig_mem, params, 2);
+   rs = (const struct d3d12_root_signature *)h_rs.pDrvPrivate;
+
+   /* 快照为真：桥给 PanVK 的 capture_ir 为真，取回时带反汇编。 */
+   d3d12_shader_comment_set_asm_capture(true);
+   if (bridge_compile_describe(rs, &rec)) {
+      CHECK(rec.assembly_null == 0 && rec.assembly_bytes > 0,
+            "with the snapshot set the described stage carries disassembly "
+            "text");
+   }
+   printf("  info capture_ir on: %u statistics, %u assembly bytes\n", rec.stats,
+          (unsigned)rec.assembly_bytes);
+
+   /* 快照置回假：再编一次，取回时 assembly 收到空。 */
+   d3d12_shader_comment_set_asm_capture(false);
+   if (bridge_compile_describe(rs, &rec)) {
+      CHECK(rec.assembly_null == 1 && rec.assembly_bytes == 0,
+            "with the snapshot cleared the described stage has no "
+            "disassembly");
+   }
+   CHECK(pipe_compute_compiles == 2,
+         "both compiles went through the backend table");
+
+   /* 段数超过 D3D12_SHADER_COMMENT_STAGES：桥在换算之前拒绝，不调 PanVK、不调
+    * sink。段表里的着色器对象只占位，桥不会读到它们。 */
+   memset(&rec, 0, sizeof(rec));
+   for (i = 0; i < D3D12_SHADER_COMMENT_STAGES + 1u; i++) {
+      stages[i].name = "compute";
+      stages[i].hash = i;
+      stages[i].shader = cache_shader;
+   }
+   pipeline.stage_count = D3D12_SHADER_COMMENT_STAGES + 1u;
+   pipeline.stages = stages;
+   sink.context = &rec;
+   sink.stage = bridge_comment_stage;
+   sink.stat = bridge_comment_stat;
+   sink.assembly = bridge_comment_assembly;
+   hr = d3d12_device_backend_panvk.shader->pipeline_describe(&pipe_dev, &pipeline,
+                                                     &sink);
+   CHECK(hr == E_FAIL && rec.stages == 0 && rec.stats == 0 &&
+            rec.assemblies == 0,
+         "a stage table longer than D3D12_SHADER_COMMENT_STAGES is rejected "
+         "with E_FAIL before PanVK is called");
+   CHECK(cache_log_times("stage table holds at most 5") == 1,
+         "the bridge writes one reason line for the over-long stage table");
+
+   d3d12_shader_comment_set_asm_capture(false);
+   d3d12_root_signature_destroy(pipe_device_handle(), h_rs);
+   pipe_device_teardown();
+   cache_log_discard();
+}
+
 
 /* ---- 后台排队存入着色器缓存用例（覆盖回退开关、5 种回调行为、禁用模式与
  *      64 管线并发重复 20 遍）----------------------------------------------- */
@@ -3639,8 +3852,10 @@ pipe_device_build_bgp(bool cache_enabled)
    pipe_dev.um_callbacks = rt.um_cbs;
    pipe_dev.um_callbacks.pfnSetErrorCb = pipe_set_error_cb;
    pipe_backend = d3d12_device_backend_panvk;
-   pipe_backend.shader_compile = pipe_counted_shader_compile;
-   pipe_backend.gfx_shader_compile = pipe_counted_gfx_shader_compile;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.shader_compile = pipe_counted_shader_compile;
+   pipe_shader.gfx_shader_compile = pipe_counted_gfx_shader_compile;
+   pipe_backend.shader = &pipe_shader;
    pipe_dev.backend = &pipe_backend;
    pipe_dev.logical_device = cache_ldev;
    pipe_dev.shader_cache_enabled = cache_enabled;
@@ -4566,6 +4781,7 @@ main(void)
    case_pipeline_gfx_wireframe();
    case_pipeline_gfx_binary_neutral();
    case_pipeline_cache_disabled();
+   case_bridge_capture_ir();
 
    d3d12_shader_cache_finish(&pipe_dev);
    case_bgp_store_switch_baseline();

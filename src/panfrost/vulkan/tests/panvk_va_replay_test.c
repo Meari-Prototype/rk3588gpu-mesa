@@ -387,7 +387,8 @@ check_data_heap_backend_ops(void)
          "2.003 GiB did not trigger the first data window: addr 0x%" PRIx64
          " grown %u windows %u calls %u", src1, grown, data.windows, g.calls);
    CHECK(data.window_start[0] == DATA_AS_END &&
-            data.size == DATA_WIN_SIZE && data.peak == DATA_OPS_SRC1,
+            data.size == PANVK_AS_DATA_WINDOW_USABLE &&
+            data.peak == DATA_OPS_SRC1,
          "data window at 0x%" PRIx64 " size 0x%" PRIx64 " peak 0x%" PRIx64,
          data.window_start[0], data.size, data.peak);
    CHECK(src1 >= DATA_AS_END && src1 + DATA_OPS_SRC1 <= DATA_AS_END + DATA_WIN_SIZE,
@@ -431,7 +432,7 @@ check_data_heap_backend_ops(void)
    st.size = DATA_AS_HEAP;
    st.used = DATA_OPS_USED;
    panvk_va_stats_fill_data(&st, &data, &data_heap);
-   CHECK(st.data_windows == 1 && st.data_size == DATA_WIN_SIZE &&
+   CHECK(st.data_windows == 1 && st.data_size == PANVK_AS_DATA_WINDOW_USABLE &&
             st.data_used == DATA_OPS_SRC1 + DATA_OPS_DST &&
             st.data_largest_free ==
                util_vma_heap_get_max_free_continuous_size(&data_heap),
@@ -477,6 +478,103 @@ check_data_heap_backend_ops(void)
    util_vma_heap_finish(&data_heap);
 }
 
+/* 回放在首窗外按地址开数据窗（D12-MEM-GVA）：数据窗里的一段按地址预留，从数据堆
+ * 挪进预留池；之后按给定地址从预留池取，自选的数据堆分配不落进这一段；释放的分账
+ * 先判预留范围，再判数据窗，其余回首窗（panvk_va_free_app）。 */
+static void
+check_data_window_reserve(void)
+{
+   const uint64_t win = UINT64_C(0x300000000);
+   const uint64_t res_start = win + UINT64_C(0x40000000);
+   const uint64_t res_end = res_start + HEAP_BYTES;
+   struct replay_heap h;
+   struct util_vma_heap data_heap;
+   struct panvk_data_heap data = {0};
+   enum panvk_va_replay_class cls;
+   uint64_t free_pool, free_data, free_first, auto_va, first_va, data_va;
+
+   replay_heap_init(&h);
+   util_vma_heap_init(&data_heap, 0, 0);
+
+   /* 按地址开数据窗：整窗灌进数据堆（顶部隔开相邻窗的一段不灌） */
+   CHECK(panvk_data_va_add_window(&data_heap, &data, win, UINT64_C(0x100000000)),
+         "the data window at 0x%" PRIx64 " opens", win);
+   CHECK(!panvk_data_va_add_window(&data_heap, &data, win,
+                                   UINT64_C(0x100000000)),
+         "the same window cannot be added twice");
+   CHECK(data.windows == 1 && data.size == PANVK_AS_DATA_WINDOW_USABLE &&
+            data_heap.free_size == PANVK_AS_DATA_WINDOW_USABLE,
+         "one window of 0x%" PRIx64 " usable bytes", data.size);
+
+   /* 数据窗里的一段挪进预留池 */
+   CHECK(panvk_va_replay_reserve(&data_heap, &h.pool, &h.table, res_start,
+                                 res_end),
+         "the data-window range [0x%" PRIx64 ", 0x%" PRIx64 ") is reserved",
+         res_start, res_end);
+   CHECK(data_heap.free_size == PANVK_AS_DATA_WINDOW_USABLE - HEAP_BYTES &&
+            h.pool.free_size == HEAP_BYTES &&
+            data.size - data_heap.free_size == HEAP_BYTES,
+         "the reserved range left the data heap and counts as used there");
+
+   /* 按给定地址从预留池取成功 */
+   CHECK(panvk_va_replay_alloc_at(&h.main, &h.pool, &h.table, res_start,
+                                  HEAP_BYTES),
+         "allocation at the reserved data-window address comes from the pool");
+   CHECK(h.pool.free_size == 0, "the pool range is taken");
+
+   /* 自选的数据堆分配不落进这一段 */
+   auto_va = util_vma_heap_alloc(&data_heap, UINT64_C(0x80000000), PAGE_64K);
+   CHECK(auto_va != 0 &&
+            (auto_va + UINT64_C(0x80000000) <= res_start || auto_va >= res_end),
+         "an automatic data allocation 0x%" PRIx64 " avoids the reserved range",
+         auto_va);
+   data_va = auto_va;
+
+   /* 首窗里的一段（自选） */
+   first_va = util_vma_heap_alloc(&h.main, PAGE_64K, PAGE_64K);
+   CHECK(first_va >= HEAP_START, "first-window allocation");
+
+   free_pool = h.pool.free_size;
+   free_data = data_heap.free_size;
+   free_first = h.main.free_size;
+
+   /* 释放：预留池里的数据窗地址回预留池，不回数据堆 */
+   CHECK(panvk_va_free_app(&h.main, &h.pool, &h.table, &data_heap, &data,
+                           res_start, HEAP_BYTES, &cls) ==
+               PANVK_VA_SOURCE_POOL &&
+            cls == PANVK_VA_REPLAY_CLASS_POOL &&
+            h.pool.free_size == free_pool + HEAP_BYTES &&
+            data_heap.free_size == free_data,
+         "a reserved data-window range goes back to the pool, not the data "
+         "heap (pool free 0x%" PRIx64 ", data free 0x%" PRIx64 ")",
+         h.pool.free_size, data_heap.free_size);
+   /* 再按给定地址取一次仍成功 */
+   CHECK(panvk_va_replay_alloc_at(&h.main, &h.pool, &h.table, res_start,
+                                  HEAP_BYTES),
+         "the reserved range can be taken at its address again");
+   util_vma_heap_free(&h.pool, res_start, HEAP_BYTES);
+
+   /* 数据窗里不在预留范围的一段回数据堆 */
+   CHECK(panvk_va_free_app(&h.main, &h.pool, &h.table, &data_heap, &data,
+                           data_va, UINT64_C(0x80000000), &cls) ==
+               PANVK_VA_SOURCE_DATA &&
+            cls == PANVK_VA_REPLAY_CLASS_MAIN &&
+            data_heap.free_size == free_data + UINT64_C(0x80000000),
+         "a data-window range outside the reserved ranges goes back to the "
+         "data heap");
+
+   /* 首窗的一段回首窗 */
+   CHECK(panvk_va_free_app(&h.main, &h.pool, &h.table, &data_heap, &data,
+                           first_va, PAGE_64K, &cls) ==
+               PANVK_VA_SOURCE_FIRST &&
+            h.main.free_size == free_first + PAGE_64K,
+         "a first-window range goes back to the first-window heap");
+
+   util_vma_heap_finish(&data_heap);
+   util_vma_heap_finish(&h.main);
+   util_vma_heap_finish(&h.pool);
+}
+
 int
 main(void)
 {
@@ -486,6 +584,7 @@ main(void)
    check_two_ranges();
    check_probe_buffer_size();
    check_data_heap_backend_ops();
+   check_data_window_reserve();
 
    printf("panvk_va_replay_test: %s (%d checks failed)\n",
           failures == 0 ? "PASS" : "FAIL", failures);

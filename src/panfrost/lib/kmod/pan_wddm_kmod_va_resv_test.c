@@ -2200,6 +2200,222 @@ test_data_windows(void)
    }
 }
 
+#define LUID_DG  0x0000000100000107ull
+#define LUID_DH  0x0000000100000108ull
+#define LUID_DI  0x0000000100000109ull
+
+/* ---- 21g. 按给定起点开数据窗（pan_kmod_vm_add_va_window_at，D3D12 按 GPU 地址
+ * 回放）：空窗按地址开出、起点等于请求值；本池别的 VM 持有的窗（首窗或数据窗）
+ * 回 BUSY 且不向 VidMm 发起预留；池外占着的回 BUSY；不对齐、低于 4 GiB、超过
+ * 512 GiB 回 FAILED；单 VM 数据窗数组满与窗口表满回 EXHAUSTED 且不预留；VM 销毁
+ * 后这个窗可以再开。
+ * 21h. 多 VM 争窗：A 的数据窗与填充 VM 把表占满时 B 扩窗回 EXHAUSTED、B 的首窗
+ * 映射照旧；A 销毁后 B 再扩窗成功并复用空槽 ---- */
+static void
+test_data_window_at(void)
+{
+   struct proc p;
+   struct vkdev k2;
+   uint64_t sz = 0, ws = 0;
+
+   /* 21g */
+   vidmm_reset(&V0);
+   xp_fill(true);
+   memset(&p, 0, sizeof(p));
+   p.next_handle = 0x1000;
+   CHECK(vkdev_open(&p.k1, &V0, OWNER_VK, LUID_DG));
+   CHECK(p.k1.heap_start == WIN_HEAP(0) && p.k1.heap_end == WIN_END(0));
+   CHECK(vkdev_open(&k2, &V0, OWNER_VK2, LUID_DG));
+   CHECK(k2.heap_start == WIN_HEAP(1) && k2.heap_end == WIN_END(1));
+
+   /* 空窗：按地址开出，起点等于请求值；映射落在里面被接受 */
+   counters_reset(&V0);
+   sz = 0x5678;
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(5), &sz) == 0);
+   CHECK(sz == WIN_SIZE);
+   CHECK(V0.reserve_calls == 1 && V0.last_reserve_base == WIN(5) &&
+         V0.last_reserve_size == WIN_SIZE);
+   CHECK(vidmm_owner_at(&V0, WIN(5)) == -OWNER_VK);
+   CHECK(vk_map_va(&p, &p.k1, WIN(5) + 0x100000, 16, NULL) == 0);
+   CHECK(vidmm_owner_at(&V0, WIN(5) + 0x100000) == OWNER_VK);
+   /* 首窗的显式 VA 堆区间不变 */
+   {
+      uint64_t hs = WIN_HEAP(0), hsz = WIN_SIZE - WIN_BOTTOM;
+
+      pan_wddm_kmod_vm_explicit_va_range(p.k1.vm, &hs, &hsz);
+      CHECK(hs == WIN_HEAP(0) && hsz == WIN_SIZE - WIN_BOTTOM);
+   }
+
+   /* 本池别的 VM 持有的窗：B 的首窗、A 的数据窗、A 自己已开的窗都回 BUSY，
+    * 不向 VidMm 发起预留 */
+   counters_reset(&V0);
+   sz = 0x5678;
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(1), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(sz == 0);
+   CHECK(pan_kmod_vm_add_va_window_at(k2.vm, WIN(5), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(pan_kmod_vm_add_va_window_at(k2.vm, WIN(0), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(5), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(V0.reserve_calls == 0);
+
+   /* 池外（别的驱动或别的进程）占着：VidMm 回 0xC0000001，按 BUSY */
+   vidmm_add(&V0, WIN(7), WIN_END(7), KIND_RESV, OWNER_OTHER);
+   counters_reset(&V0);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(7), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(sz == 0 && V0.reserve_calls == 1 && V0.last_reserve_base == WIN(7));
+   CHECK(vidmm_owner_at(&V0, WIN(7)) == -OWNER_OTHER);
+
+   /* VidMm 回别的失败码：FAILED */
+   counters_reset(&V0);
+   V0.reserve_nt = NT_INVALID_PARAMETER;
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(8), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(sz == 0 && V0.reserve_calls == 1);
+   V0.reserve_nt = 0;
+
+   /* 不对齐、低于 4 GiB、整窗越过 512 GiB：FAILED，不预留 */
+   counters_reset(&V0);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(9) + 0x10000, &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, 0, &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, 0x80000000ull, &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN_LIMIT, &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, ~0ull - WIN_SIZE + 1, &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_FAILED);
+   CHECK(V0.reserve_calls == 0 && sz == 0);
+   /* 最后一个整窗 [508 GiB, 512 GiB) 可以开 */
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN_LIMIT - WIN_SIZE, &sz) ==
+         0);
+   CHECK(sz == WIN_SIZE && V0.last_reserve_base == WIN_LIMIT - WIN_SIZE);
+   /* 空参数：UNSUPPORTED */
+   CHECK(pan_kmod_vm_add_va_window_at(NULL, WIN(10), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(10), NULL) ==
+         PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED);
+
+   /* 单 VM 数据窗数组满（A 已有 2 个，再自动扩 14 个）：按地址再开回 EXHAUSTED，
+    * 不预留 */
+   for (unsigned i = 0; i < DATA_WIN_MAX - 2; i++)
+      CHECK(pan_kmod_vm_add_va_window(p.k1.vm, &ws, &sz) == 0);
+   counters_reset(&V0);
+   CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(100), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED);
+   CHECK(sz == 0 && V0.reserve_calls == 0);
+   CHECK(vk_map(&p, &p.k1, 0xfffff000, 1, NULL) == 0);
+
+   /* A 销毁：它的数据窗全部归还，B 可以按地址开 A 的那个窗 */
+   counters_reset(&V0);
+   vkdev_close(&p.k1);
+   p.k1.vm = NULL;
+   p.k1.dev = NULL;
+   CHECK(V0.free_calls == DATA_WIN_MAX && V0.free_rejects == 0);
+   CHECK(vidmm_owner_at(&V0, WIN(5)) == 0);
+   counters_reset(&V0);
+   CHECK(pan_kmod_vm_add_va_window_at(k2.vm, WIN(5), &sz) == 0);
+   CHECK(sz == WIN_SIZE && V0.reserve_calls == 1 &&
+         vidmm_owner_at(&V0, WIN(5)) == -OWNER_VK2);
+   /* A 的首窗留在池里给下一台设备复用：B 不能按地址拿走 */
+   counters_reset(&V0);
+   CHECK(pan_kmod_vm_add_va_window_at(k2.vm, WIN(0), &sz) ==
+         PAN_KMOD_VM_ADD_WINDOW_BUSY);
+   CHECK(V0.reserve_calls == 0);
+   counters_reset(&V0);
+   vkdev_close(&k2);
+   CHECK(V0.free_calls == 3 && V0.free_rejects == 0);   /* 两个首窗 + WIN(5) */
+   CHECK(vidmm_owner_at(&V0, WIN(0)) == 0 && vidmm_owner_at(&V0, WIN(1)) == 0 &&
+         vidmm_owner_at(&V0, WIN(5)) == 0);
+   proc_close(&p);
+
+   /* 窗口表满（照 21c 建满 64 窗）：按地址开回 EXHAUSTED，不预留 */
+   vidmm_reset(&V0);
+   xp_fill(true);
+   memset(&p, 0, sizeof(p));
+   p.next_handle = 0x1000;
+   CHECK(vkdev_open(&p.k1, &V0, OWNER_VK, LUID_DH));
+   {
+      struct pan_kmod_vm *vms[WIN_MAX - 1];
+
+      for (unsigned i = 0; i < ARRAY_SIZE(vms); i++)
+         vms[i] = pan_kmod_vm_create(p.k1.dev, 0, WIN(0), WIN_SIZE);
+      CHECK(V0.reserve_calls == WIN_MAX);
+      counters_reset(&V0);
+      sz = 0x5678;
+      CHECK(pan_kmod_vm_add_va_window_at(p.k1.vm, WIN(100), &sz) ==
+            PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED);
+      CHECK(sz == 0 && V0.reserve_calls == 0 && V0.free_calls == 0);
+      CHECK(vk_map(&p, &p.k1, 0xfffff000, 1, NULL) == 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(vms); i++) {
+         if (vms[i])
+            pan_kmod_vm_destroy(vms[i]);
+      }
+      proc_close(&p);
+      CHECK(vidmm_owner_at(&V0, WIN(0)) == 0);
+   }
+
+   /* 21h. 多 VM 争窗：A 的首窗 + B 的首窗 + A 的 16 个数据窗 + 46 个填充 VM 的首窗
+    * = 64 窗 */
+   vidmm_reset(&V0);
+   xp_fill(true);
+   memset(&p, 0, sizeof(p));
+   p.next_handle = 0x1000;
+   CHECK(vkdev_open(&p.k1, &V0, OWNER_VK, LUID_DI));
+   CHECK(vkdev_open(&k2, &V0, OWNER_VK2, LUID_DI));
+   {
+      struct pan_kmod_vm *fill[WIN_MAX - 2 - DATA_WIN_MAX];
+
+      for (unsigned i = 0; i < DATA_WIN_MAX; i++)
+         CHECK(pan_kmod_vm_add_va_window(p.k1.vm, &ws, &sz) == 0);
+      for (unsigned i = 0; i < ARRAY_SIZE(fill); i++) {
+         fill[i] = pan_kmod_vm_create(k2.dev, 0, WIN(0), WIN_SIZE);
+         CHECK(fill[i] != NULL);
+      }
+      /* B 扩窗：表满，回 EXHAUSTED，不向 VidMm 发起预留；B 的首窗映射照旧 */
+      counters_reset(&V0);
+      ws = 0x1234;
+      sz = 0x5678;
+      CHECK(pan_kmod_vm_add_va_window(k2.vm, &ws, &sz) ==
+            PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED);
+      CHECK(ws == 0 && sz == 0 && V0.reserve_calls == 0);
+      CHECK(vk_map(&p, &k2, 0xfffff000, 1, NULL) == 0);
+      CHECK(vidmm_owner_at(&V0, heap_va(&k2, 0xfffff000)) == OWNER_VK2);
+
+      /* A 销毁：16 个数据窗归还、槽位空出；B 再扩窗成功（复用空槽，表没有
+       * 变长：满表时不能追加） */
+      counters_reset(&V0);
+      vkdev_close(&p.k1);
+      p.k1.vm = NULL;
+      p.k1.dev = NULL;
+      CHECK(V0.free_calls == DATA_WIN_MAX);
+      counters_reset(&V0);
+      CHECK(pan_kmod_vm_add_va_window(k2.vm, &ws, &sz) == 0);
+      CHECK(sz == WIN_SIZE && ws >= WIN_BASE && V0.reserve_calls >= 1 &&
+            vidmm_owner_at(&V0, ws) == -OWNER_VK2);
+      /* 按地址开也复用空槽 */
+      counters_reset(&V0);
+      CHECK(pan_kmod_vm_add_va_window_at(k2.vm, WIN(120), &sz) == 0);
+      CHECK(sz == WIN_SIZE && V0.reserve_calls == 1);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(fill); i++) {
+         if (fill[i])
+            pan_kmod_vm_destroy(fill[i]);
+      }
+   }
+   vkdev_close(&k2);
+   proc_close(&p);
+   for (unsigned i = 0; i < 20; i++)
+      CHECK(vidmm_owner_at(&V0, WIN(i)) == 0);
+   CHECK(vidmm_owner_at(&V0, WIN(120)) == 0);
+   vidmm_reset(&V0);
+   xp_fill(true);
+}
+
 int
 main(void)
 {
@@ -2860,6 +3076,7 @@ main(void)
 
    /* ---- 21. 同一 VM 按需增配独立数据窗 ---- */
    test_data_windows();
+   test_data_window_at();
 
    printf("pan_wddm_kmod_va_resv_test: %s (%d checks failed)\n",
           fails ? "FAIL" : "PASS", fails);

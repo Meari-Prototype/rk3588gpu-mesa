@@ -104,6 +104,7 @@
 #include <string.h>
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_rt.h"
@@ -583,6 +584,7 @@ destroy_so_query_heap(void)
  * 数，不存推常量的字节；本文件的用例要核对汇集派发按堆取的字段数。捕获期间
  * 设备的后端表换成这一张，结束后换回。 */
 static struct d3d12_device_backend capture_backend;
+static struct d3d12_cmd_backend capture_cmd;
 static HRESULT (*capture_push_orig)(struct d3d12_device *, void *, uint32_t,
                                     const uint32_t *, uint32_t);
 static const struct d3d12_device_backend *capture_backend_saved;
@@ -606,8 +608,10 @@ capture_start(void)
    if (capture_backend_saved == NULL)
       return;
    capture_backend = *capture_backend_saved;
-   capture_push_orig = capture_backend.cmd_push_root;
-   capture_backend.cmd_push_root = capture_cmd_push_root;
+   capture_push_orig = capture_backend.cmd->cmd_push_root;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_push_root = capture_cmd_push_root;
+   capture_backend.cmd = &capture_cmd;
    dev_mem.backend = &capture_backend;
    capture_push_count = 0u;
 }
@@ -921,7 +925,7 @@ draw_once(void)
 {
    CHECK(pass_open() == true);
    CHECK(dev_mem.backend != NULL &&
-         dev_mem.backend->cmd_draw(&dev_mem, acquired_cmdbuf(), 3, 1, 0, 0) ==
+         dev_mem.backend->cmd->cmd_draw(&dev_mem, acquired_cmdbuf(), 3, 1, 0, 0) ==
             S_OK);
 }
 

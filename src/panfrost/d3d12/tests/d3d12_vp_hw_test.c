@@ -18,6 +18,9 @@
  *      （队列 0xA0 点 7）：在交任何工作之前，伴随队列的上下文上 GPU 等它一次，排在
  *      第一次主线提交与段起点信号之前；同一版记录再提交一批时不再等；GPU 等待回
  *      E_FAIL 时这一批不提交，设备按移除报告。
+ *   7. IEP2 执行段（编排在 vcore 的 vcore_iep2_runner）：写表与共用向量
+ *      vcore_iep2_vectors.h 逐条相同、复用、反馈、失败只作废复用状态、用户序号按
+ *      队列分配（两个处理器共用上下文不重号、会话重置不回到 1）、接力失败也记围栏。
  * 文档：VID-D12V
  */
 
@@ -37,6 +40,7 @@ typedef LONG NTSTATUS;
 #include "rockchip/vcore/vcore_c.h"
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_ddi_areas.h"
@@ -63,6 +67,7 @@ typedef LONG NTSTATUS;
 #include "rockchip/iep2/iep2_session.h"
 #include "rockchip/iep2/iep2_wtab.h"
 #include "rockchip/vcore/vcore_rga3_route.h"
+#include "rockchip/vcore/vcore_iep2_vectors.h"
 #include "panfrost/lib/kmod/pan_wddm_kmod_video.h"
 #include "util/u_atomic.h"
 
@@ -805,6 +810,7 @@ static uint32_t g_trace_count;
 static uint64_t g_override_job_fence;
 static uint32_t g_fake_cmdbuf_seq;
 static struct d3d12_device_backend g_wrap_backend;
+static struct d3d12_cmd_backend g_wrap_cmd;
 static struct d3d12_video_backend g_wrap_video_backend;
 
 static D3D12DDI_COMMAND_LIST_FUNCS_3D_0108 seg_cl_table;
@@ -849,7 +855,7 @@ static HRESULT
 wrap_cmdbuf_acquire(struct d3d12_device *dev, void *pool, void *reuse,
                     void **out_cmdbuf)
 {
-   HRESULT hr = d3d12_fake_backend_table()->cmdbuf_acquire(dev, pool, reuse,
+   HRESULT hr = d3d12_fake_backend_table()->cmd->cmdbuf_acquire(dev, pool, reuse,
                                                            out_cmdbuf);
 
    if (SUCCEEDED(hr) && reuse == NULL && out_cmdbuf != NULL)
@@ -895,6 +901,10 @@ wrap_group_gpu_signal(void *group, enum d3d12_video_role role,
       group, role, which_fence, value);
 }
 
+/* IEP2 接力失败的注入：只在等 HW_IEP2 作业栅栏（d3d12_video_exec_join 的那一次）时
+ * 回这个失败码，别的等待（段起点等）照常转给假后端。iep2_exec_setup_device 清零。 */
+static HRESULT g_iep2_join_inject_hr;
+
 static HRESULT
 wrap_group_gpu_wait(void *group, enum d3d12_video_role role,
                     enum d3d12_video_fence_select which_fence, uint64_t value)
@@ -907,6 +917,9 @@ wrap_group_gpu_wait(void *group, enum d3d12_video_role role,
       e->fence = which_fence;
       e->value = value;
    }
+   if (which_fence == D3D12_VIDEO_FENCE_JOB_HW_IEP2 &&
+       FAILED(g_iep2_join_inject_hr))
+      return g_iep2_join_inject_hr;
    return d3d12_fake_backend_table()->video->group_gpu_wait(group, role,
                                                             which_fence, value);
 }
@@ -1002,7 +1015,9 @@ seg_setup_device(int has_rga3, int has_iep2, int vp_hw_present,
       g_wrap_video_backend.group_gpu_wait = wrap_group_gpu_wait;
       g_wrap_video_backend.group_submit = wrap_group_submit;
       g_wrap_video_backend.group_gpu_wait_queue = wrap_group_gpu_wait_queue;
-      g_wrap_backend.cmdbuf_acquire = wrap_cmdbuf_acquire;
+      g_wrap_cmd = *g_wrap_backend.cmd;
+      g_wrap_cmd.cmdbuf_acquire = wrap_cmdbuf_acquire;
+      g_wrap_backend.cmd = &g_wrap_cmd;
       g_wrap_backend.queue_submit = wrap_queue_submit;
       g_wrap_backend.video = &g_wrap_video_backend;
       dev_mem.backend = &g_wrap_backend;
@@ -3118,6 +3133,7 @@ static uint32_t g_iep2_group_submit_calls;
 static uint32_t g_iep2_last_priv_bytes;
 static RKG_VID_SUB_ENC_PRIV g_iep2_last_priv;
 static HRESULT g_iep2_submit_inject_hr;
+static uint64_t g_iep2_last_submit_fence;
 static int g_iep2_omit_context;
 
 #define IEP2_FAKE_RT_CTX_HANDLE ((HANDLE)(uintptr_t)0x55AA1001ull)
@@ -3402,7 +3418,7 @@ iep2_wrap_update_buffer(struct d3d12_device *dev, void *cmdbuf, void *buffer,
       u->size = size;
       memcpy(u->data, data, (size_t)size);
    }
-   return d3d12_fake_backend_table()->cmd_update_buffer(dev, cmdbuf, buffer,
+   return d3d12_fake_backend_table()->cmd->cmd_update_buffer(dev, cmdbuf, buffer,
                                                         offset, size, data);
 }
 
@@ -3453,6 +3469,7 @@ iep2_wrap_group_submit(void *group, enum d3d12_video_role role,
    }
    hr = wrap_group_submit(group, role, table, table_bytes, frame, tag, fp);
    if (SUCCEEDED(hr) && role == D3D12_VIDEO_ROLE_HW_IEP2) {
+      g_iep2_last_submit_fence = *fp;
       hw_wrap_group_gpu_signal(group, role, D3D12_VIDEO_FENCE_JOB_HW_IEP2,
                                *fp);
    }
@@ -3491,6 +3508,8 @@ iep2_exec_setup_device(int with_kmod)
    g_iep2_last_priv_bytes = 0u;
    memset(&g_iep2_last_priv, 0, sizeof(g_iep2_last_priv));
    g_iep2_submit_inject_hr = S_OK;
+   g_iep2_last_submit_fence = 0u;
+   g_iep2_join_inject_hr = S_OK;
    g_iep2_omit_context = 0;
    g_iep2_esc_calls = 0u;
    g_iep2_esc_last_seq = 0u;
@@ -3503,7 +3522,9 @@ iep2_exec_setup_device(int with_kmod)
 
    iep2_setup_device(0, 1);
    d3d12_vp_hw_iep2_register();
-   g_wrap_backend.cmd_update_buffer = iep2_wrap_update_buffer;
+   g_wrap_cmd = *g_wrap_backend.cmd;
+   g_wrap_cmd.cmd_update_buffer = iep2_wrap_update_buffer;
+   g_wrap_backend.cmd = &g_wrap_cmd;
    g_wrap_video_backend.map32 = iep2_wrap_map32;
    g_wrap_video_backend.group_info = iep2_wrap_group_info;
    g_wrap_video_backend.group_submit = iep2_wrap_group_submit;
@@ -3859,44 +3880,10 @@ case_iep2_exec_same_list_twice_runs_twice(void)
 static void
 case_iep2_exec_two_fields_run_and_reuse_ref(void)
 {
-   /* 720x480 I5O2 TFF 写表的期望（跳过内核自管的 0x008 共 60 条；
-    * 仅目的行距 768 与目的色度偏移 0x60000 随会话 NV12 实距调整并逐条核对）。 */
-   static const struct {
-      uint32_t reg;
-      uint32_t val;
-   } ref_2a[] = {
-      { 0x004u, 0x00010303u }, { 0x038u, 0x01DF02CFu },
-      { 0x030u, 0x00C000C0u }, { 0x034u, 0x000000C0u },
-      { 0x040u, 0x0002FF01u },
-      { 0x060u, 0x01000000u }, { 0x06Cu, 0x01060000u },
-      { 0x070u, 0x00000000u }, { 0x064u, 0x01100000u },
-      { 0x074u, 0x01160000u }, { 0x078u, 0x00000000u },
-      { 0x068u, 0x01200000u }, { 0x07Cu, 0x01260000u },
-      { 0x080u, 0x00000000u }, { 0x084u, 0x02000000u },
-      { 0x088u, 0x02200000u }, { 0x0C0u, 0x02000000u },
-      { 0x0C4u, 0x02200000u }, { 0x08Cu, 0x02210000u },
-      { 0x0B0u, 0x03000000u }, { 0x0B8u, 0x03060000u },
-      { 0x0B4u, 0x03100000u }, { 0x0BCu, 0x03160000u },
-      { 0x0E0u, 0x00000164u }, { 0x0E4u, 0x3C3C001Eu },
-      { 0x0F0u, 0x00000000u }, { 0x0F4u, 0x00000000u },
-      { 0x0F8u, 0x00000000u }, { 0x0FCu, 0x00020092u },
-      { 0x120u, 0x001444A5u }, { 0x124u, 0x00001B24u },
-      { 0x130u, 0x0000000Cu }, { 0x134u, 0x00000001u },
-      { 0x100u, 0x00000000u }, { 0x104u, 0x00000000u },
-      { 0x108u, 0x00000000u }, { 0x10Cu, 0x00000000u },
-      { 0x110u, 0x00000000u }, { 0x114u, 0x00000000u },
-      { 0x118u, 0x00000000u }, { 0x11Cu, 0x00000000u },
-      { 0x140u, 0x00000000u }, { 0x144u, 0x00000000u },
-      { 0x148u, 0x00000000u }, { 0x14Cu, 0x00000000u },
-      { 0x150u, 0x01010000u }, { 0x154u, 0x06050302u },
-      { 0x158u, 0x0F0D0A08u }, { 0x15Cu, 0x1C191512u },
-      { 0x160u, 0x2B282420u }, { 0x164u, 0x3634312Eu },
-      { 0x168u, 0x3D3C3A38u }, { 0x16Cu, 0x40403F3Eu },
-      { 0x170u, 0x40404040u }, { 0x174u, 0x40404040u },
-      { 0x178u, 0x40404040u }, { 0x17Cu, 0x40404040u },
-      { 0x128u, 0x00000000u }, { 0x12Cu, 0x00000000u },
-      { 0x138u, 0x001004FFu },
-   };
+   /* 720x480 I5O2 TFF 写表的期望取共用向量 vcore_iep2_vectors.h（与 vcore 与 D3D11 的
+    * 单测同一份）；三帧、两帧输出与三块缓冲的地址由下面的映射规则设定，取值与向量
+    * 相同。 */
+   const struct vcore_iep2_vec_entry *ref = vcore_iep2_vec_wtab_720x480_tff;
    void *proc_mem = NULL;
    struct d3d12_video_processor *proc;
    struct rga3_test_surf cur_s, past_s, fut_s, out_s;
@@ -3952,6 +3939,30 @@ case_iep2_exec_two_fields_run_and_reuse_ref(void)
    iep2_map_rule_set(past_s.alloc, S_OK, 0x01200000ull);
    iep2_map_session_addrs(proc, 0u);
 
+   /* 共用向量的入参与本用例的设定相同：三帧亮度按映射规则，色度偏移 0x60000；两帧
+    * 输出与三块缓冲按 iep2_map_session_addrs；会话 NV12 的行距 768。 */
+   CHECK(VCORE_IEP2_VEC_WIDTH == 720u && VCORE_IEP2_VEC_HEIGHT == 480u);
+   CHECK(VCORE_IEP2_VEC_FIELD_ORDER == IEP2_FIELD_TFF);
+   CHECK(VCORE_IEP2_VEC_CUR_Y == 0x01000000u &&
+         VCORE_IEP2_VEC_CUR_UV == 0x01000000u + 0x60000u);
+   CHECK(VCORE_IEP2_VEC_NXT_Y == 0x01100000u &&
+         VCORE_IEP2_VEC_NXT_UV == 0x01100000u + 0x60000u);
+   CHECK(VCORE_IEP2_VEC_PRE_Y == 0x01200000u &&
+         VCORE_IEP2_VEC_PRE_UV == 0x01200000u + 0x60000u);
+   CHECK(VCORE_IEP2_VEC_MD == 0x02000000u && VCORE_IEP2_VEC_MV == 0x02200000u &&
+         VCORE_IEP2_VEC_ROI == 0x02210000u);
+   CHECK(VCORE_IEP2_VEC_TOP_Y == 0x03000000u &&
+         VCORE_IEP2_VEC_BOT_Y == 0x03100000u);
+   CHECK(VCORE_IEP2_VEC_WTAB_COUNT == IEP2_WTAB_ENTRIES);
+   CHECK(sizeof(vcore_iep2_vec_wtab_720x480_tff) /
+            sizeof(vcore_iep2_vec_wtab_720x480_tff[0]) ==
+         IEP2_WTAB_ENTRIES);
+   {
+      const struct iep2_session *is =
+         d3d12_vp_iep2_session_iep2(proc->iep2_sessions[0]);
+      CHECK(is != NULL && is->dst_stride == VCORE_IEP2_VEC_DST_STRIDE);
+   }
+
    memset(&hQueue, 0, sizeof(hQueue));
    hQueue.pDrvPrivate = queue_mem;
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o0.hList);
@@ -3965,8 +3976,8 @@ case_iep2_exec_two_fields_run_and_reuse_ref(void)
    CHECK(g_iep2_last_priv.Table.Count == IEP2_WTAB_ENTRIES);
    CHECK(g_iep2_last_priv.UserSeq == 1ull);
    for (i = 0u; i < IEP2_WTAB_ENTRIES; ++i) {
-      CHECK(g_iep2_last_priv.Table.Entry[i].Reg == ref_2a[i].reg);
-      CHECK(g_iep2_last_priv.Table.Entry[i].Value == ref_2a[i].val);
+      CHECK(g_iep2_last_priv.Table.Entry[i].Reg == ref[i].reg);
+      CHECK(g_iep2_last_priv.Table.Entry[i].Value == ref[i].val);
    }
 
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o1.hList);
@@ -4160,11 +4171,9 @@ case_iep2_exec_discontinuity_resets_gmv(void)
 
    /* 设 MvHist 表，第 2 帧通过 0xE0C 反馈填入 0x128/0x12C。 */
    g_iep2_esc_return_valid = 1;
-   g_iep2_esc_mv_hist[11] = 0x00FD0000u;
-   g_iep2_esc_mv_hist[13] = 0x00000190u;
-   g_iep2_esc_mv_hist[14] = 0x00FC1388u;
-   g_iep2_esc_mv_hist[15] = 0x03840000u;
-   g_iep2_esc_mv_hist[17] = 0x001E0000u;
+   _Static_assert(VCORE_IEP2_VEC_HIST_WORDS == RKGPU_VIEP_MV_COUNT,
+                  "vector histogram must be RKGPU_VIEP_MV_COUNT words");
+   memcpy(g_iep2_esc_mv_hist, vcore_iep2_vec_hist, sizeof(g_iep2_esc_mv_hist));
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o2.hList);
    CHECK(g_iep2_esc_calls == 2u);
    CHECK(g_iep2_esc_last_seq == 2ull);
@@ -4172,16 +4181,19 @@ case_iep2_exec_discontinuity_resets_gmv(void)
    CHECK(g_iep2_group_submit_calls == 3u);
    for (i = 0u; i < IEP2_WTAB_ENTRIES; ++i) {
       if (g_iep2_last_priv.Table.Entry[i].Reg == 0x128u)
-         CHECK(g_iep2_last_priv.Table.Entry[i].Value == 0x00EDF90Du);
+         CHECK(g_iep2_last_priv.Table.Entry[i].Value ==
+               VCORE_IEP2_VEC_HIST_MV_TRU0);
       if (g_iep2_last_priv.Table.Entry[i].Reg == 0x12Cu)
-         CHECK(g_iep2_last_priv.Table.Entry[i].Value == 0x00000000u);
+         CHECK(g_iep2_last_priv.Table.Entry[i].Value ==
+               VCORE_IEP2_VEC_HIST_MV_TRU1);
    }
 
    /* 第 3 帧：带 FRAME_DISCONTINUITY，写表真运动矢量表回全 0。 */
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o3.hList);
    CHECK(g_iep2_group_submit_calls == 4u);
    CHECK(g_iep2_esc_calls == 2u);
-   CHECK(g_iep2_last_priv.UserSeq == 1ull);
+   /* 用户序号按队列递增，重置会话不回到 1，避免取到复位前同号作业的旧结果。 */
+   CHECK(g_iep2_last_priv.UserSeq == 4ull);
    for (i = 0u; i < IEP2_WTAB_ENTRIES; ++i) {
       if (g_iep2_last_priv.Table.Entry[i].Reg == 0x128u ||
           g_iep2_last_priv.Table.Entry[i].Reg == 0x12Cu)
@@ -4265,7 +4277,7 @@ case_iep2_exec_no_context_fallback(void)
    iep2_exec_teardown_device();
 }
 
-/* 自定义去隔行用例 7：S1 映射失败与 group_submit 回 E_FAIL 时提交后备、重置会话且仅写一次原因，
+/* 自定义去隔行用例 7：S1 映射失败与 group_submit 回 E_FAIL 时提交后备、作废复用状态且仅写一次原因，
  * 下一场 OutputIndex 1 仍按 RUN 提交；设备丢失时上报移除。 */
 static void
 case_iep2_exec_submit_fail_resets_and_logs_once(void)
@@ -4328,8 +4340,17 @@ case_iep2_exec_submit_fail_resets_and_logs_once(void)
    d3d12_vp_hw_queue_totals(q, &totals);
    CHECK(totals.fallback == 4u);
    CHECK(totals.iep2_runs == 0u);
+   /* 失败只作废复用状态、不整份重置会话：两次提交失败的作业序号保留（整份重置会回到
+    * next_seq == 1），复用状态停在作废位（输出帧号 1、三帧地址为 0）。 */
+   {
+      const struct iep2_session *is =
+         d3d12_vp_iep2_session_iep2(proc->iep2_sessions[0]);
+      CHECK(is != NULL && is->next_seq == 3u && is->last_seq == 2u);
+      CHECK(is != NULL && is->last_output_index == 1u && is->last_cur_y == 0u &&
+            is->last_nxt_y == 0u && is->last_pre_y == 0u);
+   }
 
-   /* 会话已被重置，恢复提交后 OutputIndex 1 仍走 RUN 而非误复用。 */
+   /* 复用状态已被作废，恢复提交后 OutputIndex 1 仍走 RUN 而非误复用。 */
    g_iep2_submit_inject_hr = S_OK;
    g_iep2_group_submit_calls = 0u;
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o1.hList);
@@ -4344,6 +4365,177 @@ case_iep2_exec_submit_fail_resets_and_logs_once(void)
    seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o0.hList);
    CHECK(last_error_cb() == D3DDDIERR_DEVICEREMOVED ||
          d3d12_device_is_removed(&dev_mem) != 0);
+
+   vp_objs_end(&o1);
+   vp_objs_end(&o0);
+   rga3_surf_destroy(&out_s);
+   rga3_surf_destroy(&past_s);
+   rga3_surf_destroy(&fut_s);
+   rga3_surf_destroy(&cur_s);
+   rga3_destroy_proc(proc_mem);
+   destroy_queue(queue_mem);
+   iep2_exec_teardown_device();
+}
+
+/* 自定义去隔行用例 8：同一处理队列上的两个处理器（各一路）共用队列组的 HW_IEP2
+ * 上下文。用户序号按队列分配：第一轮两处理器依次是 1、2；第二轮（帧号 0 不复用，
+ * 必走运行）各按自己上一作业的用户序号发 0xE0C（1、2），新的用户序号依次是 3、4。
+ * 旧实现取会话的作业序号，第一轮是 1、1，第二轮两次 0xE0C 都带 1，取到的是另一路
+ * 的直方图。 */
+static void
+case_iep2_exec_two_procs_share_context_user_seq(void)
+{
+   void *proc_mem_a = NULL, *proc_mem_b = NULL;
+   struct d3d12_video_processor *proc_a, *proc_b;
+   struct rga3_test_surf cur_s, past_s, fut_s, out_s;
+   D3D12DDI_HRESOURCE past_h[1], fut_h[1];
+   D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 out_args;
+   D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0043 in_args;
+   struct vp_test_objs oa, ob;
+   struct d3d12_queue *q = (struct d3d12_queue *)queue_mem;
+   D3D12DDI_HCOMMANDQUEUE hQueue;
+   struct d3d12_vp_hw_totals totals;
+
+   iep2_exec_setup_device(1);
+   CHECK(create_process_queue(queue_mem) == S_OK);
+   vp_objs_begin(&oa);
+   vp_objs_begin(&ob);
+   proc_a = iep2_create_proc(&proc_mem_a, 1u, 1920u, 1088u);
+   proc_b = iep2_create_proc(&proc_mem_b, 1u, 1920u, 1088u);
+
+   iep2_nv12_surf_init(&cur_s, 720u, 480u, 0xA0000000ull, 0x60000u);
+   iep2_nv12_surf_init(&fut_s, 720u, 480u, 0xA1000000ull, 0x60000u);
+   iep2_nv12_surf_init(&past_s, 720u, 480u, 0xA2000000ull, 0x60000u);
+   iep2_nv12_surf_init(&out_s, 720u, 480u, 0xA3000000ull, 0u);
+   past_h[0].pDrvPrivate = &past_s.res;
+   fut_h[0].pDrvPrivate = &fut_s.res;
+
+   iep2_fill_custom_frame_args(&out_args, &in_args, &cur_s, &out_s, 720u, 480u,
+                               1u, 0u, 0u, 1u, past_h, 1u, fut_h);
+   rga3_record_frame(&oa, proc_a, &out_args, &in_args);
+   rga3_record_frame(&ob, proc_b, &out_args, &in_args);
+
+   iep2_map_rule_set(cur_s.alloc, S_OK, 0x01000000ull);
+   iep2_map_rule_set(fut_s.alloc, S_OK, 0x01100000ull);
+   iep2_map_rule_set(past_s.alloc, S_OK, 0x01200000ull);
+   iep2_map_session_addrs(proc_a, 0u);
+   iep2_map_session_addrs(proc_b, 0u);
+
+   memset(&hQueue, 0, sizeof(hQueue));
+   hQueue.pDrvPrivate = queue_mem;
+
+   /* 第一轮：两处理器各交一次；没有上一作业，不发 0xE0C。 */
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &oa.hList);
+   CHECK(g_iep2_group_submit_calls == 1u);
+   CHECK(g_iep2_last_priv.UserSeq == 1ull);
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &ob.hList);
+   CHECK(g_iep2_group_submit_calls == 2u);
+   CHECK(g_iep2_last_priv.UserSeq == 2ull);
+   CHECK(g_iep2_esc_calls == 0u);
+
+   /* 第二轮：各按自己上一作业的用户序号取结果，新作业接着本队列的序号。 */
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &oa.hList);
+   CHECK(g_iep2_esc_calls == 1u);
+   CHECK(g_iep2_esc_last_seq == 1ull);
+   CHECK(g_iep2_esc_last_hctx == (uint64_t)(uintptr_t)IEP2_FAKE_RT_CTX_HANDLE);
+   CHECK(g_iep2_last_priv.UserSeq == 3ull);
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &ob.hList);
+   CHECK(g_iep2_esc_calls == 2u);
+   CHECK(g_iep2_esc_last_seq == 2ull);
+   CHECK(g_iep2_last_priv.UserSeq == 4ull);
+   CHECK(g_iep2_group_submit_calls == 4u);
+
+   d3d12_vp_hw_queue_totals(q, &totals);
+   CHECK(totals.iep2_runs == 4u);
+   CHECK(totals.iep2_reuse == 0u);
+   CHECK(totals.fallback == 0u);
+   CHECK(totals.iep2_user_seq == 4u);
+
+   vp_objs_end(&ob);
+   vp_objs_end(&oa);
+   rga3_surf_destroy(&out_s);
+   rga3_surf_destroy(&past_s);
+   rga3_surf_destroy(&fut_s);
+   rga3_surf_destroy(&cur_s);
+   rga3_destroy_proc(proc_mem_b);
+   rga3_destroy_proc(proc_mem_a);
+   destroy_queue(queue_mem);
+   iep2_exec_teardown_device();
+}
+
+/* 自定义去隔行用例 9：接力（主上下文 GPU 等 HW_IEP2 作业栅栏）失败、不是设备移除：
+ * 本段退回后备并只写一次 join failed；作业已经交给硬件，会话围栏记的是本队列的组与
+ * 这次提交的栅栏（拆会话要等它）；复用状态已作废，下一场 OutputIndex 1 走 RUN 而非
+ * 复用。 */
+static void
+case_iep2_exec_join_fail_keeps_fence(void)
+{
+   void *proc_mem = NULL;
+   struct d3d12_video_processor *proc;
+   struct rga3_test_surf cur_s, past_s, fut_s, out_s;
+   D3D12DDI_HRESOURCE past_h[1], fut_h[1];
+   D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 out_args;
+   D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0043 in_args;
+   struct vp_test_objs o0, o1;
+   struct d3d12_queue *q = (struct d3d12_queue *)queue_mem;
+   D3D12DDI_HCOMMANDQUEUE hQueue;
+   struct d3d12_vp_hw_totals totals;
+   void *got_group = NULL;
+   uint64_t got_fence = 0u;
+
+   iep2_exec_setup_device(0);
+   CHECK(create_process_queue(queue_mem) == S_OK);
+   vp_objs_begin(&o0);
+   vp_objs_begin(&o1);
+   proc = iep2_create_proc(&proc_mem, 1u, 1920u, 1088u);
+
+   iep2_nv12_surf_init(&cur_s, 720u, 480u, 0xA0000000ull, 0x60000u);
+   iep2_nv12_surf_init(&fut_s, 720u, 480u, 0xA1000000ull, 0x60000u);
+   iep2_nv12_surf_init(&past_s, 720u, 480u, 0xA2000000ull, 0x60000u);
+   iep2_nv12_surf_init(&out_s, 720u, 480u, 0xA3000000ull, 0u);
+   past_h[0].pDrvPrivate = &past_s.res;
+   fut_h[0].pDrvPrivate = &fut_s.res;
+
+   iep2_fill_custom_frame_args(&out_args, &in_args, &cur_s, &out_s, 720u, 480u,
+                               1u, 0u, 0u, 1u, past_h, 1u, fut_h);
+   rga3_record_frame(&o0, proc, &out_args, &in_args);
+   iep2_fill_custom_frame_args(&out_args, &in_args, &cur_s, &out_s, 720u, 480u,
+                               1u, 1u, 0u, 1u, past_h, 1u, fut_h);
+   rga3_record_frame(&o1, proc, &out_args, &in_args);
+
+   iep2_map_rule_set(cur_s.alloc, S_OK, 0x01000000ull);
+   iep2_map_rule_set(fut_s.alloc, S_OK, 0x01100000ull);
+   iep2_map_rule_set(past_s.alloc, S_OK, 0x01200000ull);
+   iep2_map_session_addrs(proc, 0u);
+
+   memset(&hQueue, 0, sizeof(hQueue));
+   hQueue.pDrvPrivate = queue_mem;
+
+   sink_reset();
+   g_iep2_join_inject_hr = E_FAIL;
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o0.hList);
+   CHECK(g_iep2_group_submit_calls == 1u);
+   CHECK(g_iep2_last_submit_fence != 0u);
+   CHECK(sink_count("join failed") == 1);
+   d3d12_vp_hw_queue_totals(q, &totals);
+   CHECK(totals.fallback == 1u);
+   CHECK(totals.iep2_runs == 0u);
+   d3d12_vp_iep2_session_get_fence(proc->iep2_sessions[0], &got_group,
+                                   &got_fence);
+   CHECK(got_group != NULL && got_group == d3d12_queue_video_group(q));
+   CHECK(got_fence == g_iep2_last_submit_fence);
+
+   /* 复用状态已作废：恢复接力后 OutputIndex 1 走 RUN。 */
+   g_iep2_join_inject_hr = S_OK;
+   seg_vq_table.pfnExecuteCommandLists(hQueue, 1u, &o1.hList);
+   CHECK(g_iep2_group_submit_calls == 2u);
+   d3d12_vp_hw_queue_totals(q, &totals);
+   CHECK(totals.iep2_runs == 1u);
+   CHECK(totals.iep2_reuse == 0u);
+   CHECK(totals.fallback == 1u);
+   d3d12_vp_iep2_session_get_fence(proc->iep2_sessions[0], &got_group,
+                                   &got_fence);
+   CHECK(got_fence == g_iep2_last_submit_fence);
 
    vp_objs_end(&o1);
    vp_objs_end(&o0);
@@ -4402,6 +4594,8 @@ main(void)
    case_iep2_exec_discontinuity_resets_gmv();
    case_iep2_exec_no_context_fallback();
    case_iep2_exec_submit_fail_resets_and_logs_once();
+   case_iep2_exec_two_procs_share_context_user_seq();
+   case_iep2_exec_join_fail_keeps_fence();
 
    d3d12_video_facts_set_test_kmt(NULL);
    d3d12_video_facts_set_test_video_caps_env(NULL);

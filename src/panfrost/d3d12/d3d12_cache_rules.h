@@ -39,8 +39,9 @@
  *     没有 ELF build-id，util/build_id.h 的函数只在 HAVE_BUILD_ID 为 1 时存在
  *     （Windows 档为 0），panvk_cache_uuid.h 的 PANVK_WIN_BUILD_ID_SEED 也按同一
  *     做法取版本串 [参考: mesa 的 src/util/build_id.h、src/panfrost/vulkan/panvk_cache_uuid.h]。dxil-spirv 的版本号取
- *     dxil_spirv_c.h 的三个 DXIL_SPV_API_VERSION_* 宏
- *     [SDK: subprojects/dxil-spirv/dxil_spirv_c.h]。
+ *     生成头 d3d12_dxil_spirv_version.h 的三个 D3D12_DXIL_SPV_API_VERSION_* 宏：
+ *     d3d12/meson.build 配置时从翻译库头 dxil_spirv_c.h 的三个 DXIL_SPV_API_VERSION_*
+ *     宏取出 [SDK: subprojects/dxil-spirv/dxil_spirv_c.h]，本头因此不包含翻译库的头。
  *
  * 键变化的判定按整份字节串比对（d3d12_cache_key_equal），不做部分比对：任何一段
  * 不同都不命中。段的次序与偏移写在下面各常量的注释里，单测再用编译期断言钉住
@@ -54,8 +55,10 @@
 
 #include "d3d12_gfx_shader_key.h"
 
-/* 翻译库的 C 头：只取它的三个版本号宏，不调用它的函数。 */
-#include "dxil_spirv_c.h"
+/* 翻译库的三个版本号（主、次、修订）：构建时由 d3d12/meson.build 从翻译库的 C 头
+ * dxil_spirv_c.h 取出生成，只有三个数；与真头一致由 d3d12_shader_dxil.c 的编译期断言
+ * 核对。 */
+#include "d3d12_dxil_spirv_version.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -378,9 +381,9 @@ d3d12_cache_compiler_id_init(struct d3d12_cache_compiler_id *id)
       memcpy(id->build_id, PACKAGE_VERSION, n);
    }
 #endif
-   id->dxil_spirv_version[0] = DXIL_SPV_API_VERSION_MAJOR;
-   id->dxil_spirv_version[1] = DXIL_SPV_API_VERSION_MINOR;
-   id->dxil_spirv_version[2] = DXIL_SPV_API_VERSION_PATCH;
+   id->dxil_spirv_version[0] = D3D12_DXIL_SPV_API_VERSION_MAJOR;
+   id->dxil_spirv_version[1] = D3D12_DXIL_SPV_API_VERSION_MINOR;
+   id->dxil_spirv_version[2] = D3D12_DXIL_SPV_API_VERSION_PATCH;
 }
 
 /* ---- 根签名布局的哈希 ---------------------------------------------------- */

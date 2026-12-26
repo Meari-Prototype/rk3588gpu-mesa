@@ -11,7 +11,8 @@
  * d3d12_log_rules.h 的纯函数。除用例 9 外都经"只供单测"的输出钩子
  * （d3d12_log_set_sink）收集输出，不写真实日志文件；用例 9 经单测目录钩子
  * （d3d12_log_set_test_dir）写临时目录下的文件，用完删掉。大小上限用
- * d3d12_log_set_test_cap 调小，避免真写 1 MiB 才触发。
+ * d3d12_log_set_test_cap 调小（只在详细开关关闭时生效），余量用
+ * d3d12_log_set_test_reserve 调小，避免真写 1 MiB 才触发。
  *
  * 用例与模块文档 rk3588gpu-win/docs/d3d12/loading/logging/ 的开关、上限与计数条目逐条对应：
  *   1. 同一调用点、同一原因连续 1,000 次只写 1 行，汇总行的次数是 1000
@@ -23,7 +24,11 @@
  *      （case_once_many_keys）；登记表的内存分配失败时已登记的键仍然计数、
  *      新键每次写整行、说明行只写一次，表增长失败时原表仍可用
  *      （case_once_alloc_fail）；
- *   3. 达到上限时只写一行说明，其后的行丢弃，汇总行也在内（case_cap）；
+ *   3. 达到上限时写一行说明，同一上限下其后的关键行、详细行与汇总行丢弃；
+ *      错误行与"只写一次"的首行走余量照写，d3d12_log_first 的首行不走余量；
+ *      余量用尽时再写一行说明，其后错误行也丢弃（case_cap）；写满之后运行中
+ *      打开详细开关，开关行写出、关键行与详细行恢复写入，关掉开关后按原上限
+ *      仍丢弃，上限说明行全程只写一次（case_cap_verbose_recover）；
  *   4. 详细开关关闭时详细行不写，打开时写出，作对照（case_verbose_switch）；
  *   5. 环境变量 RK_D3D12_VERBOSE 取 1、0、空串、true 四种值（case_env_values，
  *      经进程环境变量真实读写；仅"1"算开）。
@@ -34,8 +39,12 @@
  *      拒绝访问的错误码、截断与空缓冲（case_open_fail_text）。
  *   9. 进程号复用：同名的旧文件截断重写，同一进程重新装载驱动时追加
  *      （case_pid_reuse，经单测目录钩子真写文件，不用输出钩子）。
- *   另有规则头的边界取值（case_rules：开关判定的全部取值、上限算式、复核到期
- *   含回绕）与单行截断（case_truncate：整行不超过 D3D12_LOG_LINE_MAX，行末
+ *  10. "前 N 条写关键行，之后计数"（d3d12_log_first_n）：开关关时同一键 20 次
+ *      写 8 行关键行、第 16 次一行计数行、汇总 x20；开关开时其后 12 次是详细行；
+ *      _wanted 形式的返回值与关键行标记，登记失败时照写关键行（case_first_n）。
+ *   另有规则头的边界取值（case_rules：开关判定的全部取值、上限算式、余量的
+ *   饱和加法、写满时"写、写说明、丢"的三分判定含上限抬高后重新写、"前 N 条"
+ *   与计数行的判定、复核到期含回绕）与单行截断（case_truncate：整行不超过 D3D12_LOG_LINE_MAX，行末
  *   "..."）。写盘时机（case_flush_rule）：错误行逐行写盘、详细行不写盘、关键行
  *   按 250 ms 间隔合并，输入含开发板上 Dozen 连续建拆四台设备的时刻。
  *
@@ -48,8 +57,11 @@
 
 #include "d3d12_log.h"
 #include "d3d12_log_rules.h"
-#include "gallium/frontends/d3d10umd/UmdLogOpen.h"
+#include "panfrost/lib/kmod/pan_wddm_keylog.h"
+#include "panfrost/win32_umd_common/UmdLogOpenText.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -142,6 +154,55 @@ case_rules(void)
    CHECK(d3d12_log_line_fits(90, 10, 100));  /* 恰好写满 */
    CHECK(!d3d12_log_line_fits(91, 10, 100)); /* 超 1 字节 */
    CHECK(!d3d12_log_line_fits(100, 1, 100)); /* 已达上限 */
+
+   /* 余量：走余量的行可用上限加余量，加法饱和；不走余量的行只到上限。 */
+   CHECK(D3D12_LOG_RESERVE_BYTES == 262144);
+   CHECK(d3d12_log_line_limit(0, 1024, 512) == 1024);
+   CHECK(d3d12_log_line_limit(1, 1024, 512) == 1536);
+   CHECK(d3d12_log_line_limit(1, SIZE_MAX - 513, 512) == SIZE_MAX - 1);
+   CHECK(d3d12_log_line_limit(1, SIZE_MAX - 512, 512) == SIZE_MAX);
+   CHECK(d3d12_log_line_limit(1, SIZE_MAX - 10, 512) == SIZE_MAX); /* 饱和 */
+   CHECK(d3d12_log_line_limit(1, SIZE_MAX, SIZE_MAX) == SIZE_MAX);
+   CHECK(d3d12_log_line_limit(0, SIZE_MAX, 512) == SIZE_MAX);
+
+   /* 三分判定：标记是写说明行时的上限值，0 表示没写过。 */
+   CHECK(d3d12_log_cap_decide(0, 10, 100, 0) == D3D12_LOG_CAP_WRITE);
+   CHECK(d3d12_log_cap_decide(90, 10, 100, 0) == D3D12_LOG_CAP_WRITE); /* 恰好写满 */
+   CHECK(d3d12_log_cap_decide(91, 10, 100, 0) == D3D12_LOG_CAP_MARK);  /* 超 1 字节 */
+   CHECK(d3d12_log_cap_decide(91, 10, 100, 100) == D3D12_LOG_CAP_DROP);
+   /* 说明行是同一上限下的最后一行：短行放得下也丢。 */
+   CHECK(d3d12_log_cap_decide(0, 10, 100, 100) == D3D12_LOG_CAP_DROP);
+   /* 上限抬高（打开详细开关）后重新判定，恢复写入。 */
+   CHECK(d3d12_log_cap_decide(91, 10, 200, 100) == D3D12_LOG_CAP_WRITE);
+   /* 新上限也写满：再写一次说明。 */
+   CHECK(d3d12_log_cap_decide(195, 10, 200, 100) == D3D12_LOG_CAP_MARK);
+   /* 降回原上限、标记仍是那个值：丢弃，不再写说明。 */
+   CHECK(d3d12_log_cap_decide(150, 10, 100, 100) == D3D12_LOG_CAP_DROP);
+   /* 降回原上限、标记是后来的高上限：已超出原上限，写一次说明。 */
+   CHECK(d3d12_log_cap_decide(150, 10, 100, 200) == D3D12_LOG_CAP_MARK);
+
+   /* "前 N 条写关键行"与计数行：前 8 次（含登记失败的 0）写关键行；之后 2 的幂
+    * 次写计数行。 */
+   CHECK(D3D12_LOG_FIRST_N == 8u);
+   CHECK(d3d12_log_first_n_key(0) == 1);
+   CHECK(d3d12_log_first_n_key(1) == 1);
+   CHECK(d3d12_log_first_n_key(8) == 1);
+   CHECK(d3d12_log_first_n_key(9) == 0);
+   CHECK(d3d12_log_first_n_key(15) == 0);
+   CHECK(d3d12_log_first_n_key(16) == 0);
+   CHECK(d3d12_log_first_n_key(17) == 0);
+   CHECK(d3d12_log_first_n_key(32) == 0);
+   CHECK(d3d12_log_first_n_key(ULONG_MAX) == 0);
+   CHECK(d3d12_log_first_n_count_line(0) == 0);
+   CHECK(d3d12_log_first_n_count_line(1) == 0);
+   CHECK(d3d12_log_first_n_count_line(8) == 0); /* 2 的幂但在前 8 次里 */
+   CHECK(d3d12_log_first_n_count_line(9) == 0);
+   CHECK(d3d12_log_first_n_count_line(15) == 0);
+   CHECK(d3d12_log_first_n_count_line(16) == 1);
+   CHECK(d3d12_log_first_n_count_line(17) == 0);
+   CHECK(d3d12_log_first_n_count_line(32) == 1);
+   CHECK(d3d12_log_first_n_count_line(0x80000000ul) == 1);
+   CHECK(d3d12_log_first_n_count_line(ULONG_MAX) == 0);
 
    CHECK(d3d12_log_recheck_due(5000, 0));
    CHECK(!d3d12_log_recheck_due(4999, 0));
@@ -564,9 +625,13 @@ case_once_alloc_fail(void)
    d3d12_log_set_sink(NULL, NULL);
 }
 
-/* 用例 3：达到上限时只写一行说明，其后的行（含汇总行）全部丢弃。填充用普通
- * 关键行（"只写一次"的计数行不会重复写，填不满上限）；先登记一个计数大于 1
- * 的调用点，让"汇总行也丢弃"的断言有意义。 */
+/* 用例 3：达到上限时写一行说明，同一上限下其后的关键行、详细行与汇总行丢弃。
+ * 填充用普通关键行（"只写一次"的计数行不会重复写，填不满上限）；先登记一个
+ * 计数大于 1 的调用点，让"汇总行也丢弃"的断言有意义。写满之后错误行与
+ * "只写一次"的首行走余量（单测余量 512 字节，在 reset 之后设）照写，
+ * d3d12_log_first 的首行不走余量；继续写错误行直到余量用尽，写一行余量说明
+ * （上限加余量 1536 字节），其后错误行与"只写一次"的首行也丢弃。以前写满即
+ * 永久丢弃，错误行一行都留不下（ISS-D12-LOAD-LOG-T557）。 */
 static void
 case_cap(void)
 {
@@ -577,6 +642,7 @@ case_cap(void)
    env_verbose_delete();
    d3d12_log_set_sink(sink_collect, NULL);
    d3d12_log_set_test_cap(1024);
+   d3d12_log_set_test_reserve(512);
    sink_clear();
    D3D12_LOG_ONCE("cap counter", "counter first line, call=%d", 1);
    D3D12_LOG_ONCE("cap counter", "counter first line, call=%d", 2);
@@ -586,19 +652,195 @@ case_cap(void)
    CHECK(sink_lines >= 3);
    CHECK(sink_count("filler line") >= 1);
    /* 说明行也走常规前缀+行尾换行（与行格式一致），断言带上" K "与行尾换行。 */
-   CHECK(sink_count(" K log cap reached (1024 bytes), further lines dropped\n") == 1);
+   CHECK(sink_count(" K log cap reached (1024 bytes), further key and verbose "
+                    "lines dropped\n") == 1);
    CHECK(sink_count("counter first line") == 1);
 
+   /* 关键行与详细行丢弃。 */
    before = sink_lines;
    d3d12_log("after cap, key line must be dropped");
    d3d12_log_verbose("after cap, verbose line must be dropped");
-   d3d12_log_error("after cap, error line must be dropped");
-   CHECK(sink_lines == before); /* 三行都没写出 */
+   CHECK(sink_lines == before);
+
+   /* 错误行走余量，照写。 */
+   d3d12_log_error("after cap, error line is kept");
+   CHECK(sink_count(" E after cap, error line is kept\n") == 1);
+   CHECK(sink_lines == before + 1);
+
+   /* "只写一次"的新原因：首行走余量写出一次，第二次只计数。 */
+   D3D12_LOG_ONCE("cap once after", "after cap, once first line is kept");
+   D3D12_LOG_ONCE("cap once after", "after cap, once first line is kept");
+   CHECK(sink_count(" K after cap, once first line is kept\n") == 1);
+   CHECK(sink_lines == before + 2);
+
+   /* d3d12_log_first 的首行是常规行，不走余量。 */
+   d3d12_log_first("case_cap", "first after",
+                   "after cap, first line of d3d12_log_first is dropped");
+   CHECK(sink_count("d3d12_log_first is dropped") == 0);
+   CHECK(sink_lines == before + 2);
+
+   /* 继续写错误行直到余量用尽：余量说明行恰好一次，其后错误行不再写。 */
+   for (i = 0; i < 40; i++)
+      d3d12_log_error("reserve filler error line, index=%d", i);
+   CHECK(sink_count("reserve filler error line") >= 1);
+   CHECK(sink_count("reserve filler error line") < 40);
+   CHECK(sink_count(" K log reserve reached (1536 bytes), further lines "
+                    "dropped\n") == 1);
+   before = sink_lines;
+   d3d12_log_error("after reserve, error line must be dropped");
+   D3D12_LOG_ONCE("cap once after reserve",
+                  "after reserve, once first line must be dropped");
+   CHECK(sink_lines == before);
+   CHECK(sink_count("log reserve reached") == 1);
+   CHECK(sink_count("log cap reached") == 1);
+
    sink_clear();
    d3d12_log_summary("UnitTest"); /* 有可汇总的调用点，但仍被上限拦下 */
    CHECK(sink_lines == 0);
    d3d12_log_set_sink(NULL, NULL);
    d3d12_log_set_test_cap(0);
+   d3d12_log_set_test_reserve(0);
+}
+
+/* 用例 3b：写满之后运行中打开详细开关（环境变量；单测上限只在开关关闭时生效，
+ * 打开后是真实的 64 MiB），5 s 复核拨到已到期：开关行写出，其后的关键行与详细行
+ * 恢复写入。再关掉开关：开关行（走余量）写出，上限回到 1024，关键行按原上限仍
+ * 丢弃，上限说明行全程只写一次。以前写满之后打开开关也恢复不了。 */
+static void
+case_cap_verbose_recover(void)
+{
+   const char *on;
+   const char *key;
+   int i;
+   int before;
+
+   d3d12_log_reset_for_test();
+   env_verbose_delete();
+   d3d12_log_set_sink(sink_collect, NULL);
+   d3d12_log_set_test_cap(1024);
+   sink_clear();
+   for (i = 0; i < 40; i++)
+      d3d12_log("recover filler line to consume the cap budget, index=%d", i);
+   CHECK(sink_count(" K log cap reached (1024 bytes)") == 1);
+   before = sink_lines;
+   d3d12_log("before switch on, key line must be dropped");
+   d3d12_log_verbose("before switch on, verbose line must be dropped");
+   CHECK(sink_lines == before);
+
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", "1");
+   d3d12_log_expire_recheck_for_test();
+   d3d12_log("after switch on, key line is written");
+   d3d12_log_verbose("after switch on, verbose line is written");
+   CHECK(sink_count(" K verbose switch on (source env), cap=67108864\n") == 1);
+   CHECK(sink_count(" K after switch on, key line is written\n") == 1);
+   CHECK(sink_count(" V after switch on, verbose line is written\n") == 1);
+   on = strstr(sink_buf, "verbose switch on");
+   key = strstr(sink_buf, "after switch on, key line");
+   CHECK(on != NULL && key != NULL && on < key);
+
+   env_verbose_delete();
+   d3d12_log_expire_recheck_for_test();
+   d3d12_log("after switch off, key line must be dropped");
+   CHECK(sink_count(" K verbose switch off (source none), cap=1024\n") == 1);
+   CHECK(sink_count("after switch off, key line must be dropped") == 0);
+   CHECK(sink_count("log cap reached") == 1);
+
+   d3d12_log_set_sink(NULL, NULL);
+   d3d12_log_set_test_cap(0);
+   env_verbose_delete();
+}
+
+/* 用例 10："前 N 条写关键行，之后计数"（d3d12_log_first_n）。开关关时同一键调
+ * 20 次：前 8 次写关键行，第 16 次写一行计数行（原文核对），其余只计数，汇总
+ * x20。开关开时前 8 次关键行、其后 12 次详细行，计数行同样在第 16 次、排在
+ * 第 16 条详细行之前。_wanted 形式：前 8 次回 1 且是关键行；开关关时第 9 次回 0；
+ * 运行中打开开关后回 1 且是详细行；登记失败（计数 0）时照写关键行。 */
+static void
+case_first_n(void)
+{
+   static const char count16[] =
+      " K pfnCreateThing:thing x16 so far, only the first 8 are written as "
+      "key lines (the verbose switch writes each one)\n";
+   const char *v15;
+   const char *c16;
+   const char *v16;
+   int key_line;
+   int i;
+
+   /* 开关关。 */
+   d3d12_log_reset_for_test();
+   env_verbose_delete();
+   d3d12_log_set_sink(sink_collect, NULL);
+   sink_clear();
+   for (i = 1; i <= 20; i++)
+      d3d12_log_first_n("pfnCreateThing", "thing", "thing %d built", i);
+   CHECK(sink_count(" K thing ") == 8);
+   CHECK(sink_contains(" K thing 1 built\n"));
+   CHECK(sink_contains(" K thing 8 built\n"));
+   CHECK(sink_count("thing 9 built") == 0);
+   CHECK(sink_count(" V ") == 0);
+   CHECK(sink_count(" so far, only the first 8") == 1);
+   CHECK(sink_count(count16) == 1);
+   CHECK(sink_lines == 1 + 8 + 1); /* open 行 + 8 行关键行 + 1 行计数行 */
+   sink_clear();
+   d3d12_log_summary("UnitTest");
+   CHECK(sink_contains("summary UnitTest: pfnCreateThing:thing x20"));
+   d3d12_log_set_sink(NULL, NULL);
+
+   /* 开关开。 */
+   d3d12_log_reset_for_test();
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", "1");
+   d3d12_log_set_sink(sink_collect, NULL);
+   sink_clear();
+   for (i = 1; i <= 20; i++)
+      d3d12_log_first_n("pfnCreateThing", "thing", "thing %d built", i);
+   CHECK(sink_count(" K thing ") == 8);
+   CHECK(sink_count(" V thing ") == 12);
+   CHECK(sink_contains(" K thing 8 built\n"));
+   CHECK(sink_contains(" V thing 9 built\n"));
+   CHECK(sink_contains(" V thing 20 built\n"));
+   CHECK(sink_count(count16) == 1);
+   CHECK(sink_count(" so far, only the first 8") == 1);
+   v15 = strstr(sink_buf, " V thing 15 built");
+   c16 = strstr(sink_buf, "x16 so far");
+   v16 = strstr(sink_buf, " V thing 16 built");
+   CHECK(v15 != NULL && c16 != NULL && v16 != NULL && v15 < c16 && c16 < v16);
+   d3d12_log_set_sink(NULL, NULL);
+   env_verbose_delete();
+
+   /* _wanted 形式。 */
+   d3d12_log_reset_for_test();
+   env_verbose_delete();
+   d3d12_log_set_sink(sink_collect, NULL);
+   sink_clear();
+   for (i = 1; i <= 8; i++) {
+      key_line = -1;
+      CHECK(d3d12_log_first_n_wanted("pfnCreateGroup", "group", &key_line) == 1);
+      CHECK(key_line == 1);
+   }
+   key_line = -1;
+   CHECK(d3d12_log_first_n_wanted("pfnCreateGroup", "group", &key_line) == 0);
+   CHECK(key_line == 0);
+   for (i = 10; i <= 16; i++)
+      CHECK(d3d12_log_first_n_wanted("pfnCreateGroup", "group", &key_line) == 0);
+   CHECK(sink_count(" K pfnCreateGroup:group x16 so far, only the first 8 are "
+                    "written as key lines") == 1);
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", "1");
+   d3d12_log_expire_recheck_for_test();
+   key_line = -1;
+   CHECK(d3d12_log_first_n_wanted("pfnCreateGroup", "group", &key_line) == 1);
+   CHECK(key_line == 0);
+   CHECK(sink_count("verbose switch on (source env)") == 1);
+   env_verbose_delete();
+   d3d12_log_expire_recheck_for_test();
+   /* 登记失败：没有计数，照写关键行。 */
+   d3d12_log_set_test_alloc_fail(1);
+   key_line = -1;
+   CHECK(d3d12_log_first_n_wanted("pfnCreateGroup", "not registered",
+                                  &key_line) == 1);
+   CHECK(key_line == 1);
+   d3d12_log_set_test_alloc_fail(0);
+   d3d12_log_set_sink(NULL, NULL);
 }
 
 /* 汇总行拆行与只登记的计数。条目取开发板上那一行汇总的实际内容
@@ -721,7 +963,7 @@ case_side_path(void)
    CHECK(path[0] == '\0');
 }
 
-/* 日志文件打不开时的说明行（UmdLogOpen.h，两个前端共用）：
+/* 日志文件打不开时的说明行（win32_umd_common/UmdLogOpenText.h，两个前端共用）：
  * - 错误码取自本机 CreateFileA 的真实返回：目录不存在时的 GetLastError（3，
  *   ERROR_PATH_NOT_FOUND），与日志模块打开 C:\rock5t\tmp 下文件时的调用形式相同；
  * - 另输入 5（ERROR_ACCESS_DENIED，沙箱进程没有写权限时的取值 [推断]）；
@@ -944,6 +1186,93 @@ case_pid_reuse(void)
    CHECK(RemoveDirectoryA(dir));
 }
 
+/* 关键级独立通道（pan_wddm_keylog.h，UMC-KMOD.T564）与主日志的联合用例：
+ * 主日志 cap=1024 写满（log cap reached）后普通关键行全被丢，关键通道的
+ * heap-create 首行仍写出，且主日志之后的行继续被丢。 */
+static char klog_buf[64 * 1024];
+static size_t klog_len;
+
+static void
+klog_collect(const char *line, void *user)
+{
+   size_t n = strlen(line);
+
+   (void)user;
+   if (klog_len + n + 1 <= sizeof(klog_buf)) {
+      memcpy(klog_buf + klog_len, line, n + 1);
+      klog_len += n;
+   }
+}
+
+static void
+klog_clear(void)
+{
+   klog_buf[0] = '\0';
+   klog_len = 0;
+}
+
+static void
+case_keylog_after_cap(void)
+{
+   struct pan_wddm_keylog_heap_create_info e = {
+      .dev = (const void *)(uintptr_t)0x11,
+      .heap = (const void *)(uintptr_t)0x22,
+      .h_rt_resource = (const void *)(uintptr_t)0x55,
+      .size = 0x3d10000,
+      .address = 0x7ff000000000ull,
+      .pool = 0,
+      .cpu_page = 0,
+      .flags = 0x1,
+      .h_allocation = 0x1234,
+      .create_at = 0,
+      .heap_name = "data",
+      .owned = 1,
+      .runtime_residency = 1,
+   };
+   int lines_before;
+
+   d3d12_log_reset_for_test();
+   env_verbose_delete();
+   d3d12_log_set_sink(sink_collect, NULL);
+   sink_clear();
+   d3d12_log_set_test_cap(1024);
+   d3d12_log_set_test_reserve(256);
+
+   pan_wddm_keylog_reset_for_test();
+   pan_wddm_keylog_set_sink(klog_collect, NULL);
+   klog_clear();
+   pan_wddm_keylog_set_test_now(100000, 12 * 3600);
+
+   for (int i = 0; i < 60; i++)
+      d3d12_log("keylog union filler %d: payload payload payload payload", i);
+   CHECK(sink_contains("log cap reached (1024 bytes)"));
+
+   lines_before = sink_lines;
+   d3d12_log("keylog union after cap: dropped by the main log");
+   CHECK(sink_lines == lines_before);
+   CHECK(!sink_contains("keylog union after cap"));
+
+   pan_wddm_keylog_heap_create(&e);
+   CHECK(strstr(klog_buf, "heap-create first:") != NULL);
+   CHECK(strstr(klog_buf, "size=64028672(0x3d10000)") != NULL);
+   CHECK(!sink_contains("heap-create"));
+
+   lines_before = sink_lines;
+   d3d12_log("keylog union second after cap: still dropped");
+   CHECK(sink_lines == lines_before);
+   CHECK(!sink_contains("keylog union second after cap"));
+
+   /* 把关键通道的 summary 写进 klog 收集器，收尾干净。 */
+   pan_wddm_keylog_summary("union", 0);
+   CHECK(strstr(klog_buf, "keylog summary heap-create: n=1") != NULL);
+
+   pan_wddm_keylog_set_sink(NULL, NULL);
+   pan_wddm_keylog_reset_for_test();
+   d3d12_log_set_sink(NULL, NULL);
+   d3d12_log_reset_for_test();
+   env_verbose_delete();
+}
+
 /* 单行截断：整行不超过 D3D12_LOG_LINE_MAX，行末写"..."。 */
 static void
 case_truncate(void)
@@ -987,6 +1316,9 @@ main(void)
    case_once_many_keys();
    case_once_alloc_fail();
    case_cap();
+   case_cap_verbose_recover();
+   case_first_n();
+   case_keylog_after_cap();
    case_truncate();
    case_summary_split();
    case_side_path();

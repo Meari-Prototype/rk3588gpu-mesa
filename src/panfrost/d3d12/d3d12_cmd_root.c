@@ -30,6 +30,7 @@
 
 #include "d3d12_cmd_root.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
 
@@ -774,8 +775,8 @@ d3d12_root_apply(struct d3d12_device *dev, struct d3d12_root_heaps *heaps,
                 heaps->push_owner != owner);
    if ((need_bind || need_push) &&
        (dev->backend == NULL ||
-        (need_bind && dev->backend->cmd_bind_heap_sets == NULL) ||
-        (need_push && dev->backend->cmd_push_root == NULL))) {
+        (need_bind && dev->backend->cmd->cmd_bind_heap_sets == NULL) ||
+        (need_push && dev->backend->cmd->cmd_push_root == NULL))) {
       d3d12_log_once(func, "no backend",
                      "%s: device %p backend %p cannot "
                      "bind descriptor sets or push constants, return E_FAIL "
@@ -785,12 +786,12 @@ d3d12_root_apply(struct d3d12_device *dev, struct d3d12_root_heaps *heaps,
    }
 
    if (need_bind) {
-      hr = dev->backend->cmd_bind_heap_sets(dev, cmdbuf, stage, sets);
+      hr = dev->backend->cmd->cmd_bind_heap_sets(dev, cmdbuf, stage, sets);
       if (FAILED(hr))
          return hr;
    }
    if (need_push) {
-      hr = dev->backend->cmd_push_root(dev, cmdbuf, stage,
+      hr = dev->backend->cmd->cmd_push_root(dev, cmdbuf, stage,
                                        upload, layout.push_constant_dwords);
       if (FAILED(hr))
          return hr;

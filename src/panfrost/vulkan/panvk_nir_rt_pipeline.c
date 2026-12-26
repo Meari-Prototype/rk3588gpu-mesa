@@ -5,11 +5,12 @@
  * 文档：D12-ADV-RT、VK-CMD-RAYQ
  */
 
-/* 光追管线的 NIR：第一段读派发表、按下标取着色器表项、按组句柄分派、光追系统值
- * 的降低与启动下标的计算；第二段是 trace_ray 的内联（单体路径），其中的遍历本体
- * 也供循环调度路径的遍历段使用（panvk_nir_rt_trace_ray_traverse）；第三段是整条
- * 管线单体路径的编译与两条路径的判定。循环调度路径的切分与调度循环在
- * panvk_nir_rt_calls.c。
+/* 光追管线的 NIR：第一段按组句柄分派、光追系统值的降低与启动下标的计算（读派发表
+ * 与按下标取着色器表项在 panvk_nir_rt_load.c）；第二段是 trace_ray 的内联（单体
+ * 路径），其中的遍历本体也供循环调度路径的遍历段使用
+ * （panvk_nir_rt_trace_ray_traverse）；第三段是整条管线单体路径的编译、命中对象
+ * trace_ray 与 execute_shader 在内联之后的降低（panvk_nir_lower_hit_object_calls）
+ * 与两条路径的判定。循环调度路径的切分与调度循环在 panvk_nir_rt_calls.c。
  *
  * 参考：
  *   - 派发表的字段读取与表项：lavapipe 的 lvp_load_trace_ray_command_field 与
@@ -52,10 +53,10 @@
  *   - 按句柄分派逐组一个 if，与 lavapipe 第 843～851、1071～1082 行相同。RADV 在
  *     组数达到阈值时改成二分（第 103～157 行）；本驱动的单体路径限于阶段数少于
  *     50 的管线（设计第 3 条），组数不大，不另写二分；
- *   - 世界到物体、物体到世界两个矩阵的读取与相乘和 panvk_nir_rt.c 的
- *     panvk_nir_rt_enter_instance、panvk_nir_rt_vec3_mat_mult 相同，但那两个函数
- *     是文件内私有（不导出，本段只许调用不改），这里按同样的偏移与写法再写一份，
- *     两边必须一致；panvk_nir_lower_ray_queries.c 里另有一份同样的副本
+ *   - 世界到物体、物体到世界两个矩阵的读取与相乘在 panvk_nir_rt_load.c，与
+ *     panvk_nir_rt.c 的 panvk_nir_rt_enter_instance、panvk_nir_rt_vec3_mat_mult
+ *     同偏移、同写法；那两个函数是文件内私有（不导出，本段只许调用不改），两边
+ *     必须一致；panvk_nir_lower_ray_queries.c 里另有一份同样的副本
  *     （panvk_rq_load_matrix、panvk_rq_vec3_mat_mult）；
  *   - 不用 nir_ubfe、nir_ibfe 与任何 *_amd 指令（bifrost 不设 has_bfe，背景知识
  *     第 4 条）：取低 24、16、4、8 位一律写 nir_iand_imm；
@@ -149,61 +150,6 @@ panvk_nir_rt_state_init(nir_shader *shader, struct panvk_nir_rt_state *state)
       .hit_attrib_base = nir_variable_create(shader, nir_var_shader_temp,
                                              glsl_int_type(),
                                              PANVK_RT_HIT_ATTRIB_BASE_VAR),
-   };
-}
-
-nir_def *
-panvk_nir_rt_load_table(nir_builder *b,
-                        const struct panvk_rt_compile_options *opts,
-                        uint32_t field_offset, unsigned num_components,
-                        unsigned bit_size)
-{
-   nir_def *table = nir_load_push_constant(
-      b, 1, 64, nir_imm_int(b, (int32_t)opts->table_addr_offset),
-      .base = opts->sysval_base);
-
-   return nir_load_global(b, num_components, bit_size,
-                          nir_iadd_imm(b, table, field_offset));
-}
-
-/* 四份表的地址在命令结构里的偏移。地址之后隔一个 VkDeviceSize 是大小，再隔一个
- * 是步长，因此步长的偏移是地址的偏移加 2 × sizeof(VkDeviceSize)（lavapipe 第
- * 230～232 行用同一算式）。 */
-static const uint32_t
-   panvk_rt_sbt_table_offsets[PANVK_RT_SBT_CALLABLE + 1] = {
-      [PANVK_RT_SBT_RAYGEN] =
-         offsetof(VkTraceRaysIndirectCommand2KHR, raygenShaderRecordAddress),
-      [PANVK_RT_SBT_MISS] =
-         offsetof(VkTraceRaysIndirectCommand2KHR, missShaderBindingTableAddress),
-      [PANVK_RT_SBT_HIT] =
-         offsetof(VkTraceRaysIndirectCommand2KHR, hitShaderBindingTableAddress),
-      [PANVK_RT_SBT_CALLABLE] = offsetof(VkTraceRaysIndirectCommand2KHR,
-                                         callableShaderBindingTableAddress),
-};
-
-struct panvk_rt_sbt_entry
-panvk_nir_rt_load_sbt_entry(nir_builder *b,
-                            const struct panvk_rt_compile_options *opts,
-                            enum panvk_rt_sbt_table table, nir_def *index)
-{
-   assert(table <= PANVK_RT_SBT_CALLABLE);
-
-   const uint32_t addr_offset = panvk_rt_sbt_table_offsets[table];
-
-   nir_def *addr = panvk_nir_rt_load_table(b, opts, addr_offset, 1, 64);
-
-   if (index != NULL) {
-      /* 步长只取低 32 位：一条记录的地址由 32 位的下标乘步长再加基址算出，高
-       * 32 位不起作用（lavapipe 第 230～233 行的同一做法）。 */
-      nir_def *stride = panvk_nir_rt_load_table(
-         b, opts, addr_offset + 2 * (uint32_t)sizeof(VkDeviceSize), 1, 32);
-
-      addr = panvk_nir_rt_record_addr(b, addr, stride, index);
-   }
-
-   return (struct panvk_rt_sbt_entry){
-      .handle = nir_load_global(b, 1, 32, addr),
-      .record_ptr = nir_iadd_imm(b, addr, PANVK_RT_GROUP_HANDLE_SIZE),
    };
 }
 
@@ -488,60 +434,6 @@ panvk_nir_rt_launch_out_of_bounds(nir_builder *b, nir_def *linear_index,
       nir_uge(b, nir_channel(b, id, 2), nir_channel(b, launch_size, 2)));
 
    return nir_bcsel(b, panvk_nir_rt_launch_tiled(b, launch_size), tiles, rows);
-}
-
-/* 读实例结点里的一个 3x4 矩阵：三行行主序，每行一个 vec4。偏移与写法同
- * panvk_nir_rt.c 的 panvk_nir_rt_enter_instance（第 485～492 行）；结点按 128
- * 字节对齐，行起点因此按 16 字节对齐。 */
-void
-panvk_nir_rt_load_matrix(nir_builder *b, nir_def *instance_addr, uint32_t offset,
-                         nir_def *rows[3])
-{
-   for (unsigned i = 0; i < 3; i++)
-      rows[i] = nir_load_global(
-         b, 4, 32, nir_iadd_imm(b, instance_addr, offset + i * 16),
-         .align_mul = 16, .align_offset = 0);
-}
-
-/* 三维向量与三行行主序 3x4 矩阵相乘，与 panvk_nir_rt.c 的
- * panvk_nir_rt_vec3_mat_mult（第 430～450 行）相同：起点带平移，方向不带。 */
-nir_def *
-panvk_nir_rt_vec3_mat_mult(nir_builder *b, nir_def *vec, nir_def *matrix[3],
-                           bool translation)
-{
-   nir_def *result_components[3] = {
-      nir_channel(b, matrix[0], 3),
-      nir_channel(b, matrix[1], 3),
-      nir_channel(b, matrix[2], 3),
-   };
-
-   for (unsigned i = 0; i < 3; ++i) {
-      for (unsigned j = 0; j < 3; ++j) {
-         nir_def *v = nir_fmul(b, nir_channels(b, vec, 1 << j),
-                               nir_channels(b, matrix[i], 1 << j));
-         result_components[i] =
-            (translation || j) ? nir_fadd(b, result_components[i], v) : v;
-      }
-   }
-
-   return nir_vec(b, result_components, 3);
-}
-
-/* 读实例结点里的一个 3x4 矩阵并取第 column 列。世界到物体与物体到世界两个系统值
- * 带 column 下标（nir_intrinsics.py 的两条 ray_*_to_* 声明带 COLUMN），返回矩阵的
- * 一列；lavapipe 第 960～984 行是同一做法。 */
-nir_def *
-panvk_nir_rt_load_matrix_column(nir_builder *b, nir_def *instance_addr,
-                                uint32_t matrix_offset, unsigned column)
-{
-   nir_def *rows[3];
-   panvk_nir_rt_load_matrix(b, instance_addr, matrix_offset, rows);
-
-   nir_def *vals[3];
-   for (unsigned i = 0; i < 3; i++)
-      vals[i] = nir_channel(b, rows[i], column);
-
-   return nir_vec(b, vals, 3);
 }
 
 struct panvk_nir_rt_lower_ctx {
@@ -1915,6 +1807,106 @@ panvk_rt_inline_trace_rays(nir_shader *shader,
       nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
 
       panvk_nir_rt_trace_ray_inline(&b, opts, intr);
+   }
+}
+
+/* ===== 整条管线：trace_ray 与 execute_shader ===== */
+
+static nir_intrinsic_instr *
+panvk_hit_object_find_call(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+         if (intr->intrinsic == nir_intrinsic_hit_object_trace_ray ||
+             intr->intrinsic == nir_intrinsic_hit_object_execute_shader)
+            return intr;
+      }
+   }
+
+   return NULL;
+}
+
+/* hit_object_trace_ray 的操作数：对象、加速结构、标志、掩码、两个下标（打包在
+ * uvec2）、未命中下标、起点、tmin、方向、tmax、载荷。两个下标按 trace_ray 的
+ * 同一掩码截位。 */
+static void
+panvk_hit_object_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
+                           const struct panvk_nir_rt_trace_opts *opts,
+                           nir_deref_instr *object)
+{
+   struct panvk_nir_rt_state *state = opts->state;
+   nir_def *sbt = intr->src[4].ssa;
+   const struct panvk_rt_trace_ray_args args = {
+      .accel = intr->src[1].ssa,
+      .flags = intr->src[2].ssa,
+      .cull_mask = intr->src[3].ssa,
+      .sbt_offset = nir_iand_imm(b, nir_channel(b, sbt, 0), 0xfu),
+      .sbt_stride = nir_iand_imm(b, nir_channel(b, sbt, 1), 0xfu),
+      .miss_index = nir_iand_imm(b, intr->src[5].ssa, 0xffffu),
+      .origin = intr->src[6].ssa,
+      .tmin = intr->src[7].ssa,
+      .dir = intr->src[8].ssa,
+      .tmax = intr->src[9].ssa,
+      .payload = intr->src[10].ssa,
+   };
+
+   panvk_nir_rt_trace_ray_set_args(b, state, &args);
+   panvk_nir_rt_trace_ray_traverse(b, opts);
+
+   panvk_nir_rt_hit_object_store_state(b, object, state);
+}
+
+/* hit_object_execute_shader（单体路径）：把命中对象拷回状态变量，再在非空时按状态
+ * 变量分派最近命中或未命中。拷回不做条件分支：最近命中或未命中的内联代码写在条件
+ * 里，状态变量与载荷基址在条件之外一次写定。 */
+static void
+panvk_hit_object_execute_shader(nir_builder *b, nir_intrinsic_instr *intr,
+                                const struct panvk_nir_rt_trace_opts *opts,
+                                nir_deref_instr *object)
+{
+   struct panvk_nir_rt_state *state = opts->state;
+   nir_def *kind = panvk_nir_rt_hit_object_load_state(b, object, state,
+                                                      intr->src[1].ssa);
+
+   nir_push_if(b, nir_ine_imm(b, kind, PANVK_HIT_OBJECT_EMPTY));
+   {
+      panvk_nir_rt_trace_ray_shade(b, opts, nir_load_var(b, state->flags));
+   }
+   nir_pop_if(b, NULL);
+}
+
+void
+panvk_nir_lower_hit_object_calls(nir_shader *shader,
+                                 const struct panvk_nir_rt_trace_opts *opts)
+{
+   nir_intrinsic_instr *intr;
+
+   /* execute_shader 会内联最近命中或未命中阶段，那些阶段里可能还有命中对象
+    * （最近的命中里再发一条光线的写法）。每轮只降一条、从头再扫；轮数有界，
+    * 上限按阶段数的常见量级给出，超过时留给后端报未处理的指令。 */
+   for (unsigned round = 0; round < 64; round++) {
+      intr = panvk_hit_object_find_call(nir_shader_get_entrypoint(shader));
+
+      if (intr == NULL)
+         return;
+
+      nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+
+      nir_deref_instr *object = nir_src_as_deref(intr->src[0]);
+
+      assert(object != NULL);
+
+      if (intr->intrinsic == nir_intrinsic_hit_object_trace_ray)
+         panvk_hit_object_trace_ray(&b, intr, opts, object);
+      else
+         panvk_hit_object_execute_shader(&b, intr, opts, object);
+
+      nir_instr_remove(&intr->instr);
    }
 }
 

@@ -9,7 +9,7 @@
  *
  * 被测代码：d3d12_policy.cpp（静态库 d3d12umd_fe，DLL 与本测试都链接它）里的
  * 纯判定 d3d12_policy_decide（输入"已读出的开关与名单原文"，输出结果）与放行
- * 门 d3d12_policy_gate 的日志一面。名单的语法本体在 d3d10umd 的 UmdPolicy.h，
+ * 门 d3d12_policy_gate 的日志一面。名单的语法本体在 win32_umd_common 的 UmdDeny.h，
  * D3D 用户态驱动有自己的单测（UmdPolicy_test.cpp），这里只验 D3D12 一面的判定
  * 次序与行格式。
  *

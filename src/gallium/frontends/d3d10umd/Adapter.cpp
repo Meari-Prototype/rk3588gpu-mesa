@@ -218,20 +218,9 @@ static_assert(d3d10umd_policy::PV_QAI_LUID_REPLY_BYTES ==
  * 已经关完了。
  *
  * 只在 panfrost 构建里有实现（pan_wddm_umdetw.c 在 kmod 库里）；纯软件构建
- * （panfrost 没编入，本前端静态库照样链进 DLL）靠 /alternatename 落到下面的
- * 空实现，写法同 DxgiFns.cpp 的 panfrost_wddm_context_runtime_hcontext。 */
+ * （panfrost 没编入，本前端静态库照样链进 DLL）由 meson 编入 PanfrostStubs.c
+ * 的空实现，写法同 DxgiFns.cpp 的 panfrost_wddm_context_runtime_hcontext。 */
 #include "panfrost/lib/kmod/pan_wddm_umdetw.h"
-
-extern "C" void
-d3d10umd_no_umdetw_register(void)
-{
-}
-extern "C" void
-d3d10umd_no_umdetw_unregister(void)
-{
-}
-#pragma comment(linker, "/alternatename:pan_wddm_umdetw_register=d3d10umd_no_umdetw_register")
-#pragma comment(linker, "/alternatename:pan_wddm_umdetw_unregister=d3d10umd_no_umdetw_unregister")
 
 
 static HRESULT APIENTRY CloseAdapter(D3D10DDI_HADAPTER hAdapter);
@@ -393,7 +382,7 @@ AdapterPvScanAll(d3d10umd_policy::PvAdapterEntry **entries_out, unsigned *count_
           d3d10umd_policy::ClassifyPvAdapterEntry(entries[i]) ==
              d3d10umd_policy::PV_ENTRY_OURS)
          AdapterPvQueryNodes(fns.query_adapter_info, list[i].hAdapter, "OpenAdapter",
-                             nodes);
+                             DebugPrintf, nodes);
       memset(&c, 0, sizeof c);
       c.hAdapter = list[i].hAdapter;
       fns.close_adapter(&c);

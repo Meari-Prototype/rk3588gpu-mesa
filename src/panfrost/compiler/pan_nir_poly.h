@@ -2,7 +2,7 @@
  * Copyright 2026 Meari
  * SPDX-License-Identifier: MIT
  */
-// 文档：D11-TESS-DS、VK-GTS-TESS
+// 文档：D11-TESS-DS、VK-GTS-TESS、D3D-PIPE-STATE、VK-RAST-FILL
 
 /*
  * src/poly 改写之后、bifrost 编译之前的通用 NIR 步骤，以及内部直通几何着色器的
@@ -18,7 +18,11 @@
  *     pan_nir_add_primitive_id_output：域段硬件变体在 I/O 降低之后补的输出写
  *     （点大小、补丁号）排在已有输出之后；
  *   - pan_nir_passthrough_gs：内部直通几何着色器（移植自 Asahi 的
- *     hk_nir_passthrough_gs，见 .c 的文件头）。
+ *     hk_nir_passthrough_gs，见 .c 的文件头）；
+ *   - pan_nir_pm_screen_area_sign、pan_nir_pm_depth_bias、pan_nir_pm_biased_position：
+ *     多边形模式几何着色器的三个算式（屏幕有向面积符号、原三角形的深度偏移、加偏移
+ *     后的裁剪坐标），gallium 的 pan_polygon_mode_gs.c 与 PanVK 的
+ *     panvk_polygon_mode_gs.c 共用。
  */
 
 #ifndef PAN_NIR_POLY_H
@@ -149,5 +153,35 @@ void pan_nir_passthrough_vertex(struct nir_builder *b, uint64_t inputs,
  * b 由 nir_builder_init_simple_shader 建，阶段在这里改成 GEOMETRY。 */
 void pan_nir_passthrough_gs(struct nir_builder *b,
                             const struct pan_nir_passthrough_gs_desc *desc);
+
+/* 多边形模式（线框、点填充）几何着色器的三个算式。参数一律是 nir_def *：PanVK 取自
+ * 图形 sysval（运行期值），gallium 取自键（nir_imm_* 常量，常量折叠后与按键分支的
+ * 写法相同）。pos 是裁剪坐标（vec4）。 */
+
+/* 屏幕上有向面积的符号：小于 0 是屏幕上的逆时针（帧缓冲坐标 y 向下），大于 0 是
+ * 顺时针，0 是退化三角形。scale_x、scale_y 是视口缩放的 x、y。 */
+nir_def *pan_nir_pm_screen_area_sign(struct nir_builder *b, nir_def *const pos[3],
+                                     nir_def *scale_x, nir_def *scale_y);
+
+/* pan_nir_pm_depth_bias 的输入。 */
+struct pan_nir_pm_depth_bias_params {
+   nir_def *scale_x, *scale_y, *scale_z; /* 视口缩放 */
+   nir_def *offset_z;                    /* 视口偏移的 z（浮点深度的 r 用） */
+   nir_def *constant, *slope, *clamp;    /* 32 位浮点；定点深度时 constant 已乘好 r */
+   nir_def *float_r;                     /* 32 位整数，非 0 表示浮点深度 */
+};
+
+/* 原三角形的深度偏移，单位是窗口深度：o = m × slope + r × constant，clamp 大于 0 时
+ * 不超过它、小于 0 时不低于它（算式见 .c）。 */
+nir_def *pan_nir_pm_depth_bias(struct nir_builder *b, nir_def *const pos[3],
+                               const struct pan_nir_pm_depth_bias_params *p);
+
+/* 一个顶点的位置 pos 加上深度偏移 o 之后的裁剪坐标。scale_z 是视口缩放的 z，ndc_min
+ * 是裁剪体深度下限（clip_halfz / 深度 [0, 1] 时 0，否则 -1）。缩放 z 为 0 时原样搬 z；
+ * keep_z_when_o_is_zero 为真时 o 为 0 也原样搬 z（PanVK），为假时 o 为 0 仍按式子算
+ * （gallium，只有 o 为非 0 常量时才调用）。 */
+nir_def *pan_nir_pm_biased_position(struct nir_builder *b, nir_def *pos, nir_def *o,
+                                    nir_def *scale_z, nir_def *ndc_min,
+                                    bool keep_z_when_o_is_zero);
 
 #endif /* PAN_NIR_POLY_H */

@@ -899,7 +899,7 @@ option(
   'panthor-win-shim-dir',
   type : 'string',
   value : '',
-  description : 'POSIX/libdrm 头替身目录（include/ 下 7 个替身头，无实现）；空 = 源码根目录的 ../../winshim（rk3588gpu-win/mesa/winshim）。原 panthor-win-w1-dir（W1 源码目录）已不用'
+  description : 'POSIX/libdrm 头替身目录（include/ 下 8 个替身头，无实现）；空 = 源码根目录的 ../../winshim（rk3588gpu-win/mesa/winshim）。原 panthor-win-w1-dir（W1 源码目录）已不用'
 )
 
 # rk3588gpu-win（D12-LOAD-BUILD）：D3D12 用户态驱动 rk3588gpu_umd12.dll（独立 DLL，

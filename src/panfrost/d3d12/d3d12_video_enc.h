@@ -46,7 +46,7 @@
 #include "d3d12_video_enc_layout.h"
 #include "d3d12_video_enc_rules.h"
 #include "d3d12_video_res.h"
-#include "venc_d3d12.h"
+#include "d3d12_video_enc_map.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -589,28 +589,32 @@ d3d12_video_enc_exec_resolve_metadata(struct d3d12_video_exec *ex,
 /* ---- 编码记录的执行 -------------------------------------------------------- */
 
 struct d3d12_video_exec;
+/* vcore_encode.h 的一帧进度（本帧决定加两个标志）；本头不包含 vcore 的头（它被很多
+ * 单测与前端文件包含），按指针传。 */
+struct vcore_enc_rc_frame;
 
 /*
  * 一帧的帧开始与帧结束（CBR、VBR 用；CQP 不走码率控制，执行时按记录里的常数 QP
- * 编，不调这两个入口）。状态在编码器对象里，锁在函数内取，工作线程调用。
+ * 编，不调这两个入口）。模型在编码器对象里（struct vcore_enc_rc），锁在函数内取，
+ * 工作线程调用；本帧进度 *frame 在调用方（工作线程的栈上）。
  *
  * 帧开始：第一帧、记录带 RATE_CONTROL_CHANGE、或本帧的配置与编码器上的不同时先
- * 按本帧的配置重建模型（第一帧 venc_rc_init，此后 venc_rc_reinit，保留 I 帧附加
- * 修正），再取本帧的决定（*frame 与 *qp，qp 即写表的 QP）。
- * 成功回真；被拒时写 *err（编码库的原因码与字段）并回假。
+ * 按本帧的配置重建模型（vcore_enc_rc_configure：第一帧 venc_rc_init，此后
+ * venc_rc_reinit，保留 I 帧附加修正），再取本帧的决定（frame->decision 与 *qp，qp 即
+ * 写表的 QP）。成功回真；被拒时写 *err（编码库的原因码与字段）并回假。
  *
- * 帧结束：把本帧的实际位数与硬件读回的 QP 和交给模型，推进状态。作业失败的帧不
- * 调（下一帧的帧开始由此得到与"上一帧不存在"相同的结果）。成功回真；被拒时写
- * *err 并回假，状态不动。
+ * 帧结束：把本帧的实际位数与硬件读回的 QP 和交给模型，推进状态，本帧随之结束。作业
+ * 失败的帧不调（下一帧的帧开始由此得到与"上一帧不存在"相同的结果）。成功回真；被拒
+ * 时写 *err 并回假，状态不动。
  */
 bool
 d3d12_video_enc_rc_frame_start(struct d3d12_video_enc *enc,
                                const struct d3d12_video_enc_cmd *cmd, int intra,
-                               VENC_RC_FRAME *frame, uint32_t *qp,
+                               struct vcore_enc_rc_frame *frame, uint32_t *qp,
                                VENC_RC_ERROR *err);
 
 /*
- * HEVC 一帧的参考核对与推进（规则见 venc_d3d12.h 的 VENC_D3D12_HEVC_DPB），工作线程
+ * HEVC 一帧的参考核对与推进（规则见 venc_h265.h 的 VENC_H265_DPB），工作线程
  * 按执行次序调用，锁在函数内取。核对：把编码器上的状态拷进 *dpb（供调用方写日志），
  * 帧内帧通过，P 帧的参考不在其中时写 *err 并回假。推进：本帧编成之后调，失败的帧
  * 不调。
@@ -624,19 +628,21 @@ void
 d3d12_video_enc_hevc_ref_done(struct d3d12_video_enc *enc,
                               const VENC_D3D12_HEVC_FRAME *frame);
 
-/* 单帧超标重编核对：第一遍硬件编码完成后调用，只读编码器上的码率状态；需要重编时
- * 就地提升 *frame 的 QP 并置 *reencode = 1、更新 *qp。 */
+/* 单帧超标重编核对：第一遍硬件编码完成后调用，只读编码器上的码率模型；需要重编时
+ * 就地提升 frame->decision 的 QP 并置 *reencode = 1、更新 *qp（vcore_enc_rc_reencode
+ * 的 REENCODE）。不重编（OK）与本帧已重编过一次（LIMIT）回真、*reencode = 0；库拒绝
+ * 或本帧没有开始时写 *err 并回假，调用方保留第一遍。 */
 bool
 d3d12_video_enc_rc_reencode(struct d3d12_video_enc *enc,
                             const struct d3d12_video_enc_cmd *cmd,
-                            VENC_RC_FRAME *frame,
+                            struct vcore_enc_rc_frame *frame,
                             const VENC_RC_RESULT *result, uint32_t *qp,
                             int *reencode, VENC_RC_ERROR *err);
 
 bool
 d3d12_video_enc_rc_frame_end(struct d3d12_video_enc *enc,
                              const struct d3d12_video_enc_cmd *cmd,
-                             const VENC_RC_FRAME *frame,
+                             struct vcore_enc_rc_frame *frame,
                              const VENC_RC_RESULT *result, VENC_RC_ERROR *err);
 
 /* 执行器表里编码记录一行：把记录载荷交给延后段，由工作线程在影子上下文上执行

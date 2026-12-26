@@ -14,60 +14,17 @@
 
 #ifdef PAN_WDDM
 
-#ifdef _WIN32
-/* 顶层 meson.build 已在命令行定义 WIN32_LEAN_AND_MEAN；加守卫以免宏重定义告警 */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <process.h>       /* _getpid：预算采样行的进程号 */
-#include <winternl.h>      /* NTSTATUS（d3dkmthk.h 用它但自己不定义） */
-#include <d3dkmthk.h>
-#else
-/* Linux 来宾档：类型由 ABI 头提供，不包含 Windows SDK 头 */
-#include "pan_wddm_abi_dev.h"
-#include "pan_wddm_abi_alloc.h"
-#include "pan_wddm_abi_sync.h"
-#include <unistd.h>        /* getpid：预算采样行的进程号 */
-#endif
-
-#include <assert.h>
-#include <errno.h>      /* 让出阈值环境变量解析的 ERANGE；errno 返回码 */
 #include <inttypes.h>
-#include <stdio.h>      /* snprintf：拼导入成功那一行的前缀 */
-#include <stdlib.h>     /* strtoull：解析让出阈值环境变量 */
+#include <stdio.h>      /* snprintf：拼一致性实验的开关列表 */
 #include <string.h>
 
-#include "rk3588gpu_wddm.h"   /* Escape 信封/码表、RKG_ALLOC_PRIV2、RKG_PROT_*、QAI 头 */
-#include "rk3588gpu_uapi.h"   /* rkgpu_panthor_dev_query 与 DEV_QUERY 四类结构 */
-/* 两个 Windows 前端共用的共享描述块（只读包含）VK 导入档按它判"布局由描述块
- * 承担"，有合格描述块时头部字段一个都不核 */
-#include "pan_wddm_shared_desc.h"
-/* 可共享分配的运行时私有数据（导出时写 D3D12 认得的一份，按全局句柄打开时
- * 从中取键控互斥） */
-#include "pan_wddm_rt_priv.h"
-#include "pan_wddm_keyed_mutex_status.h"
-#include "pan_wddm_rt_version.h"
+#include "util/os_misc.h"   /* os_get_option：一致性实验开关与详细日志的环境变量 */
+#include "c11/threads.h"    /* call_once：进程里只读一次一致性实验开关 */
 
-#include "util/macros.h"
-#include "util/os_misc.h"   /* os_get_option：让出阈值的环境变量 */
-#include "util/os_time.h"   /* OS_TIMEOUT_INFINITE */
-#include "c11/threads.h"    /* 已让出的 BO 被批次引用的线程本地记录 */
-
-#include "pan_kmod.h"
-#include "pan_kmod_backend.h"
-#include "pan_wddm_kmod.h"
-#include "pan_wddm_fence.h"   /* VM 时间线的 monitored fence 原语 */
-/* 设备结构 pan_wddm_kmod_dev 与 to_wddm_dev 在私有头里，与
- * pan_wddm_kmod_submit.c（组/提交/tiler heap）共用；本文件的 bo/vm 结构
- * 与 to_wddm_bo/to_wddm_vm 只有本文件用，定义在下面 */
+/* 平台类型、共享契约头、pan_kmod.h、pan_wddm_kmod.h 与驻留管理头都经私有头取 */
 #include "pan_wddm_kmod_priv.h"
-/* 置错误态的那一次补读设备状态的日志拼行（纯函数） */
-#include "pan_wddm_devstate_log.h"
-/* 传输表（struct pan_wddm_xport）与 KMT 传输实例声明 */
+/* 传输表（struct pan_wddm_xport）：PAN_WDDM_CALL 经它的函数指针发调用 */
 #include "pan_wddm_xport.h"
-#include "pan_wddm_kmod_video.h"   /* pan_wddm_kmod_video_dev_destroyed */
-#include "pan_wddm_kmod_video_paging.h"   /* pan_wddm_kmod_video_forget_paging_fence */
 /* 分配日志（ETW）的登记记录与事件——每个 BO 一条记录。
  * Linux 来宾没有 ETW（也无法链接 advapi32），包含与调用都在 Windows 档。 */
 #ifdef _WIN32
@@ -100,7 +57,10 @@ wddm_coh_diag_log_zeroed_at_exit(void)
              (unsigned)c.zeroed, (unsigned)c.total, (unsigned)c.not_zeroed);
 }
 
-/* 读一次环境变量。打开了标志时写一行标志列表；有不能识别的名字时写一行警告 */
+/* 读一次环境变量。打开了标志时写一行标志列表；有不能识别的名字时写一行警告。
+ * 环境变量设了且不为空时（只写 heap_max<N> 也算），这一行另写 tiler OOM 处理程序的
+ * 交接次序（oom_order_old、oom_order_a，都没写时是缺省的 b），板上一眼看出探针
+ * 用的是哪种次序；没有标志时列表写 none */
 static void
 wddm_coh_diag_read_env(void)
 {
@@ -113,12 +73,12 @@ wddm_coh_diag_read_env(void)
                 "first is \"%.*s\"; known names are desc_uncached, submit_dsb, "
                 "zeroed, pool_poison, heap_chunks3/4/5/8, tiling_wait_all, "
                 "frag_end_wait_all, frag_sync_log, frag_plist_snap, "
-                "frag_start_delay and vt_sync_system, unknown names are "
-                "ignored",
+                "frag_start_delay, vt_sync_system, oom_order_old, oom_order_a "
+                "and heap_max<N> (N 8..127), unknown names are ignored",
                 PAN_WDDM_COHERENCY_DIAG_ENV, env, (unsigned)p.unknown_count,
                 (int)p.first_unknown_len, p.first_unknown);
 
-   if (p.flags != 0) {
+   if (env != NULL && env[0] != 0) {
       unsigned name_count;
       const struct pan_wddm_coherency_diag_name *names =
          pan_wddm_coherency_diag_names(&name_count);
@@ -126,7 +86,7 @@ wddm_coh_diag_read_env(void)
       size_t len = 0;
 
       /* 打开的标志按对照表的次序用逗号连起来；表里的名字带分隔符合计不到 256
-       * 字节（十四个名字共 178 字节，十三条分隔符 13 字节） */
+       * 字节（十六个名字共 202 字节，十五条分隔符 15 字节） */
       list[0] = 0;
       for (unsigned i = 0; i < name_count; i++) {
          if (!(p.flags & names[i].flag))
@@ -136,7 +96,10 @@ wddm_coh_diag_read_env(void)
          if (len >= sizeof(list))
             break;
       }
-      mesa_logi("wddm: coherency diag: %s", list);
+      mesa_logi("wddm: coherency diag: %s; tiler oom order %s",
+                list[0] ? list : "none",
+                pan_wddm_coherency_diag_oom_order_name(
+                   pan_wddm_coherency_diag_oom_order(p.flags)));
    }
 
    coh_diag_flags = p.flags;

@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "VideoB10State.h"
+#include "VideoFormatLayout.h"
 
 static int g_fail = 0;
 static int g_pass = 0;

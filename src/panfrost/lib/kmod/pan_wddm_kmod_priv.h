@@ -5,14 +5,17 @@
 // 文档：UMC-KMOD
 
 /*
- * rk3588gpu-win：pan_wddm_kmod 两个翻译单元（pan_wddm_kmod.c = 设备/props/
- * BO/VA，；pan_wddm_kmod_submit.c = 组/提交/组状态/tiler heap）
- * 共用的私有定义。只放结构布局与内联换算，不放函数实现。
+ * rk3588gpu-win：kmod WDDM 后端各翻译单元（pan_wddm_*.c）共用的私有定义。
+ * 只放结构布局与内联换算，不放函数实现。
  *
- * 包含本头 = 引入主仓库共享契约头（driver/rk3588gpu_wddm.h /
- * rk3588gpu_uapi.h，ABI 4）与平台类型：Windows 档是
- * windows.h/d3dkmthk.h，Linux 来宾档是 pan_wddm_abi*.h——只对 wddm
- * kmod 后端内部可见；panvk 侧只看 pan_wddm_kmod.h（不引入 Windows 类型）。
+ * 包含本头即得平台类型（Windows 档是 windows.h/d3dkmthk.h，Linux 来宾档是
+ * pan_wddm_abi_*.h）、主仓库共享契约头（driver/rk3588gpu_wddm.h /
+ * rk3588gpu_uapi.h，ABI 4）、util/macros.h、util/list.h、pan_kmod.h、
+ * pan_wddm_kmod.h 与驻留管理头 pan_wddm_kmod_resid.h，.c 不再重复包含这些。
+ * 本头为 BO 结构里的 ETW 记录在 Windows 档包含 pan_wddm_umdetw.h，pan_wddm_kmod.h
+ * 又带进 pan_wddm_fence.h：这两个与传输表、共享描述块、运行时私有数据、视频等
+ * 专用头一样，由用到其函数与宏的 .c 自己包含。
+ * 只对 wddm kmod 后端内部可见；panvk 侧只看 pan_wddm_kmod.h（不引入 Windows 类型）。
  */
 
 #pragma once
@@ -390,7 +393,7 @@ pan_wddm_kmod_removed_release(struct pan_wddm_kmod_dev *wdev,
                               enum pan_wddm_release_kind kind, NTSTATUS nt,
                               uint64_t object, uint64_t size);
 
-/* 两翻译单元共用的 Escape 信封助手（定义在 pan_wddm_kmod.c；信封填充
+/* 两翻译单元共用的 Escape 信封助手（定义在 pan_wddm_kmod_util.c；信封填充
  * 同  前的 esc_send / submit_esc_send，D3DKMTEscape 调用走 xport->escape）。
  * hcontext = 0xC0A 的组上下文（GROUP_GET_STATE 按它定位），其余码传 0。
  * 返回通道 NTSTATUS；*status = 信封 status（nt != 0 时写 0）。 */
@@ -718,7 +721,7 @@ struct pan_wddm_kmod_bo {
    struct list_head rt_link;
    bool rt_linked;
 
-   /* 这块分配上"自有导入"与"打开来的导入"各有几次引用（pan_kmod.c 的
+   /* 这块分配上"自有导入"与"打开来的导入"各有几次引用（pan_wddm_bo.c 的
     * bo_import_wddm_locked 每次导入都调 pan_wddm_kmod_bo_note_import 记一次）。
     * 两侧都非 0 = 本进程打开自己建的分配：创建方销毁时不能再拿它的
     * hRTResource 发 Deallocate2（运行时随即回收那个句柄）：归属要交还，最后一次
@@ -1007,6 +1010,8 @@ NTSTATUS pan_wddm_vm_resv_unmap(struct pan_wddm_kmod_dev *wdev,
                                 uint64_t va, uint64_t size, UINT64 *fence);
 int pan_wddm_vm_add_va_window(struct pan_kmod_vm *vm, uint64_t *out_start,
                               uint64_t *out_size);
+int pan_wddm_vm_add_va_window_at(struct pan_kmod_vm *vm, uint64_t window_start,
+                                 uint64_t *out_size);
 bool pan_wddm_dev_can_add_va_windows(struct pan_kmod_dev *dev);
 struct pan_kmod_vm *pan_wddm_vm_create(struct pan_kmod_dev *dev,
                                        uint32_t flags, uint64_t va_start,
@@ -1032,7 +1037,7 @@ void pan_wddm_adapter_probe(const struct pan_wddm_xport *xport,
                             NTSTATUS open_nt, D3DKMT_HANDLE hAdapter,
                             uint64_t luid, struct pan_wddm_adapter_probe *p);
 
-/* pan_wddm_kmod.c */
+/* pan_wddm_kmod_util.c */
 void pan_wddm_log_host_alloc_failure(const char *what, size_t size);
 bool pan_wddm_dev_query(struct pan_wddm_kmod_dev *wdev, uint32_t type,
                         void *out, uint32_t out_size);

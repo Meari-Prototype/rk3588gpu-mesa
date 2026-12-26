@@ -40,6 +40,7 @@
  */
 
 #include <stdint.h>
+#include "vcodec_av1_cdf_data.h"
 
 /* default_partition_cdf：13 × 16 */
 const uint16_t vcodec_av1_cdf_data_partition[13][16] = {

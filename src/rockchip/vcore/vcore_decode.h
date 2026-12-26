@@ -247,7 +247,7 @@ struct VideoCoreDecNames
 };
 
 /* 各格式的块与跨帧状态（HEVC 的等 IRAP 帧，VP9 的三块、库状态与等关键帧，AV1 的
- * 布局、块、表面表、CDF 副本、等关键帧与在途作业）。结构在 vcore_decode.cpp。 */
+ * 布局、块、表面表、CDF 副本、等关键帧与在途作业）。结构在 vcore_decode_priv.h。 */
 struct VideoCoreDecFormat;
 
 /* 一个解码器。调用方清零后填"调用方填"的各项再调 VideoCoreDecBuild；其余各项由

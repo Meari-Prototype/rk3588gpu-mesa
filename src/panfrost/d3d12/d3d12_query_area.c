@@ -33,7 +33,7 @@
  *   （值 1；桩的值初始化的 0 是 COMPATIBLE_WITH_DEVICE，会告诉运行时任何序列化
  *   数据都与本设备兼容 [SDK: um/d3d12umddi.h]）。层级不低于 1.0（后端报告光追
  *   管线时的 1.2）时两项走真实回答：预建信息经 d3d12_rt_rules.h 核对构建
- *   输入再调后端表（d3d12_device.h 光线追踪一节）取三个大小，匹配标识从后端取本
+ *   输入再调后端表（d3d12_rt_backend.h 光线追踪一节）取三个大小，匹配标识从后端取本
  *   驱动的 32 字节标识经 d3d12_rt_check_driver_matching_identifier 比较。运行时在
  *   层级为 0 时也把这两项交给驱动（开发板实测），因此入口第一步是读层级，不是核对
  *   入参。结构类型 2（OMM 数组）的预建信息按直方图算（d3d12_rt_omm_*），匹配标识
@@ -58,6 +58,7 @@
 #include "d3d12_device.h"
 #include "d3d12_log.h"
 #include "d3d12_query_heap.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_rt_rules.h"
 
 /* 预建信息带 PERFORM_UPDATE 时补给核对与换算的源地址占位值：预建入参没有源
@@ -233,8 +234,8 @@ d3d12_query_check_driver_matching_identifier(
       unsigned char driver_identifier[D3D12_RT_DRIVER_IDENTIFIER_SIZE];
 
       if (dev == NULL || dev->backend == NULL ||
-          dev->backend->rt_driver_identifier == NULL ||
-          !dev->backend->rt_driver_identifier(dev, driver_identifier)) {
+          dev->backend->rt->rt_driver_identifier == NULL ||
+          !dev->backend->rt->rt_driver_identifier(dev, driver_identifier)) {
          D3D12_LOG_ONCE(key,
                         "pfnCheckDriverMatchingIdentifier: device %p "
                         "SerializedDataType=%u pIdentifier=%s "
@@ -259,10 +260,10 @@ d3d12_query_check_driver_matching_identifier(
        * 与 bvh/decode.comp；块数 0 是 OMM 数组）。 */
       if (status ==
              D3D12DDI_DRIVER_MATCHING_IDENTIFIER_INCOMPATIBLE_VERSION &&
-          dev->backend->rt_omm_driver_identifier != NULL) {
+          dev->backend->rt->rt_omm_driver_identifier != NULL) {
          unsigned char omm_identifier[D3D12_RT_DRIVER_IDENTIFIER_SIZE];
 
-         if (dev->backend->rt_omm_driver_identifier(dev, omm_identifier) &&
+         if (dev->backend->rt->rt_omm_driver_identifier(dev, omm_identifier) &&
              d3d12_rt_check_driver_matching_identifier(
                 SerializedDataType, pIdentifier, omm_identifier) ==
                 D3D12DDI_DRIVER_MATCHING_IDENTIFIER_COMPATIBLE_WITH_DEVICE)
@@ -369,7 +370,7 @@ d3d12_query_raytracing_prebuild_info(
          return;
       }
       if (dev == NULL || dev->backend == NULL ||
-          dev->backend->rt_omm_build_sizes == NULL) {
+          dev->backend->rt->rt_omm_build_sizes == NULL) {
          D3D12_LOG_ONCE("prebuild info no omm backend",
                         "pfnGetRaytracingAccelerationStructurePrebuildInfo: "
                         "device %p Type=2 (OPACITY_MICROMAP_ARRAY) Flags=0x%x "
@@ -379,7 +380,7 @@ d3d12_query_raytracing_prebuild_info(
                         (unsigned)pDesc->NumDescs);
          return;
       }
-      hr = dev->backend->rt_omm_build_sizes(dev, &omm, &sizes);
+      hr = dev->backend->rt->rt_omm_build_sizes(dev, &omm, &sizes);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("prebuild info omm backend failed",
                         "pfnGetRaytracingAccelerationStructurePrebuildInfo: "
@@ -462,7 +463,7 @@ d3d12_query_raytracing_prebuild_info(
       }
 
       if (dev == NULL || dev->backend == NULL ||
-          dev->backend->rt_build_sizes == NULL) {
+          dev->backend->rt->rt_build_sizes == NULL) {
          free(geometries);
          D3D12_LOG_ONCE("prebuild info no backend",
                         "pfnGetRaytracingAccelerationStructurePrebuildInfo: "
@@ -473,7 +474,7 @@ d3d12_query_raytracing_prebuild_info(
                         (unsigned)pDesc->Flags, (unsigned)pDesc->NumDescs);
          return;
       }
-      hr = dev->backend->rt_build_sizes(dev, &desc, &sizes);
+      hr = dev->backend->rt->rt_build_sizes(dev, &desc, &sizes);
       free(geometries);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("prebuild info backend failed",

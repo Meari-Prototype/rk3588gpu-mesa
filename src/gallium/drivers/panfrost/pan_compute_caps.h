@@ -7,7 +7,7 @@
  * 计算工作组上限：按架构算出的三个数，panfrost 屏与单测共用。
  *
  * pan_screen.c 的 panfrost_init_compute_caps 用本文件的函数填 pipe_compute_caps；
- * src/panfrost/lib/kmod/pan_compute_caps_test.c 直接调它与开发板 Vulkan 驱动的报值
+ * src/gallium/drivers/panfrost/pan_compute_caps_test.c 直接调它与开发板 Vulkan 驱动的报值
  * 对照。把取值放进头文件里的纯函数，是为了让两边用同一份判定。
  *
  * 取值依据：

@@ -50,6 +50,12 @@
  *      7x4）在这一档放行；上限 15 mip / 2048 层恰好取满收、越界拒；开发板 dwm
  *      的 1 mip、1 层原样仍收；魔数、版本、采样数、行距不对齐（非 64 的倍数）、
  *      非线性、长度不足逐项拒。
+ *  15. 运行时私有数据的比对（用例 31）：D3D12 自建的提交缓冲（样本库 buffer 的原文
+ *      与描述块，头部全 0）按 NT 句柄导入后，打包与内核交回的原文逐双字比，记本
+ *      进程的结论：同族版本原文相同记 EQUAL（比 39 个）；改一个要比的双字记
+ *      DIFFERENT（偏移与两边的值）；描述块带 VK_EXPORT、原文 104 字节不比；已有
+ *      结论时不改；核实版本照样记 EQUAL；不同族版本不记。导入结果与句柄关闭次数
+ *      不变。版本一律注入，组末恢复并清掉结论。
  *
  * 每次失败都要求：本次打开得到的资源句柄被关掉（不泄漏），且不按句柄表销毁
  * 分配（D3D 侧的分配一个字节都不动）。
@@ -64,10 +70,15 @@
 
 #include "pan_kmod.h"
 #include "pan_wddm_xport.h"
+#include "pan_wddm_kmod.h"
 #include "rk3588gpu_wddm.h"   /* RKG_SURF_PRIV / RKG_ALLOC_PRIV2：-I driver/ */
 /* 资源级私有数据 56 字节之后是描述块（只读包含，打包函数给用例造
  * 一份与 D3D12 建的一样的私有数据） */
 #include "pan_wddm_shared_desc.h"
+/* 运行时私有数据的比对（第 15 项）：样本库的原文与描述块、系统运行时版本的注入
+ * 与本进程的比对结论 */
+#include "pan_wddm_rt_priv_samples.h"
+#include "pan_wddm_rt_version.h"
 
 /* D3D 打开档的资源级私有数据核对（pan_wddm_kmod.c，D3D-RES-SHR
  * 的头不在本次文件范围，声明自写，同 pan_wddm_kmod_bo_import_shared_nt_handle
@@ -116,6 +127,10 @@ static struct {
    RKG_SURF_PRIV surf;
    RKG_ALLOC_PRIV2 alloc;
    enum fake_alloc_ret alloc_ret;
+   /* 运行时私有数据的原文：不为空时 Open 原样拷它（最多 runtime_priv_size 字节），
+    * 为空时照旧填 0xA5 */
+   const void *runtime_priv;
+   uint32_t runtime_priv_len;
 
    /* 记录 */
    unsigned query_calls, open_calls, destroy_calls, unlock_calls;
@@ -314,9 +329,15 @@ fake_open_resource(void *ctx, D3DKMT_OPENRESOURCEFROMNTHANDLE *args)
        (args->KeyedMutexPrivateRuntimeDataSize && !args->pKeyedMutexPrivateRuntimeData))
       return FAKE_STATUS_INVALID_PARAMETER;
 
-   /* 运行时私有数据：内容本测试不看，填个图样表示写过 */
-   if (fake.runtime_priv_size)
+   /* 运行时私有数据：用例给了原文时原样拷（第 15 项的比对），否则内容本测试
+    * 不看，填个图样表示写过 */
+   if (fake.runtime_priv_size && fake.runtime_priv != NULL) {
+      memset(args->pPrivateRuntimeData, 0, fake.runtime_priv_size);
+      memcpy(args->pPrivateRuntimeData, fake.runtime_priv,
+             MIN2(fake.runtime_priv_len, fake.runtime_priv_size));
+   } else if (fake.runtime_priv_size) {
       memset(args->pPrivateRuntimeData, 0xA5, fake.runtime_priv_size);
+   }
 
    /* 资源级：RKG_SURF_PRIV 原样拷回（资源级比结构短时只拷存着的那么多） */
    fake_copy_res_priv(args->pResourcePrivateDriverData);
@@ -677,6 +698,25 @@ fake_reset(void)
    fake.alloc_ret = FAKE_ALLOC_RET_OI_INTO_TOTAL;
    fake_board_create_dwm();
    xp_fill();
+}
+
+/* D3D12 自建的共享对象（第 15 项）：头部 56 字节全 0（D3D12 建的堆与提交缓冲），
+ * 之后是 D3D12 用户态驱动写的描述块；分配级 Size 取描述块的堆大小
+ * （pan_wddm_shared_desc_check 按它核）；运行时私有数据取给定的原文 */
+static void
+fake_d3d12_created(const struct pan_wddm_shared_desc *desc, const uint32_t *rt,
+                   uint32_t rt_bytes)
+{
+   fake_reset();
+   fake_board_kmt_import();
+   memset(&fake.surf, 0, sizeof(fake.surf));
+   memset(fake.res_extra, 0, sizeof(fake.res_extra));
+   memcpy(fake.res_extra, desc, sizeof(*desc));
+   fake.res_priv_size = PAN_WDDM_SHARED_PRIV_BYTES;
+   fake.alloc.Size = desc->heap_byte_size;
+   fake.runtime_priv = rt;
+   fake.runtime_priv_len = rt_bytes;
+   fake.runtime_priv_size = rt_bytes;
 }
 
 int
@@ -1630,6 +1670,148 @@ main(void)
       CHECK(import.surf.pitch == 320);
       pan_kmod_bo_put(bo);
       CHECK(fake.destroy_calls == 1 && fake.destroy_resource == FAKE_HRESOURCE);
+   }
+
+   /* 31. 运行时私有数据的比对（覆盖第 15 项）：D3D12 自建的提交缓冲（样本库的
+    *      buffer：头部 56 字节全 0、描述块不带 VK_EXPORT、运行时私有数据 280 字节）
+    *      按 NT 句柄导入成功之后，打包与运行时交回的原文逐双字比，第一次可比的比对
+    *      定下本进程的结论。版本一律注入，组末恢复按文件读并清掉结论 */
+   {
+      static const struct pan_wddm_rt_version same_family = {
+         .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+         .path = "C:\\Windows\\System32\\D3D12Core.dll",
+      };
+      static const struct pan_wddm_rt_version verified = {
+         .found = true, .ms = 0x000A0000u, .ls = 0x65F424F1u,
+         .path = "C:\\Windows\\System32\\D3D12Core.dll",
+      };
+      static const struct pan_wddm_rt_version other_build = {
+         .found = true, .ms = 0x000A0000u, .ls = 0x66580001u,
+         .path = "C:\\Windows\\System32\\D3D12Core.dll",
+      };
+      const struct pan_wddm_shared_src src = {
+         .type = PAN_WDDM_SHARED_SRC_NT_HANDLE,
+         .nt_handle = FAKE_NT_HANDLE,
+      };
+      const struct pan_wddm_rt_sample *s = NULL;
+      struct pan_wddm_shared_desc desc;
+      struct pan_wddm_rt_family_note note;
+      uint32_t rt[PAN_WDDM_RT_PRIV_DWORDS];
+      const uint32_t width = 0xB0u + PAN_WDDM_RT_RES_OFF_WIDTH;
+
+      for (size_t i = 0; i < PAN_WDDM_RT_SAMPLE_COUNT; i++) {
+         if (strcmp(pan_wddm_rt_samples[i].object, "buffer") == 0) {
+            s = &pan_wddm_rt_samples[i];
+            break;
+         }
+      }
+      CHECK(s != NULL);
+      if (s != NULL) {
+         s->desc(&desc);
+
+         /* a. 同族版本，原文与样本相同：导入照常，结论 EQUAL、比了 39 个 */
+         pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, &same_family);
+         pan_wddm_rt_family_reset_for_test();
+         fake_d3d12_created(&desc, s->dwords, PAN_WDDM_RT_PRIV_BYTES);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         CHECK(fake.open_calls == 1 && fake.open_rt_size == PAN_WDDM_RT_PRIV_BYTES);
+         note = pan_wddm_rt_family_get();
+         CHECK(note.verdict == PAN_WDDM_RT_FAMILY_EQUAL);
+         CHECK(note.compared == 39);
+         CHECK(note.ms == same_family.ms && note.ls == same_family.ls);
+         CHECK(strcmp(note.object, "buffer") == 0);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.destroy_calls == 1 && fake.destroy_resource == FAKE_HRESOURCE);
+         CHECK(fake.destroy_count == 0);
+
+         /* b. 改一个要比的双字（资源块 Width）：结论 DIFFERENT，偏移与两边的值对 */
+         memcpy(rt, s->dwords, sizeof(rt));
+         rt[width / 4u] += 1u;
+         pan_wddm_rt_family_reset_for_test();
+         fake_d3d12_created(&desc, rt, sizeof(rt));
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         note = pan_wddm_rt_family_get();
+         CHECK(note.verdict == PAN_WDDM_RT_FAMILY_DIFFERENT);
+         CHECK(note.bad_off == width && note.mine == s->dwords[width / 4u] &&
+               note.theirs == s->dwords[width / 4u] + 1u);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.destroy_calls == 1);
+
+         /* c. 描述块带 VK_EXPORT（Vulkan 导出的，不是 D3D12 自建）、运行时私有
+          *    数据 104 字节：不比，仍为 PENDING */
+         pan_wddm_rt_family_reset_for_test();
+         {
+            struct pan_wddm_shared_desc vk = desc;
+
+            vk.flags |= PAN_WDDM_SHARED_DESC_F_VK_EXPORT;
+            fake_d3d12_created(&vk, s->dwords, PAN_WDDM_RT_PRIV_BYTES);
+            bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                                WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+            CHECK(bo != NULL);
+            CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_PENDING);
+            if (bo)
+               pan_kmod_bo_put(bo);
+         }
+         fake_d3d12_created(&desc, s->dwords, 104);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         CHECK(fake.open_rt_size == 104);
+         CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_PENDING);
+         if (bo)
+            pan_kmod_bo_put(bo);
+
+         /* d. 已有结论（EQUAL）时再导入一份不同的：结论不变（先到先得） */
+         fake_d3d12_created(&desc, s->dwords, PAN_WDDM_RT_PRIV_BYTES);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_EQUAL);
+         fake_d3d12_created(&desc, rt, sizeof(rt));
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         note = pan_wddm_rt_family_get();
+         CHECK(note.verdict == PAN_WDDM_RT_FAMILY_EQUAL && note.bad_off == 0);
+
+         /* e. 核实版本：照样比对、记 EQUAL（活数据上的正对照） */
+         pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, &verified);
+         pan_wddm_rt_family_reset_for_test();
+         fake_d3d12_created(&desc, s->dwords, PAN_WDDM_RT_PRIV_BYTES);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         note = pan_wddm_rt_family_get();
+         CHECK(note.verdict == PAN_WDDM_RT_FAMILY_EQUAL && note.compared == 39);
+         CHECK(note.ls == verified.ls);
+         if (bo)
+            pan_kmod_bo_put(bo);
+
+         /* f. 不同族版本（10.0.26200.1）：不记结论 */
+         pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
+                                          &other_build);
+         pan_wddm_rt_family_reset_for_test();
+         fake_d3d12_created(&desc, s->dwords, PAN_WDDM_RT_PRIV_BYTES);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, NULL);
+         CHECK(bo != NULL);
+         CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_PENDING);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.destroy_calls == 1);
+      }
+      pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, NULL);
+      pan_wddm_rt_family_reset_for_test();
    }
 
    pan_kmod_dev_destroy(dev);

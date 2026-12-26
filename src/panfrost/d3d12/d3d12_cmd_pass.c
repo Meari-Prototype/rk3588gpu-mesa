@@ -9,7 +9,7 @@
  * 渲染通道推断的前端实现（模块文档 rk3588gpu-win/docs/d3d12/render-targets/pass-inference/）。
  *
  * 通道状态（struct d3d12_cmd_pass，d3d12_cmd_pass.h）内嵌在命令列表对象里
- * （d3d12_cmd_list.c）：open 表示当前命令缓冲里开着一个渲染通道，binding 是
+ * （d3d12_cmd_list_state.h）：open 表示当前命令缓冲里开着一个渲染通道，binding 是
  * 开通道时的附件快照。四个时机推进状态：绘制一侧的开通道请求
  * （d3d12_cmd_pass_open_for_binding：绑定相同不动，不同先结束再开，没开直接
  * 开）；两个公共解析回真之前与关闭录全屏障之前（d3d12_cmd_pass_end：没开不
@@ -144,6 +144,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_query.h"
 #include "d3d12_cmd_rt.h"
@@ -375,7 +376,7 @@ cmd_pass_begin_backend_ok(D3D12DDI_HCOMMANDLIST hCommandList,
                           struct d3d12_device *dev, const char *where)
 {
    if (dev != NULL && dev->backend != NULL &&
-       dev->backend->cmd_begin_rendering != NULL)
+       dev->backend->cmd->cmd_begin_rendering != NULL)
       return true;
 
    D3D12_LOG_ONCE("no begin rendering backend",
@@ -427,7 +428,7 @@ cmd_pass_hand_off_forced(struct d3d12_cmd_pass *pass,
       return true;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_set_forced_sample_count == NULL) {
+       dev->backend->cmd->cmd_set_forced_sample_count == NULL) {
       D3D12_LOG_ONCE("no forced sample count backend",
                      "%s: this build has no command backend to set the forced "
                      "sample count, command list %p: ForcedSampleCount=%u is not "
@@ -438,7 +439,7 @@ cmd_pass_hand_off_forced(struct d3d12_cmd_pass *pass,
       return false;
    }
 
-   hr = dev->backend->cmd_set_forced_sample_count(dev, cmdbuf, forced);
+   hr = dev->backend->cmd->cmd_set_forced_sample_count(dev, cmdbuf, forced);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("set forced sample count backend failed",
                      "%s: command list %p: backend cmd_set_forced_sample_count "
@@ -546,7 +547,7 @@ cmd_pass_end_sync(const struct d3d12_cmd_pass *pass,
    if (!d3d12_cmd_pass_end_sync_masks(pass->binding, &sync))
       return true;
 
-   if (dev->backend->cmd_barrier == NULL) {
+   if (dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("no pass end barrier backend",
                      "d3d12_cmd_pass_end: this build has no command backend "
                      "barrier, command list %p: the attachment writes of the "
@@ -557,7 +558,7 @@ cmd_pass_end_sync(const struct d3d12_cmd_pass *pass,
       return false;
    }
 
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, sync.src_stages,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, sync.src_stages,
                                   sync.src_access, sync.dst_stages,
                                   sync.dst_access);
    if (FAILED(hr)) {
@@ -607,7 +608,7 @@ d3d12_cmd_pass_end(struct d3d12_cmd_pass *pass,
       return false;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_end_rendering == NULL) {
+       dev->backend->cmd->cmd_end_rendering == NULL) {
       D3D12_LOG_ONCE("no end rendering backend",
                      "d3d12_cmd_pass_end: this build has no command backend, "
                      "the rendering pass open on command list %p cannot be "
@@ -617,7 +618,7 @@ d3d12_cmd_pass_end(struct d3d12_cmd_pass *pass,
       return false;
    }
 
-   hr = dev->backend->cmd_end_rendering(dev, cmdbuf);
+   hr = dev->backend->cmd->cmd_end_rendering(dev, cmdbuf);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("pass end backend failed",
                      "d3d12_cmd_pass_end: command list %p: backend "
@@ -701,7 +702,7 @@ cmd_pass_begin(struct d3d12_cmd_pass *pass, D3D12DDI_HCOMMANDLIST hCommandList,
    if (hand_off_forced &&
        !cmd_pass_hand_off_forced(pass, hCommandList, dev, cmdbuf, forced, where))
       return false;
-   hr = dev->backend->cmd_begin_rendering(dev, cmdbuf, &params);
+   hr = dev->backend->cmd->cmd_begin_rendering(dev, cmdbuf, &params);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("pass begin backend failed",
                      "%s: command list %p: backend cmd_begin_rendering "
@@ -929,7 +930,7 @@ d3d12_cmd_pass_open_explicit(struct d3d12_cmd_pass *pass,
          params.depth_stencil_view = NULL;
    }
 
-   hr = dev->backend->cmd_begin_rendering(dev, cmdbuf, &params);
+   hr = dev->backend->cmd->cmd_begin_rendering(dev, cmdbuf, &params);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("pass begin explicit backend failed",
                      "d3d12_cmd_pass_open_explicit: command list %p: "
@@ -1036,7 +1037,7 @@ cmd_pass_pending_execute(struct d3d12_cmd_pass *pass,
    }
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_begin_rendering == NULL) {
+       dev->backend->cmd->cmd_begin_rendering == NULL) {
       D3D12_LOG_ONCE("no begin rendering backend for a deferred clear",
                      "cmd_pass_pending_execute: this build has no command "
                      "backend, the deferred clear on command list %p is not "
@@ -1064,7 +1065,7 @@ cmd_pass_pending_execute(struct d3d12_cmd_pass *pass,
       memset(pass->binding, 0, sizeof(*pass->binding));
    }
 
-   hr = dev->backend->cmd_begin_rendering(dev, cmdbuf, &params);
+   hr = dev->backend->cmd->cmd_begin_rendering(dev, cmdbuf, &params);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("deferred clear begin rendering failed",
                      "cmd_pass_pending_execute: command list %p: backend "

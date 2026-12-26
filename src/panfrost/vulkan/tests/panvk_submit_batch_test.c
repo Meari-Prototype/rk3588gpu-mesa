@@ -711,6 +711,12 @@ sb_env_init(void)
    util_dynarray_init(&sb_offline.kmod_dev.pending_bo_syncs.array, NULL);
    sb_offline.dev.kmod.dev = &sb_offline.kmod_dev;
    sb_offline.dev.kmod.vm = &sb_vm;
+#ifdef PAN_WDDM
+   /* 真设备在 panvk_vX_device.c 里初始化私有 BO 的延迟释放表；这里的设备是手搭
+    * 的，补上，否则建 BO 前顺手回收（panvk_priv_bo_retire_flush）会遍历全零的
+    * 链表头。 */
+   panvk_retire_init(&sb_offline.dev.retire);
+#endif
 
    /* Failure injection must not enter the first-failure VA/logging path,
     * which expects the full device VA heap to be initialized. */

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 # 文档：VID-REG-AV1
 
-"""从主线 rockchip_av1_entropymode.c 的表段生成 vcodec_av1_cdf_data.c。
+"""从主线 rockchip_av1_entropymode.c 的表段生成 vcodec_av1_cdf_data.c，同时生成
+同名的 .h（只放 extern 声明）。
 
 主线 Linux 的 drivers/media/platform/verisilicon/rockchip_av1_entropymode.c
 第 1～15 行声明 BSD-2-Clause（AOM 2016）与 AOM 专利许可 1.0，第 60～4196 行
@@ -11,12 +12,15 @@
 CDF，eob_extra 的上下文数与 libaom 不同。
 
 本脚本只读该文件的表段，求值 AOM_CDFn / ICDF 宏后按本库自己的硬件事先声明的
-维数展开，生成一份数值数组。生成的文件保留 AOM 的版权行、BSD-2 全文与专利
-许可说明；本库的硬件布局结构在 vcodec_av1.h 里自写。
+维数展开，生成一份数值数组。生成的 .c 保留 AOM 的版权行、BSD-2 全文与专利
+许可说明；本库的硬件布局结构在 vcodec_av1.h 里自写。同名的 .h 只有本脚本给出的
+表名与维数（不含 AOM 的数值），.c 与使用方 vcodec_av1_cdf.c 都包含它，定义与
+声明不一致时编译报错。
 
 用法：
   python -I vcodec_av1_cdf_import.py --source <rockchip_av1_entropymode.c> \
       --output <vcodec_av1_cdf_data.c>
+      同时在 --output 旁生成同名的 .h（只放 extern 声明）
   python -I vcodec_av1_cdf_import.py --source ... --check-mpp <av1d_entropy.c> \
       --check-mesa <ac_vcn_av1_default.h>
 
@@ -31,6 +35,7 @@ import argparse
 import collections
 import hashlib
 import math
+import os
 import re
 import sys
 
@@ -388,15 +393,43 @@ LICENSE_HEADER = """\
 """
 
 
+# 同名声明头的文件头：只有本脚本给出的表名与维数，不含 AOM 的数值，按本库 MIT 署名。
+DECL_HEADER = """/*
+ * Copyright © 2026 Meari
+ * SPDX-License-Identifier: MIT
+ */
+// 文档：VID-REG-AV1
+
+/*
+ * 本文件由 vcodec_av1_cdf_import.py 生成，不要手改。
+ * {data_c} 里 {count} 张默认 CDF 表的声明。维数按 vcodec_av1.h 的硬件布局结构体写：
+ * {data_c} 与 vcodec_av1_cdf.c 都包含本头，定义与声明不一致时编译报错；
+ * 每张表与结构体字段的大小由 vcodec_av1_cdf.c 的 _Static_assert 核对。只有声明，不含数据。
+ */
+
+#ifndef {guard}
+#define {guard}
+
+#include <stdint.h>
+
+"""
+
+
 def generate(source_path, output_path):
     text, raw = read_text(source_path)
     sha256 = hashlib.sha256(raw).hexdigest()
     tables = parse_tables(source_path)
+    header_path = os.path.splitext(output_path)[0] + ".h"
+    header_name = os.path.basename(header_path)
+    guard = re.sub(r"[^0-9A-Za-z]", "_", header_name).upper()
 
     lines = []
     lines.append(LICENSE_HEADER.format(first=SOURCE_FIRST_LINE,
                                        last=SOURCE_LAST_LINE, sha256=sha256))
     lines.append("#include <stdint.h>\n")
+    lines.append("#include \"%s\"\n" % header_name)
+    hlines = [DECL_HEADER.format(data_c=os.path.basename(output_path),
+                                 count=len(TABLES), guard=guard)]
     total_values = 0
     for source_name, suffix, dims in TABLES:
         if source_name not in tables:
@@ -406,15 +439,20 @@ def generate(source_path, output_path):
         if any(v < 0 or v > 32768 for v in values):
             raise ValueError("value out of range in %s" % source_name)
         total_values += len(values)
-        decl = "const uint16_t %s%s%s = " % (
+        decl = "const uint16_t %s%s%s" % (
             DATA_PREFIX, suffix, "".join("[%d]" % d for d in dims))
         lines.append("\n/* %s：%s */\n" % (
             source_name, " × ".join(str(d) for d in dims)))
-        lines.append(decl + format_values(values, dims, 0) + ";\n")
+        lines.append(decl + " = " + format_values(values, dims, 0) + ";\n")
+        hlines.append("extern %s;\n" % decl)
+    hlines.append("\n#endif /* %s */\n" % guard)
     with open(output_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("".join(lines))
+    with open(header_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("".join(hlines))
     print("generated %s: %d tables, %d values" %
           (output_path, len(TABLES), total_values))
+    print("generated %s: %d declarations" % (header_path, len(TABLES)))
 
 
 def cdf_groups(group):
@@ -582,7 +620,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="generate AV1 default CDF data")
     parser.add_argument("--source", required=True,
                         help="rockchip_av1_entropymode.c")
-    parser.add_argument("--output", help="generated vcodec_av1_cdf_data.c")
+    parser.add_argument("--output", help="generated vcodec_av1_cdf_data.c "
+                        "(the declaration header .h is written next to it)")
     parser.add_argument("--check-mpp", help="MPP av1d_entropy.c")
     parser.add_argument("--check-mesa", help="mesa ac_vcn_av1_default.h")
     args = parser.parse_args(argv)

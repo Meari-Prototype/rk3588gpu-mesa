@@ -30,6 +30,9 @@
  *      一条、地址分配器收到一次调用（0x110000000、0x30000），建成行写
  *      "2 requested, 1 after merging, 1 reserved"；堆外的一组一条也不交下去，
  *      丢弃条数与第一条的原因各写一行。
+ *      数据窗口径（假后端的 address_stats 报 data_window_size 非 0，模块文档
+ *      memory/gpu-va/）下首窗外的范围按整个 64 位地址空间合并、原样交给地址分配器，
+ *      不在前端丢弃，写数据窗口径那一行；缺省口径照旧裁剪。
  *   7c. 有一条预留占不住时建设备失败：返回 E_INVALIDARG，失败行把预留算作第 5 步
  *      （共 7 步），已建成的四步按相反次序拆掉；范围本身与汇总各写一行，两个数组
  *      已释放，存活设备数不变。
@@ -859,8 +862,53 @@ case_reserve_merge(void)
                        "the GPU address heap"));
    CHECK(sink_contains("pfnCreateDevice: reserve ranges: 1 requested, 0 after "
                        "merging, 0 reserved"));
+   CHECK(!sink_contains("data-window mode"));
    destroy_device();
    CHECK(d3d12_device_live_count() == 0);
+
+   /* 数据窗口径（后端的 address_stats 报 data_window_size 非 0，模块文档
+    * memory/gpu-va/）：首窗外的范围按整个 64 位地址空间合并，原样交给
+    * address_reserve，由 PanVK 按 4 GiB 窗切段、按地址开数据窗；前端不丢弃，
+    * 写的是数据窗口径那一行。首窗里的一条与首窗外的两条（其中两条相邻合并）。 */
+   {
+      D3D12DDI_GPU_VIRTUAL_ADDRESS_RANGE three[3];
+
+      memset(three, 0, sizeof(three));
+      three[0].StartAddress = 0x300000000ull;
+      three[0].SizeInBytes = 0x10000;
+      three[1].StartAddress = 0x300010000ull;
+      three[1].SizeInBytes = 0x20000;
+      three[2].StartAddress = 0x110000000ull;
+      three[2].SizeInBytes = 0x10000;
+      args_board(&args);
+      args.pReserveRanges = three;
+      args.NumReserveRanges = 3;
+
+      d3d12_fake_backend_reset();
+      d3d12_fake_backend_set_data_windows(true);
+      sink_reset();
+      CHECK(d3d12_device_create(hAdapter, &args) == S_OK);
+      CHECK(dev_mem.num_reserve_ranges == 3);
+      CHECK(dev_mem.num_merged_reserve_ranges == 2);
+      CHECK(d3d12_fake_backend_reserve_count() == 2);
+      d3d12_fake_backend_reserve(0, &address, &size);
+      CHECK(address == 0x110000000ull && size == 0x10000);
+      d3d12_fake_backend_reserve(1, &address, &size);
+      CHECK(address == 0x300000000ull && size == 0x30000);
+      CHECK(sink_contains("pfnCreateDevice: reserve ranges: 3 range(s) are "
+                          "rounded, sorted and merged over the whole GPU "
+                          "address space (data-window mode: the backend opens "
+                          "data windows of 0x0000000100000000 bytes at given "
+                          "addresses); the first-window GPU address heap is "
+                          "0x0000000102000000 + 0x00000000fe000000"));
+      CHECK(!sink_contains("reserve range(s) dropped"));
+      CHECK(!sink_contains("no part inside the GPU address heap"));
+      CHECK(sink_contains("pfnCreateDevice: reserve ranges: 3 requested, 2 "
+                          "after merging, 2 reserved"));
+      destroy_device();
+      CHECK(d3d12_device_live_count() == 0);
+      d3d12_fake_backend_set_data_windows(false);
+   }
 }
 
 /* ---- 7c. 有一条预留不成时建设备失败 ---- */

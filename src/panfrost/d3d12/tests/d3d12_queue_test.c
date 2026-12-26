@@ -77,6 +77,7 @@ typedef LONG NTSTATUS;
 #include "d3d12_ddi_areas.h"
 #include "d3d12_caps.h"
 #include "d3d12_cmd_list.h"
+#include "d3d12_cmd_pool.h"
 #include "d3d12_device.h"
 #include "d3d12_fake_backend.h"
 #include "d3d12_fake_rt.h"
@@ -84,6 +85,7 @@ typedef LONG NTSTATUS;
 #include "d3d12_policy.h"
 #include "d3d12_queue.h"
 #include "d3d12_queue_rules.h"
+#include "d3d12_reserved.h"
 #include "d3d12_video_facts.h"
 #include "d3d12_video_queue_rules.h"
 
@@ -1578,7 +1580,7 @@ case_timestamp_unavailable(void)
 /* 一张命令列表对象：可提交对象是首成员，其余字段不参与前端校验。
  *
  * 提交入口的标记收集经 d3d12_cmd_list_marker_view 读列表对象，用例的假对象要让
- * 那一次读落在自己的内存里：魔数取 d3d12_cmd_list.c 的 D3D12_CMD_LIST_MAGIC
+ * 那一次读落在自己的内存里：魔数取 d3d12_cmd_list_state.h 的 D3D12_CMD_LIST_MAGIC
  * （0x54534C43），其后留足一个真实列表对象的字节数（320 个 uint64_t，与
  * d3d12_cmd_list_test 的 LIST_MEM_U64 同量；那里的私有大小断言覆盖它）。marked
  * 为零时视图回"没有历史缓冲"，与真实的不带标记的列表同一结论。 */
@@ -2878,6 +2880,426 @@ case_removed_concurrent_submit(void)
    destroy_queue(a.mem);
 }
 
+/* 提交成功处把本批列表所属命令池的最后提交点记到池上（ISS-UMC-KMOD-T564）：
+ * 真池、真录制器、真列表录好关闭后经 pfnExecuteCommandLists 交出，池上记下提交
+ * 点与后端队列；之后把已完成点设在提交点之前，pfnResetCommandPool 被闸住（不调
+ * 后端复位、写原因、记待补做）。 */
+static void
+case_pool_point_on_submit(void)
+{
+   static uint64_t list_mem[320];
+   D3D12DDI_HCOMMANDLIST handles[1];
+   D3D12DDI_HCOMMANDPOOL_0040 hPool;
+   D3D12DDI_HDEVICE hDevice = make_device();
+   struct d3d12_cmd_pool *pool =
+      (struct d3d12_cmd_pool *)marker_pool_mem;
+   uint64_t point;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_rt_reset_records(&rt);
+   sink_reset();
+   if (dev_mem.adapter == NULL)
+      marker_case_open_adapter();
+   CHECK(d3d12_cmd_list_private_size() <= sizeof(list_mem));
+
+   memset(marker_pool_mem, 0, sizeof(marker_pool_mem));
+   memset(marker_recorder_mem, 0, sizeof(marker_recorder_mem));
+   memset(list_mem, 0, sizeof(list_mem));
+   memset(queue_mem, 0, sizeof(queue_mem));
+   CHECK(cmd_pool_create(marker_pool_mem) == S_OK);
+   CHECK(cmd_recorder_create(marker_recorder_mem,
+                             D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   cmd_recorder_set_target(marker_recorder_mem, marker_pool_mem);
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                      (void *)(uintptr_t)0x6A61, queue_mem) == S_OK);
+   CHECK(cmd_list_create_real(list_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                              (D3D12DDI_COMMAND_LIST_FLAGS)0x0, &rt) == S_OK);
+   cmd_list_reset_real(list_mem, marker_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   cmd_list_close_real(list_mem);
+
+   memset(handles, 0, sizeof(handles));
+   handles[0].pDrvPrivate = list_mem;
+   execute_handles(queue_mem, handles, 1);
+   CHECK(submit_call_count() == 1);
+   point = d3d12_queue_last_point((const struct d3d12_queue *)queue_mem);
+   CHECK(point != 0);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+
+   /* 已完成点在提交点之前：池复位被闸住，后端没收到复位，写原因。 */
+   d3d12_fake_backend_set_completed_point(point - 1);
+   sink_reset();
+   memset(&hPool, 0, sizeof(hPool));
+   hPool.pDrvPrivate = marker_pool_mem;
+   core_table.pfnResetCommandPool(hDevice, hPool);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(sink_contains("pfnResetCommandPool: command pool"));
+   CHECK(sink_contains("is not complete"));
+   CHECK(sink_contains("reset is pending"));
+
+   /* 点完成之后拆池照常完成；拆队列清掉该队列上的点记录。 */
+   d3d12_fake_backend_set_completed_point(point);
+   cmd_list_destroy_real(list_mem);
+   destroy_queue(queue_mem);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   cmd_recorder_destroy(marker_recorder_mem);
+   cmd_pool_destroy(marker_pool_mem);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+}
+
+/* 真实提交路径下的设备提交点提供者（ISS-UMC-KMOD-T564 的 B1）：两张真队列各
+ * 交一批后，提交点提供者（d3d12_queue.c 注册给 panvk 的同一对回调）给出各自的
+ * (稳定队列槽键, last_point)；点未完成时 done 假、完成后真；再交一批点随提交
+ * 前进，新点未完成、到点后为真，同一队列的键在两次快照间不变。队列拆掉后该键
+ * 仍是有效槽（标 GONE）：判点按已完成、不再访问假后端已拆的哨兵队列（F1/F3）。 */
+static void
+case_retire_points_provider(void)
+{
+   static uint64_t queue_b[64];
+   static void *cmdbufs[1] = { (void *)(uintptr_t)0xB10 };
+   struct test_cmdlist list_3d, list_c;
+   struct d3d12_queue *qa = (struct d3d12_queue *)queue_mem;
+   struct d3d12_queue *qb = (struct d3d12_queue *)queue_b;
+   struct d3d12_retire_point points[8];
+   const void *ka = NULL, *kb = NULL;
+   uint64_t pa, pb, pa2;
+   unsigned n, i;
+   int seen_a = 0, seen_b = 0, gone_before, done_before;
+   void *saved_logical_device;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_backend_set_distinct_queues(true);
+   d3d12_fake_rt_reset_records(&rt);
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   /* 本用例的队列是假后端的哨兵，不是真的 PanVK 队列（没有完成时间线）：把逻辑
+    * 设备置空让 done 回退到假后端的 queue_point_done 替身；生产路径逻辑设备非空，
+    * done 直读时间线、不进内核（见 d3d12_queue.c 的 d3d12_queue_point_done_key）。 */
+   saved_logical_device = (void *)dev_mem.logical_device;
+   dev_mem.logical_device = NULL;
+   sink_reset();
+   memset(queue_mem, 0, sizeof(queue_mem));
+   memset(queue_b, 0, sizeof(queue_b));
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                      (void *)(uintptr_t)0xB100, queue_mem) == S_OK);
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE,
+                      (void *)(uintptr_t)0xB101, queue_b) == S_OK);
+
+   init_cmdlist(&list_3d, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                D3D12DDI_COMMAND_LIST_TYPE_DIRECT, true, cmdbufs, 1);
+   init_cmdlist(&list_c, D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE,
+                D3D12DDI_COMMAND_LIST_TYPE_DIRECT, true, cmdbufs, 1);
+   execute_lists(queue_mem, &list_3d, 1);
+   execute_lists(queue_b, &list_c, 1);
+   CHECK(submit_call_count() == 2);
+
+   pa = d3d12_queue_last_point(qa);
+   pb = d3d12_queue_last_point(qb);
+   CHECK(pa != 0 && pb != 0 && pa < pb);
+
+   memset(points, 0, sizeof(points));
+   n = d3d12_queue_retire_points_for_test(&dev_mem, points, 8);
+   CHECK(n == 2);
+   for (i = 0; i < n; i++) {
+      if (points[i].point == pa) {
+         seen_a++;
+         ka = points[i].key;
+      }
+      if (points[i].point == pb) {
+         seen_b++;
+         kb = points[i].key;
+      }
+   }
+   CHECK(seen_a == 1 && seen_b == 1);
+   CHECK(ka != NULL && kb != NULL && ka != kb);
+
+   /* 完成点只到 pa（< pb）：qa 的点完成、qb 的不完成；到 pb 都完成。 */
+   d3d12_fake_backend_set_completed_point(pa);
+   CHECK(d3d12_queue_retire_point_done_for_test(&dev_mem, ka, pa));
+   CHECK(!d3d12_queue_retire_point_done_for_test(&dev_mem, kb, pb));
+   d3d12_fake_backend_set_completed_point(pb);
+   CHECK(d3d12_queue_retire_point_done_for_test(&dev_mem, kb, pb));
+
+   /* 再交一批：qa 的点随提交前进（提供者取到新点），新点未完成、到点后为真；
+    * 同一队列的槽键不变。 */
+   execute_lists(queue_mem, &list_3d, 1);
+   CHECK(submit_call_count() == 3);
+   pa2 = d3d12_queue_last_point(qa);
+   CHECK(pa2 > pb);
+   memset(points, 0, sizeof(points));
+   n = d3d12_queue_retire_points_for_test(&dev_mem, points, 8);
+   CHECK(n == 2);
+   seen_a = 0;
+   for (i = 0; i < n; i++) {
+      if (points[i].key == ka) {
+         seen_a++;
+         CHECK(points[i].point == pa2);
+      }
+   }
+   CHECK(seen_a == 1);
+   CHECK(!d3d12_queue_retire_point_done_for_test(&dev_mem, ka, pa2));
+   d3d12_fake_backend_set_completed_point(pa2);
+   CHECK(d3d12_queue_retire_point_done_for_test(&dev_mem, ka, pa2));
+
+   /* 拆掉 qa：它的稳定槽标 GONE。旧键判点按已完成，不碰假后端已拆的哨兵队列
+    * （gone_point_done_calls 不增），快照里只剩 qb。 */
+   gone_before = d3d12_fake_backend_gone_queue_point_done_calls();
+   destroy_queue(queue_mem);
+   done_before = d3d12_fake_backend_queue_point_done_calls();
+   CHECK(d3d12_queue_retire_point_done_for_test(&dev_mem, ka, pa2));
+   CHECK(d3d12_fake_backend_gone_queue_point_done_calls() == gone_before);
+   CHECK(d3d12_fake_backend_queue_point_done_calls() == done_before);
+   memset(points, 0, sizeof(points));
+   n = d3d12_queue_retire_points_for_test(&dev_mem, points, 8);
+   CHECK(n == 1 && points[0].key == kb && points[0].point == pb);
+
+   destroy_queue(queue_b);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+   dev_mem.logical_device = (struct panvk_device *)saved_logical_device;
+}
+
+/* 借队列改页表（d3d12_queue_borrow_any）期间不长期持有 queue_list_lock 共享：
+ * 另一线程在借用尚未归还时应能立即取得链表独占锁（旧实现持共享锁直到归还，
+ * 会挡到归还为止；提交内快照再取共享时遇排队写者即自死锁，F2）。借用期间提交
+ * 点快照（d3d12_retire_points）也照常可走。 */
+static volatile LONG borrow_writer_done;
+
+static DWORD WINAPI
+borrow_writer_thread(LPVOID arg)
+{
+   struct d3d12_device *dev = (struct d3d12_device *)arg;
+
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   InterlockedExchange(&borrow_writer_done, 1);
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
+   return 0;
+}
+
+static void
+case_borrow_releases_list_lock(void)
+{
+   static void *cmdbufs[1] = { (void *)(uintptr_t)0xB20 };
+   struct test_cmdlist list;
+   struct d3d12_queue *q;
+   struct d3d12_retire_point points[8];
+   HANDLE t;
+   DWORD wait;
+   unsigned n;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_rt_reset_records(&rt);
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   sink_reset();
+   memset(queue_mem, 0, sizeof(queue_mem));
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                      (void *)(uintptr_t)0xB200, queue_mem) == S_OK);
+   init_cmdlist(&list, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                D3D12DDI_COMMAND_LIST_TYPE_DIRECT, true, cmdbufs, 1);
+   execute_lists(queue_mem, &list, 1);
+   CHECK(submit_call_count() == 1);
+
+   q = d3d12_queue_borrow_any(&dev_mem);
+   CHECK(q != NULL);
+   if (q == NULL) {
+      destroy_queue(queue_mem);
+      return;
+   }
+   InterlockedExchange(&borrow_writer_done, 0);
+   t = CreateThread(NULL, 0, borrow_writer_thread, &dev_mem, 0, NULL);
+   CHECK(t != NULL);
+   wait = WaitForSingleObject(t, 2000);
+   CHECK(wait == WAIT_OBJECT_0);
+   if (wait == WAIT_OBJECT_0) {
+      memset(points, 0, sizeof(points));
+      n = d3d12_queue_retire_points_for_test(&dev_mem, points, 8);
+      CHECK(n == 1 && points[0].point != 0);
+   }
+   d3d12_queue_return_borrowed(q);
+   if (t != NULL) {
+      WaitForSingleObject(t, INFINITE);
+      CloseHandle(t);
+   }
+   destroy_queue(queue_mem);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+}
+
+/* B2：池在录制之后被 ResetCommandPool 复位过，旧列表再提交是违约，整批拒绝、
+ * 不调后端提交、写 E 级原因与报移除；合法流程不受影响：Reset 池之后把列表
+ * ResetCommandList 重新录制再提交成功；Close→ResetCommandList→提交成功。池里
+ * 有已 Close 未提交的列表不阻断合法 Reset（只写非 E 的计数原因），计数在提交、
+ * 复位列表与池复位时归零。 */
+static uint64_t b2_pool_mem[64];
+static uint64_t b2_recorder_mem[64];
+static uint64_t b2_list_mem[320];
+
+static void
+case_pool_reset_stale_list_rejected(void)
+{
+   D3D12DDI_HCOMMANDLIST handles[1];
+   D3D12DDI_HCOMMANDPOOL_0040 hPool;
+   D3D12DDI_HDEVICE hDevice = make_device();
+   struct d3d12_cmd_pool *pool =
+      (struct d3d12_cmd_pool *)b2_pool_mem;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_rt_reset_records(&rt);
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   sink_reset();
+   if (dev_mem.adapter == NULL)
+      marker_case_open_adapter();
+   CHECK(d3d12_cmd_list_private_size() <= sizeof(b2_list_mem));
+
+   memset(b2_pool_mem, 0, sizeof(b2_pool_mem));
+   memset(b2_recorder_mem, 0, sizeof(b2_recorder_mem));
+   memset(b2_list_mem, 0, sizeof(b2_list_mem));
+   memset(queue_mem, 0, sizeof(queue_mem));
+   CHECK(cmd_pool_create(b2_pool_mem) == S_OK);
+   CHECK(cmd_recorder_create(b2_recorder_mem,
+                             D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   cmd_recorder_set_target(b2_recorder_mem, b2_pool_mem);
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                      (void *)(uintptr_t)0xB200, queue_mem) == S_OK);
+   CHECK(cmd_list_create_real(b2_list_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                              (D3D12DDI_COMMAND_LIST_FLAGS)0x0, &rt) == S_OK);
+
+   /* 录制 → Close：池记一张已 Close 未提交的列表。 */
+   cmd_list_reset_real(b2_list_mem, b2_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   cmd_list_close_real(b2_list_mem);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 1);
+
+   /* 合法 ResetCommandPool：不因已 Close 未提交的列表受阻，写非 E 的计数原因；
+    * 复位之后该计数清零。 */
+   sink_reset();
+   memset(&hPool, 0, sizeof(hPool));
+   hPool.pDrvPrivate = b2_pool_mem;
+   core_table.pfnResetCommandPool(hDevice, hPool);
+   CHECK(!d3d12_cmd_pool_reset_pending(pool));
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 0);
+   CHECK(sink_contains("closed command list(s) were not submitted"));
+   CHECK(sink_contains("the pool reset discards them"));
+   CHECK(!sink_contains(" E pfnResetCommandPool"));
+
+   /* 违约：旧列表（Reset 之前录制的）直接提交 → 整批拒绝，不调后端提交，写 E
+    * 级原因并按现有拒绝路径报 DEVICEREMOVED。 */
+   d3d12_fake_rt_reset_records(&rt);
+   sink_reset();
+   memset(handles, 0, sizeof(handles));
+   handles[0].pDrvPrivate = b2_list_mem;
+   execute_handles(queue_mem, handles, 1);
+   CHECK(submit_call_count() == 0);
+   CHECK(set_error_count() == 1);
+   CHECK(last_set_error() == D3DDDIERR_DEVICEREMOVED);
+   CHECK(d3d12_queue_last_point((const struct d3d12_queue *)queue_mem) == 0);
+   CHECK(sink_contains(" E pfnExecuteCommandLists: command list 0 rejected: its "
+                       "command pool"));
+   CHECK(sink_contains("was reset or destroyed after the list was recorded"));
+   CHECK(sink_contains("the batch is not submitted"));
+   CHECK(removed_value(&dev_mem.removed) != 0);
+   CHECK(removed_where_is("pfnExecuteCommandLists: command list pool was reset"));
+
+   /* 恢复设备移除标志，验证合法流程。 */
+   d3d12_device_clear_removed_for_test(&dev_mem);
+
+   /* 合法：Reset 池之后把列表 ResetCommandList 重新录制（记新世代）→ Close →
+    * 提交成功；点记到池上，未提交计数在 Close 时加一、成功提交后回到 0。 */
+   d3d12_fake_rt_reset_records(&rt);
+   sink_reset();
+   cmd_list_reset_real(b2_list_mem, b2_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   cmd_list_close_real(b2_list_mem);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 1);
+   execute_handles(queue_mem, handles, 1);
+   CHECK(submit_call_count() == 1);
+   CHECK(set_error_count() == 0);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 0);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+   CHECK(d3d12_queue_last_point((const struct d3d12_queue *)queue_mem) != 0);
+
+   /* 合法：Close→ResetCommandList（不复位池）→Close→提交成功；ResetCommandList
+    * 把上一次 Close 未提交的那一份计数减掉，Close 再加一、提交后归零。 */
+   cmd_list_reset_real(b2_list_mem, b2_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   cmd_list_close_real(b2_list_mem);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 1);
+   cmd_list_reset_real(b2_list_mem, b2_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 0);
+   cmd_list_close_real(b2_list_mem);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 1);
+   d3d12_fake_rt_reset_records(&rt);
+   sink_reset();
+   execute_handles(queue_mem, handles, 1);
+   CHECK(submit_call_count() == 2);
+   CHECK(set_error_count() == 0);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 0);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+   cmd_list_destroy_real(b2_list_mem);
+   destroy_queue(queue_mem);
+   cmd_recorder_destroy(b2_recorder_mem);
+   cmd_pool_destroy(b2_pool_mem);
+}
+
+/* B2：池销毁时池里有已 Close 未提交的列表合法（列表随池作废，写非 E 的计数
+ * 原因）；之后该旧列表再提交按世代校验拒绝（池已摘注册表，不碰悬空的
+ * submit.pool），整批不交、写 E 级原因；列表销毁不碰已销毁的池。 */
+static void
+case_pool_destroy_stale_list_rejected(void)
+{
+   D3D12DDI_HCOMMANDLIST handles[1];
+   struct d3d12_cmd_pool *pool =
+      (struct d3d12_cmd_pool *)b2_pool_mem;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_rt_reset_records(&rt);
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   sink_reset();
+   if (dev_mem.adapter == NULL)
+      marker_case_open_adapter();
+
+   memset(b2_pool_mem, 0, sizeof(b2_pool_mem));
+   memset(b2_recorder_mem, 0, sizeof(b2_recorder_mem));
+   memset(b2_list_mem, 0, sizeof(b2_list_mem));
+   memset(queue_mem, 0, sizeof(queue_mem));
+   CHECK(cmd_pool_create(b2_pool_mem) == S_OK);
+   CHECK(cmd_recorder_create(b2_recorder_mem,
+                             D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   cmd_recorder_set_target(b2_recorder_mem, b2_pool_mem);
+   CHECK(create_queue(D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                      (void *)(uintptr_t)0xB300, queue_mem) == S_OK);
+   CHECK(cmd_list_create_real(b2_list_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                              (D3D12DDI_COMMAND_LIST_FLAGS)0x0, &rt) == S_OK);
+   cmd_list_reset_real(b2_list_mem, b2_recorder_mem,
+                       (D3D12DDI_COMMAND_LIST_FLAGS)0x0);
+   cmd_list_close_real(b2_list_mem);
+   CHECK(d3d12_cmd_pool_closed_unsubmitted(pool) == 1);
+
+   sink_reset();
+   cmd_pool_destroy(b2_pool_mem);
+   CHECK(!d3d12_cmd_pool_is_created(pool));
+   CHECK(sink_contains("closed command list(s) were not submitted"));
+   CHECK(sink_contains("the pool destroy discards them"));
+   CHECK(!sink_contains(" E pfnDestroyCommandPool"));
+
+   d3d12_fake_rt_reset_records(&rt);
+   sink_reset();
+   memset(handles, 0, sizeof(handles));
+   handles[0].pDrvPrivate = b2_list_mem;
+   execute_handles(queue_mem, handles, 1);
+   CHECK(submit_call_count() == 0);
+   CHECK(set_error_count() == 1);
+   CHECK(last_set_error() == D3DDDIERR_DEVICEREMOVED);
+   CHECK(sink_contains(" E pfnExecuteCommandLists: command list 0 rejected: its "
+                       "command pool"));
+   CHECK(sink_contains("the batch is not submitted"));
+
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   cmd_list_destroy_real(b2_list_mem);
+   destroy_queue(queue_mem);
+   cmd_recorder_destroy(b2_recorder_mem);
+}
+
 /* 10. 设备已移除时拆队列：把已移除交给后端、跳过等待；拆队列不报错。 */
 static void
 case_removed_destroy_skip_wait(void)
@@ -3022,6 +3444,11 @@ main(void)
    case_removed_destroy_removed_hr();
    case_removed_destroy_success();
    case_marker_submit();
+   case_pool_point_on_submit();
+   case_retire_points_provider();
+   case_borrow_releases_list_lock();
+   case_pool_reset_stale_list_rejected();
+   case_pool_destroy_stale_list_rejected();
 
    {
       struct d3d12_device_live_counts live = live_counts();

@@ -49,6 +49,14 @@ void
 d3d12_caps_fl_inputs(const struct d3d12_caps_switch_state *sw,
                      struct d3d12_fl_inputs *out);
 
+/* 设备后端表有没有强制采样数的入口（cmd_set_forced_sample_count）：返回 1 有、0 没有。
+ * 定义在 d3d12_device.c（后端表是设备模块的私有量）；能力回答在适配器上、那一刻没有
+ * 设备对象时用，只能看这张表本身登记的入口。逐项判定据此回答 11_1 的 tir 一项，建设备
+ * 之后的核对也用这一个回答。单测经 d3d12_device_set_backend_for_test 换表时回答随之
+ * 改变；没有后端表（不带 PanVK 一侧的构建）时按没有入口回答。 */
+int
+d3d12_device_forced_sample_count_path(void);
+
 /* 最终等级：用 d3d12_fl_decide 逐项判定三档，再用 d3d12_fl_final_level 与开关
  * 上限、只计算开关的上限取最小，写回 sw->level；同时按结论写每档一行与最终一行
  * （四行，格式见模块文档）。绑定层级 3 要求等级 11_1，而等级由这次判定得出，因此

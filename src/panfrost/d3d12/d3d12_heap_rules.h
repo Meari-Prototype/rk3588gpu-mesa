@@ -369,6 +369,83 @@ d3d12_heap_fits_address_range(uint64_t size, uint64_t alignment,
    return skip <= range_size && size <= range_size - skip;
 }
 
+/* 运行时交下的应用堆的容纳判定（模块文档 rk3588gpu-win/docs/d3d12/memory/gpu-va/）。
+ * 应用堆的地址从数据窗取：data_window_size 非 0 时（后端还能扩数据窗）按"放得进
+ * 一个 [0, data_window_size) 的对齐整窗"判，单个数据窗就是应用堆的单堆上限；为 0 时
+ * （退路单窗、没有预留入口）应用堆只能落在首窗里，按首窗
+ * [as_start, as_start + as_size) 判。收下回 1，放不下回 0；size 为 0、对齐不是 2 的
+ * 幂时回 0（同 d3d12_heap_fits_address_range）。
+ *
+ * 以 0 为起点的模型与 PanVK 实际取址逐字节一致：数据窗起点 ws 是 4 GiB 对齐的
+ * （kmod 申请的整窗"必须 4 GiB 对齐"，按地址开的窗是 seg & ~(window - 1)），PanVK
+ * 灌进数据堆的是 [ws, ws + data_window_size)，隔开相邻窗的 64 KiB 在窗顶
+ * （panvk_va_budget.h 的 PANVK_AS_DATA_WINDOW_GUARD）。所以任何不超过 4 GiB 的对齐
+ * 都从 ws 起算，size <= data_window_size 就一定能在一个新开的空窗里取到 ws。 */
+static inline int
+d3d12_heap_fits_app_range(uint64_t size, uint64_t alignment,
+                          uint64_t data_window_size, uint64_t as_start,
+                          uint64_t as_size)
+{
+   if (data_window_size != 0)
+      return d3d12_heap_fits_address_range(size, alignment, 0,
+                                           data_window_size);
+   return d3d12_heap_fits_address_range(size, alignment, as_start, as_size);
+}
+
+/* 地址堆已用量的四档（跨档行用）：50%、75%、90%、95%。返回已达到的档位掩码，
+ * 第 0～3 位依次对应这四档（used * 100 >= capacity * 档值）。capacity 为 0 时不算
+ * 档，返回 0。乘积拆成高低两个 32 位半段比较，不在 64 位上溢出。 */
+#define D3D12_HEAP_VA_LEVEL_COUNT 4
+
+static inline const unsigned *
+d3d12_heap_va_level_percents(void)
+{
+   static const unsigned percents[D3D12_HEAP_VA_LEVEL_COUNT] = {50, 75, 90, 95};
+   return percents;
+}
+
+static inline unsigned
+d3d12_heap_va_level_bits(uint64_t used, uint64_t capacity)
+{
+   const unsigned *percents = d3d12_heap_va_level_percents();
+   unsigned bits = 0;
+
+   if (capacity == 0)
+      return 0;
+
+   for (unsigned i = 0; i < D3D12_HEAP_VA_LEVEL_COUNT; i++) {
+      /* used / capacity >= p / 100  <=>  used * 100 >= capacity * p。两边都拆成
+       * 高低两半比较，免得 used * 100 在 64 位上溢出（地址堆是 48 位地址，但单测
+       * 会喂边界值）。 */
+      const uint64_t p = percents[i];
+      const uint64_t lhs_hi = (used >> 32) * 100;
+      const uint64_t lhs_lo = (used & 0xFFFFFFFFull) * 100;
+      const uint64_t rhs_hi = (capacity >> 32) * p;
+      const uint64_t rhs_lo = (capacity & 0xFFFFFFFFull) * p;
+      /* x = hi * 2^32 + lo；lo 不超过 2^39，hi 不超过 2^39：按 (hi + lo >> 32,
+       * lo & 0xFFFFFFFF) 归一之后逐段比较 */
+      const uint64_t lhs_h = lhs_hi + (lhs_lo >> 32);
+      const uint64_t lhs_l = lhs_lo & 0xFFFFFFFFull;
+      const uint64_t rhs_h = rhs_hi + (rhs_lo >> 32);
+      const uint64_t rhs_l = rhs_lo & 0xFFFFFFFFull;
+
+      if (lhs_h > rhs_h || (lhs_h == rhs_h && lhs_l >= rhs_l))
+         bits |= 1u << i;
+   }
+   return bits;
+}
+
+/* 失败行的限频（导入失败、pfnAllocateCb 失败、放不下三类）：n 是这一类的累计次数
+ * （d3d12_log_count 交回，从 1 起）。前 8 次逐条写，之后只在 2 的幂次写（16、32、
+ * 64 …），其余只计数。n 为 0（登记失败，计数不可用）时照写：宁可多写也不漏掉。 */
+static inline int
+d3d12_log_burst_wanted(unsigned long n)
+{
+   if (n == 0 || n <= 8)
+      return 1;
+   return (n & (n - 1)) == 0;
+}
+
 /* 按给定地址建堆的拒绝：字段名、原值与 HRESULT 三项与
  * struct d3d12_heap_rules_error 相同。原因短语里带取值（对齐、大小、地址堆
  * 区间），因此是字符数组而不是常量串；key 是不带取值的原因类别，调用方按它

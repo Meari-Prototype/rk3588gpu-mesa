@@ -88,6 +88,7 @@
 #include "panvk_video_queue.h"
 
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 /* ------------------------------------------------------------------ */
 /* 与 panvk_video_decode.c、panvk_video_core.cpp 交接的入口             */

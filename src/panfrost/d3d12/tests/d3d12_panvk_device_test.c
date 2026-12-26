@@ -89,6 +89,11 @@
  *      taskShader、meshShaderQueries、multiviewMeshShader 随 PanVK 的网格开关报出
  *      （缺省打开，RK_VK_MESH=0 关闭），内部设备随报告启用这个扩展与这四个特性；子组阶段在网格开关打开时多出任务与网格两位，
  *      判定只用顶点、外壳、域、几何、片元与计算六位。
+ *  10. GPU 地址的两本账（模块文档 memory/gpu-va/）：另建一台内部逻辑设备，
+ *      memory_import_ex 的 APP_DATA 地址在首窗外的数据窗里、INTERNAL 在首窗里，
+ *      放掉后两个堆的已用量回到原值；address_stats 的各字段，最大空洞只在要求时
+ *      填；首窗外另一个 4 GiB 窗里的预留范围按地址开出数据窗、按给定地址导入来源
+ *      POOL，放掉后回预留池；4 GiB 以下的范围丢弃但回真、不占地址。
  *
  * 第 2、4 条那一档走不到建成的日志行：假传输回的是全 0 的 DEV_QUERY 应答，
  * props.gpu_id 为 0，物理设备在查 GPU 型号处停下（"Unknown gpu_id"），返返回
@@ -126,6 +131,11 @@
 /* 前端设备对象（d3d12_device.h）与后端表（d3d12_device_backend_panvk）：经表核对
  * 装出的着色器能力一项与三个可选顶点缓冲格式的能力、建管线一致性。 */
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
+#include "d3d12_present_backend.h"
+#include "d3d12_rt_backend.h"
+#include "d3d12_shader_backend.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_layout_rules.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_dxil_program.h"
@@ -1528,6 +1538,243 @@ case_import_residency(struct panvk_device *ldev)
       panvk_d3d12_internal_memory_free(ldev, mem);
 }
 
+/* 预留范围表里是否有恰好 [start, end) 的一条（case_gva 用）。 */
+static bool
+gva_find_reserved(const struct panvk_device *ldev, uint64_t start,
+                  uint64_t end)
+{
+   for (uint32_t i = 0; i < ldev->as.replay.count; i++) {
+      if (ldev->as.replay.ranges[i].start == start &&
+          ldev->as.replay.ranges[i].end == end)
+         return true;
+   }
+   return false;
+}
+
+/* GPU 地址的两本账（D12-MEM-GVA，模块文档 memory/gpu-va/）：在 phys 上另建一台
+ * 内部逻辑设备。假 kmod 的预留入口回请求的起点，PanVK 认作能扩数据窗。
+ *   - memory_import_ex：APP_DATA 的地址在首窗外（数据窗），INTERNAL 的在首窗里，
+ *     两者放掉之后两个堆的已用量回到原值；
+ *   - address_stats：首窗与数据堆各字段，最大空洞只在要求时非 0；
+ *   - 首窗外另一个 4 GiB 窗里的预留范围：address_reserve 回真，as.data 多出这个窗，
+ *     按给定地址导入成功、来源 POOL，放掉之后这段回预留池（再按地址导入一次仍
+ *     成功）；
+ *   - 数据窗顶部 64 KiB 隔离段：盖住窗顶的范围裁到隔离段之下，整段落在隔离段里的
+ *     丢弃；窗底的一段照常预留，按地址导入成功、来源 POOL；
+ *   - 整段落在开不了窗的位置（4 GiB 以下）：address_reserve 回真、不占地址。 */
+static void
+case_gva(struct panvk_physical_device *phys)
+{
+   const uint32_t props = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+   /* 首窗外一个空的 4 GiB 窗（128 GiB 处），里面的一段预留范围 */
+   const uint64_t far_window = 0x2000000000ull;
+   const uint64_t far_start = far_window + 0x100000ull;
+   const uint64_t far_size = 0x40000ull;
+   struct panvk_device *ldev = NULL;
+   struct panvk_d3d12_address_stats st0, st1, st;
+   struct panvk_d3d12_import_info info;
+   VkDeviceMemory app_mem = VK_NULL_HANDLE, int_mem = VK_NULL_HANDLE;
+   VkDeviceMemory at_mem = VK_NULL_HANDLE;
+   uint64_t app_addr = 0, int_addr = 0, at_addr = 0;
+   bool owned = false;
+   uint32_t windows_before, ranges_before;
+   VkResult result;
+
+   printf("  -- GPU address heaps: application heaps in data windows\n");
+   result = panvk_d3d12_internal_logical_device_create(phys, &ldev);
+   CHECK(result == VK_SUCCESS && ldev != NULL,
+         "a logical device for the GPU address heap cases");
+   if (ldev == NULL)
+      return;
+
+   /* 统计：不要最大空洞时两项最大空洞为 0 */
+   memset(&st0, 0xA5, sizeof(st0));
+   CHECK(panvk_d3d12_internal_address_stats(ldev, false, &st0),
+         "address_stats answers on a live device");
+   CHECK(st0.as_start == ldev->as.start && st0.as_size == ldev->as.size &&
+            st0.as_size != 0,
+         "address_stats reports the first-window heap of the device");
+   CHECK(st0.as_largest_free == 0 && st0.data_largest_free == 0,
+         "the largest free blocks are 0 when not asked for");
+   CHECK(st0.data_window_max == PANVK_AS_DATA_WINDOW_MAX &&
+            st0.data_window_size == PANVK_AS_DATA_WINDOW_USABLE,
+         "data heap: 4 windows at most, 4 GiB less the 64 KiB guard each");
+   CHECK(st0.as_used <= st0.as_size && st0.as_peak >= st0.as_used,
+         "first-window used and peak are consistent");
+   memset(&st, 0, sizeof(st));
+   CHECK(panvk_d3d12_internal_address_stats(ldev, true, &st) &&
+            st.as_largest_free != 0 &&
+            st.as_largest_free <= st.as_size - st.as_used,
+         "the first-window largest free block is filled when asked for");
+   CHECK(!panvk_d3d12_internal_address_stats(ldev, true, NULL),
+         "address_stats rejects a NULL output");
+
+   /* 应用堆：地址在首窗外，来源 DATA */
+   memset(&info, 0xA5, sizeof(info));
+   result = panvk_d3d12_internal_memory_import_ex(
+      ldev, 0x40000b40u, (void *)(uintptr_t)0x195911156A0ull, 65536, 0, 65536,
+      props, true, PANVK_D3D12_VA_APP_DATA, &app_mem, &app_addr, &owned,
+      &info);
+   CHECK(result == VK_SUCCESS && app_mem != VK_NULL_HANDLE && owned,
+         "an application heap is imported");
+   CHECK(app_addr != 0 && (app_addr < st0.as_start ||
+                           app_addr >= st0.as_start + st0.as_size),
+         "the application heap's address is outside the first window");
+   CHECK(info.fail == PANVK_D3D12_IMPORT_FAIL_OK &&
+            info.heap == PANVK_D3D12_VA_HEAP_DATA,
+         "out_info: no failure, the address came from the data heap");
+   CHECK(panvk_data_va_contains(&ldev->as.data, app_addr, 65536),
+         "the application heap's address is inside a data window");
+
+   /* 驱动自建的堆：地址在首窗里，来源 FIRST */
+   memset(&info, 0xA5, sizeof(info));
+   result = panvk_d3d12_internal_memory_import_ex(
+      ldev, 0x40000b41u, NULL, 65536, 0, 65536, props, false,
+      PANVK_D3D12_VA_INTERNAL, &int_mem, &int_addr, &owned, &info);
+   CHECK(result == VK_SUCCESS && int_mem != VK_NULL_HANDLE,
+         "a driver-internal heap is imported");
+   CHECK(int_addr >= st0.as_start &&
+            int_addr + 65536 <= st0.as_start + st0.as_size,
+         "the driver-internal heap's address is in the first window");
+   CHECK(info.heap == PANVK_D3D12_VA_HEAP_FIRST,
+         "out_info: the internal heap's address came from the first window");
+
+   memset(&st1, 0, sizeof(st1));
+   CHECK(panvk_d3d12_internal_address_stats(ldev, false, &st1) &&
+            st1.data_used >= st0.data_used + 65536 &&
+            st1.as_used >= st0.as_used + 65536 && st1.data_windows >= 1,
+         "both heaps count the two imports");
+   if (app_mem != VK_NULL_HANDLE)
+      panvk_d3d12_internal_memory_free(ldev, app_mem);
+   if (int_mem != VK_NULL_HANDLE)
+      panvk_d3d12_internal_memory_free(ldev, int_mem);
+   memset(&st, 0, sizeof(st));
+   CHECK(panvk_d3d12_internal_address_stats(ldev, false, &st) &&
+            st.as_used == st0.as_used && st.data_used == st0.data_used,
+         "after freeing, both heaps' used bytes are back to where they were");
+
+   /* 首窗外另一个窗里的预留范围：按地址开数据窗 */
+   windows_before = ldev->as.data.windows;
+   ranges_before = ldev->as.replay.count;
+   CHECK(panvk_d3d12_internal_address_reserve(ldev, far_start, far_size),
+         "a reserve range outside the first window is accepted");
+   CHECK(ldev->as.data.windows == windows_before + 1 &&
+            panvk_data_va_has_window(&ldev->as.data, far_window),
+         "the data heap opened the 4 GiB window that holds the range");
+   CHECK(ldev->as.replay.count == ranges_before + 1,
+         "the range is in the reserved-range table");
+   memset(&info, 0xA5, sizeof(info));
+   result = panvk_d3d12_internal_memory_import_ex(
+      ldev, 0x40000b42u, (void *)(uintptr_t)0x195911156A8ull, far_size,
+      far_start, 65536, props, true, PANVK_D3D12_VA_INTERNAL, &at_mem, &at_addr,
+      &owned, &info);
+   CHECK(result == VK_SUCCESS && at_addr == far_start,
+         "import at the reserved address outside the first window succeeds");
+   CHECK(info.heap == PANVK_D3D12_VA_HEAP_POOL,
+         "out_info: the address came from the reserve pool");
+   if (at_mem != VK_NULL_HANDLE)
+      panvk_d3d12_internal_memory_free(ldev, at_mem);
+   at_mem = VK_NULL_HANDLE;
+   at_addr = 0;
+   result = panvk_d3d12_internal_memory_import_ex(
+      ldev, 0x40000b43u, (void *)(uintptr_t)0x195911156A8ull, far_size,
+      far_start, 65536, props, true, PANVK_D3D12_VA_INTERNAL, &at_mem, &at_addr,
+      &owned, &info);
+   CHECK(result == VK_SUCCESS && at_addr == far_start,
+         "after freeing, the range went back to the reserve pool and can be "
+         "taken at its address again");
+   if (at_mem != VK_NULL_HANDLE)
+      panvk_d3d12_internal_memory_free(ldev, at_mem);
+
+   /* 数据窗顶部的隔离段（PANVK_AS_DATA_WINDOW_GUARD）不分给任何对象，也不进预留：
+    * 盖住窗顶的范围裁到它下面，整段落在里面的丢弃；窗底的一段照常预留 */
+   {
+      const uint64_t guard = PANVK_AS_DATA_WINDOW_GUARD;
+      const uint64_t top = far_window + PANVK_AS_DATA_WINDOW_SIZE;
+
+      windows_before = ldev->as.data.windows;
+      ranges_before = ldev->as.replay.count;
+      CHECK(panvk_d3d12_internal_address_reserve(ldev, top - 2 * guard,
+                                                 2 * guard),
+            "a reserve range covering the top of a data window is accepted");
+      CHECK(ldev->as.replay.count == ranges_before + 1 &&
+               ldev->as.data.windows == windows_before &&
+               gva_find_reserved(ldev, top - 2 * guard, top - guard),
+            "the range is clipped below the 64 KiB guard at the window top");
+      at_mem = VK_NULL_HANDLE;
+      at_addr = 0;
+      memset(&info, 0xA5, sizeof(info));
+      result = panvk_d3d12_internal_memory_import_ex(
+         ldev, 0x40000b44u, (void *)(uintptr_t)0x195911156B0ull, guard,
+         top - 2 * guard, 65536, props, true, PANVK_D3D12_VA_INTERNAL, &at_mem,
+         &at_addr, &owned, &info);
+      CHECK(result == VK_SUCCESS && at_addr == top - 2 * guard &&
+               info.heap == PANVK_D3D12_VA_HEAP_POOL,
+            "import just below the window-top guard comes from the reserve "
+            "pool");
+      /* 这段还占着时再按同一地址导入：失败，失败说明写本该取址的预留池 */
+      {
+         VkDeviceMemory dup_mem = VK_NULL_HANDLE;
+         uint64_t dup_addr = 0;
+         bool dup_imported = true;
+
+         memset(&info, 0xA5, sizeof(info));
+         result = panvk_d3d12_internal_memory_import_ex(
+            ldev, 0x40000b46u, (void *)(uintptr_t)0x195911156C0ull, guard,
+            top - 2 * guard, 65536, props, true, PANVK_D3D12_VA_INTERNAL,
+            &dup_mem, &dup_addr, &dup_imported, &info);
+         CHECK(result != VK_SUCCESS && dup_mem == VK_NULL_HANDLE &&
+                  !dup_imported &&
+                  info.fail == PANVK_D3D12_IMPORT_FAIL_VA_AT &&
+                  info.heap == PANVK_D3D12_VA_HEAP_POOL,
+               "a second import at a taken reserved address fails and names "
+               "the reserve pool");
+      }
+      if (at_mem != VK_NULL_HANDLE)
+         panvk_d3d12_internal_memory_free(ldev, at_mem);
+
+      ranges_before = ldev->as.replay.count;
+      CHECK(panvk_d3d12_internal_address_reserve(ldev, top - guard, guard),
+            "a reserve range inside the window-top guard is answered true");
+      CHECK(ldev->as.replay.count == ranges_before,
+            "the range inside the window-top guard is dropped");
+
+      CHECK(panvk_d3d12_internal_address_reserve(ldev, far_window, guard),
+            "a reserve range at the bottom of a data window is accepted");
+      CHECK(ldev->as.replay.count == ranges_before + 1 &&
+               gva_find_reserved(ldev, far_window, far_window + guard),
+            "the window bottom is reserved whole: the guard is not there");
+      at_mem = VK_NULL_HANDLE;
+      at_addr = 0;
+      memset(&info, 0xA5, sizeof(info));
+      result = panvk_d3d12_internal_memory_import_ex(
+         ldev, 0x40000b45u, (void *)(uintptr_t)0x195911156B8ull, guard,
+         far_window, 65536, props, true, PANVK_D3D12_VA_INTERNAL, &at_mem,
+         &at_addr, &owned, &info);
+      CHECK(result == VK_SUCCESS && at_addr == far_window &&
+               info.heap == PANVK_D3D12_VA_HEAP_POOL,
+            "import at the window start comes from the reserve pool");
+      if (at_mem != VK_NULL_HANDLE)
+         panvk_d3d12_internal_memory_free(ldev, at_mem);
+   }
+
+   /* 4 GiB 以下：开不了窗，整段丢弃，回真，不占地址 */
+   windows_before = ldev->as.data.windows;
+   ranges_before = ldev->as.replay.count;
+   memset(&st1, 0, sizeof(st1));
+   panvk_d3d12_internal_address_stats(ldev, false, &st1);
+   CHECK(panvk_d3d12_internal_address_reserve(ldev, 0x10000000ull, 0x10000),
+         "a reserve range below 4 GiB is dropped but answered true");
+   memset(&st, 0, sizeof(st));
+   panvk_d3d12_internal_address_stats(ldev, false, &st);
+   CHECK(ldev->as.data.windows == windows_before &&
+            ldev->as.replay.count == ranges_before &&
+            st.as_used == st1.as_used && st.data_used == st1.data_used,
+         "the dropped range takes no address and opens no window");
+
+   panvk_d3d12_internal_logical_device_destroy(ldev);
+}
+
 static void
 case_backend_shader_caps(struct panvk_device *ldev)
 {
@@ -1728,8 +1975,8 @@ case_backend_stream_output(struct panvk_device *ldev)
    memset(&dev, 0, sizeof(dev));
    dev.logical_device = ldev;
 
-   CHECK(backend->cmd_bind_xfb_buffers != NULL &&
-            backend->cmd_begin_xfb != NULL && backend->cmd_end_xfb != NULL,
+   CHECK(backend->cmd->cmd_bind_xfb_buffers != NULL &&
+            backend->cmd->cmd_begin_xfb != NULL && backend->cmd->cmd_end_xfb != NULL,
          "the backend table has the three transform feedback items");
 
    {
@@ -1782,10 +2029,10 @@ case_backend_stream_output(struct panvk_device *ldev)
                "the stream output statistics pool is created through the "
                "backend table");
          if (hr == S_OK && query_pool != NULL) {
-            CHECK(backend->cmd_begin_query(&dev, cmdbuf, query_pool, 0, false,
+            CHECK(backend->cmd->cmd_begin_query(&dev, cmdbuf, query_pool, 0, false,
                                            false, 1) == S_OK,
                   "the stream output statistics query begins on stream 1");
-            CHECK(backend->cmd_end_query(&dev, cmdbuf, query_pool, 0, 1) ==
+            CHECK(backend->cmd->cmd_end_query(&dev, cmdbuf, query_pool, 0, 1) ==
                      S_OK,
                   "the stream output statistics query ends on stream 1");
          }
@@ -1796,17 +2043,17 @@ case_backend_stream_output(struct panvk_device *ldev)
          render.area_height = 64;
          render.layer_count = 1;
 
-         CHECK(backend->cmd_begin_rendering(&dev, cmdbuf, &render) == S_OK,
+         CHECK(backend->cmd->cmd_begin_rendering(&dev, cmdbuf, &render) == S_OK,
                "the channel opens through the backend table");
-         CHECK(backend->cmd_bind_xfb_buffers(&dev, cmdbuf, slots, offsets,
+         CHECK(backend->cmd->cmd_bind_xfb_buffers(&dev, cmdbuf, slots, offsets,
                                              sizes) == S_OK,
                "four empty stream output slots are bound through the backend "
                "table");
-         CHECK(backend->cmd_begin_xfb(&dev, cmdbuf, slots, offsets) == S_OK,
+         CHECK(backend->cmd->cmd_begin_xfb(&dev, cmdbuf, slots, offsets) == S_OK,
                "transform feedback begins through the backend table");
-         CHECK(backend->cmd_end_xfb(&dev, cmdbuf, slots, offsets) == S_OK,
+         CHECK(backend->cmd->cmd_end_xfb(&dev, cmdbuf, slots, offsets) == S_OK,
                "transform feedback ends through the backend table");
-         CHECK(backend->cmd_end_rendering(&dev, cmdbuf) == S_OK,
+         CHECK(backend->cmd->cmd_end_rendering(&dev, cmdbuf) == S_OK,
                "the channel closes through the backend table");
 
          result = ldev->vk.dispatch_table.EndCommandBuffer(cmdbuf);
@@ -2099,7 +2346,7 @@ case_sparse(struct panvk_device *ldev)
          (struct panvk_d3d12_queue *)queue);
 
    /* 保留缓冲：200000 字节 → 4 块，段按 64 KiB 取整为 262144。 */
-   hr = backend->sparse_buffer_create(
+   hr = backend->sparse->sparse_buffer_create(
       &dev, (VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
              VK_BUFFER_USAGE_TRANSFER_DST_BIT |
              VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
@@ -2117,13 +2364,13 @@ case_sparse(struct panvk_device *ldev)
    }
 
    /* 保留纹理：512×512 R8G8B8A8 3 级。 */
-   hr = backend->sparse_image_create(&dev, &params, &image, &image_address);
+   hr = backend->sparse->sparse_image_create(&dev, &params, &image, &image_address);
    CHECK(hr == S_OK && image != NULL && image_address != 0,
          "the reserved 512x512 R8G8B8A8 3-mip image is created");
    CHECK(sparse_reserve_count == 2,
          "the image reservation is a segment of its own");
    if (image != NULL) {
-      hr = backend->sparse_image_layout(&dev, image, &layout);
+      hr = backend->sparse->sparse_image_layout(&dev, image, &layout);
       CHECK(hr == S_OK && layout.granularity_width == 128 &&
                layout.granularity_height == 128 &&
                layout.granularity_depth == 1 && layout.standard &&
@@ -2142,7 +2389,7 @@ case_sparse(struct panvk_device *ldev)
              layout.mip_tail_offset, layout.mip_tail_stride);
    }
 
-   hr = backend->sparse_format_props(
+   hr = backend->sparse->sparse_format_props(
       &dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1,
       (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT),
@@ -2151,14 +2398,14 @@ case_sparse(struct panvk_device *ldev)
             format_props.granularity_width == 128 &&
             format_props.granularity_height == 128,
          "the sparse format query accepts R8G8B8A8 with one sample");
-   hr = backend->sparse_format_props(
+   hr = backend->sparse->sparse_format_props(
       &dev, PIPE_FORMAT_R8G8B8A8_UNORM, 4,
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       &format_props);
    CHECK(hr == S_OK && !format_props.supported,
          "the sparse format query rejects four samples");
 
-   CHECK(backend->sparse_features(&dev, &features),
+   CHECK(backend->sparse->sparse_features(&dev, &features),
          "the sparse feature report is read through the backend table");
    CHECK(features.sparse_binding &&
             features.sparse_residency_buffer &&
@@ -2211,12 +2458,12 @@ case_sparse(struct panvk_device *ldev)
        * 计数从这里清零，只看绑定两项。 */
       sparse_update_reset();
       maps_before = sparse_map_count;
-      hr = backend->sparse_bind(&dev, NULL, 0, &batch, &done);
+      hr = backend->sparse->sparse_bind(&dev, NULL, 0, &batch, &done);
       CHECK(hr == E_INVALIDARG && sparse_map_count == maps_before &&
                sparse_update_count == 0,
             "a sparse bind without a queue is rejected with E_INVALIDARG "
             "before PanVK");
-      hr = backend->sparse_bind_repeat(&dev, NULL, 0, buffer, NULL,
+      hr = backend->sparse->sparse_bind_repeat(&dev, NULL, 0, buffer, NULL,
                                        (void *)(uintptr_t)mem_a, 0, 65536,
                                        &done);
       CHECK(hr == E_INVALIDARG && sparse_map_count == maps_before &&
@@ -2231,7 +2478,7 @@ case_sparse(struct panvk_device *ldev)
       gpu_waits_before = d3d12_fake_kmod_queue_stats()->gpu_waits;
       maps_before = sparse_map_count;
       done = 0;
-      hr = backend->sparse_bind(&dev, queue, 0, &batch, &done);
+      hr = backend->sparse->sparse_bind(&dev, queue, 0, &batch, &done);
       printf("     buffer bind: HRESULT 0x%08lx, done %" PRIu64 ", page table "
              "update context %" PRIu64 " fence 0x%x value %" PRIu64
              " DoNotWait %u, GPU waits %u\n",
@@ -2271,7 +2518,7 @@ case_sparse(struct panvk_device *ldev)
          sparse_update_reset();
          d3d12_fake_kmod_queue_events_reset();
          gpu_waits_before = d3d12_fake_kmod_queue_stats()->gpu_waits;
-         hr = backend->sparse_bind_repeat(&dev, queue, after, buffer, NULL,
+         hr = backend->sparse->sparse_bind_repeat(&dev, queue, after, buffer, NULL,
                                           (void *)(uintptr_t)mem_zero, 0,
                                           65536, &done);
          CHECK(hr == S_OK && after == 1 && done == 2,
@@ -2329,7 +2576,7 @@ case_sparse(struct panvk_device *ldev)
          gpu_waits_before = d3d12_fake_kmod_queue_stats()->gpu_waits;
          maps_before = sparse_map_count;
          done = 0;
-         hr = backend->sparse_bind(&dev, queue, after, &batch129, &done);
+         hr = backend->sparse->sparse_bind(&dev, queue, after, &batch129, &done);
          printf("     second chunk fails: HRESULT 0x%08lx, after %" PRIu64
                 ", done %" PRIu64 ", %u update call(s), GPU waits %u\n",
                 (unsigned long)hr, after, done, sparse_update_count,
@@ -2373,7 +2620,7 @@ case_sparse(struct panvk_device *ldev)
 
       maps_before = sparse_map_count;
       sparse_update_reset();
-      hr = backend->sparse_bind(&dev, queue, 0, &batch, &done);
+      hr = backend->sparse->sparse_bind(&dev, queue, 0, &batch, &done);
       CHECK(hr == S_OK,
             "the first image block is queued after point 0 of the queue");
       CHECK(sparse_map_count == maps_before && sparse_update_op_count >= 1 &&
@@ -2385,7 +2632,7 @@ case_sparse(struct panvk_device *ldev)
             "block");
 
       if (mem_zero != VK_NULL_HANDLE) {
-         hr = backend->sparse_bind_repeat(&dev, queue, 0, NULL, image,
+         hr = backend->sparse->sparse_bind_repeat(&dev, queue, 0, NULL, image,
                                           (void *)(uintptr_t)mem_zero, 0,
                                           65536, &done);
          CHECK(hr == S_OK,
@@ -2394,9 +2641,9 @@ case_sparse(struct panvk_device *ldev)
    }
 
    if (image != NULL)
-      backend->sparse_image_destroy(&dev, image);
+      backend->sparse->sparse_image_destroy(&dev, image);
    if (buffer != NULL)
-      backend->sparse_buffer_destroy(&dev, buffer);
+      backend->sparse->sparse_buffer_destroy(&dev, buffer);
 
    CHECK(sparse_free_count == sparse_reserve_count,
          "the reservations are released once per sparse object");
@@ -2589,7 +2836,7 @@ case_sparse_fake_backend(void)
    table = d3d12_fake_backend_table();
    memset(&dev, 0, sizeof(dev));
 
-   hr = table->sparse_buffer_create(&dev, 0x1u, 200000, &buffer, &info);
+   hr = table->sparse->sparse_buffer_create(&dev, 0x1u, 200000, &buffer, &info);
    CHECK(hr == S_OK && buffer != NULL && info.tile_count == 4 &&
             info.address != 0,
          "the fake backend creates a reserved buffer of 4 tiles");
@@ -2597,19 +2844,19 @@ case_sparse_fake_backend(void)
       batch.buffer = buffer;
 
       /* queue 为空而 after_value 非 0：拒绝，块表与完成点都不变。 */
-      hr = table->sparse_bind(&dev, NULL, 4, &batch, &done);
+      hr = table->sparse->sparse_bind(&dev, NULL, 4, &batch, &done);
       CHECK(hr == E_INVALIDARG && done == 0 &&
                !d3d12_fake_backend_sparse_tile(buffer, 0, &memory,
                                                &memory_offset),
             "a NULL queue with a nonzero after value is rejected");
-      hr = table->sparse_bind_repeat(&dev, NULL, 4, buffer, NULL,
+      hr = table->sparse->sparse_bind_repeat(&dev, NULL, 4, buffer, NULL,
                                      (void *)(uintptr_t)0x6000, 0, 65536,
                                      &done);
       CHECK(hr == E_INVALIDARG && done == 0,
             "the repeat binding rejects a NULL queue with a nonzero after "
             "value");
 
-      hr = table->sparse_bind(&dev, fake_queue, 4, &batch, &done);
+      hr = table->sparse->sparse_bind(&dev, fake_queue, 4, &batch, &done);
       CHECK(hr == S_OK && done == 5,
             "the fake backend answers the completion point of the binding");
       CHECK(d3d12_fake_backend_sparse_tile(buffer, 0, &memory, &memory_offset) &&
@@ -2619,40 +2866,40 @@ case_sparse_fake_backend(void)
       /* 第 2 次绑定注入失败：块表不改。 */
       d3d12_fake_backend_fail_sparse_bind(2, E_FAIL);
       batch.opaque = &op1;
-      hr = table->sparse_bind(&dev, fake_queue, 5, &batch, &done);
+      hr = table->sparse->sparse_bind(&dev, fake_queue, 5, &batch, &done);
       CHECK(hr == E_FAIL &&
                !d3d12_fake_backend_sparse_tile(buffer, 1, &memory,
                                                &memory_offset),
             "a failed binding leaves the block table unchanged");
       d3d12_fake_backend_fail_sparse_bind(0, 0);
 
-      hr = table->sparse_bind_repeat(&dev, fake_queue, 5, buffer, NULL,
+      hr = table->sparse->sparse_bind_repeat(&dev, fake_queue, 5, buffer, NULL,
                                      (void *)(uintptr_t)0x6000, 0, 65536,
                                      &done);
       CHECK(hr == S_OK && done == 6,
             "the fake backend answers the repeat binding's point");
    }
 
-   hr = table->sparse_image_create(&dev, &params, &image, &(uint64_t){0});
+   hr = table->sparse->sparse_image_create(&dev, &params, &image, &(uint64_t){0});
    CHECK(hr == S_OK && image != NULL,
          "the fake backend creates a reserved image");
    if (image != NULL) {
-      hr = table->sparse_image_layout(&dev, image, &layout);
+      hr = table->sparse->sparse_image_layout(&dev, image, &layout);
       CHECK(hr == S_OK && layout.granularity_width == 128 &&
                layout.standard && layout.mip_tail_first_lod == 3,
             "the fake backend answers the configured sparse layout");
    }
-   hr = table->sparse_format_props(&dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, 0,
+   hr = table->sparse->sparse_format_props(&dev, PIPE_FORMAT_R8G8B8A8_UNORM, 1, 0,
                                    &format_props);
    CHECK(hr == S_OK && format_props.supported,
          "the fake backend answers the configured format properties");
-   CHECK(table->sparse_features(&dev, &features) && features.sparse_binding,
+   CHECK(table->sparse->sparse_features(&dev, &features) && features.sparse_binding,
          "the fake backend answers the configured sparse features");
 
    if (image != NULL)
-      table->sparse_image_destroy(&dev, image);
+      table->sparse->sparse_image_destroy(&dev, image);
    if (buffer != NULL)
-      table->sparse_buffer_destroy(&dev, buffer);
+      table->sparse->sparse_buffer_destroy(&dev, buffer);
    CHECK(d3d12_fake_backend_sparse_object_count() == 0,
          "the fake backend holds no sparse object after the two destroys");
 }
@@ -3105,6 +3352,58 @@ case_video_backend_items(void)
          "the video subtable has worker_queue_submit");
    CHECK(d3d12_panvk_video_backend.worker_queue_wait != NULL,
          "the video subtable has worker_queue_wait");
+}
+
+/* 后端表按域的五个子表（d3d12_device_backend.h 主表里五个子表指针前的说明）：
+ * PanVK 真表 d3d12_device_backend_panvk 与单测假表 d3d12_fake_backend_table() 的
+ * cmd、shader、rt、sparse、present 五个指针都非空，每个子表抽一项也非空（真表取各
+ * 子表结构的第一项，假表取 cmd_draw、shader_compile、rt_build_sizes、sparse_bind、
+ * queue_present_handles）。前端只对表项判空、不判子表指针，哪一份表漏挂一个子表，
+ * 这里先报一条失败，而不是在后面的用例里解引用空指针。两份表都是静态常量，不需要
+ * 设备，main 里放在经表走用例的各块之前。 */
+static void
+case_backend_subtables(void)
+{
+   extern const struct d3d12_device_backend d3d12_device_backend_panvk;
+   const struct d3d12_device_backend *real = &d3d12_device_backend_panvk;
+   const struct d3d12_device_backend *fake = d3d12_fake_backend_table();
+
+   printf("  -- backend table: five domain subtables\n");
+
+   CHECK(real->cmd != NULL, "the PanVK table has the cmd subtable");
+   CHECK(real->shader != NULL, "the PanVK table has the shader subtable");
+   CHECK(real->rt != NULL, "the PanVK table has the rt subtable");
+   CHECK(real->sparse != NULL, "the PanVK table has the sparse subtable");
+   CHECK(real->present != NULL, "the PanVK table has the present subtable");
+   CHECK(real->cmd != NULL && real->cmd->cmd_bind_heap_sets != NULL,
+         "the PanVK cmd subtable has cmd_bind_heap_sets");
+   CHECK(real->shader != NULL && real->shader->shader_compile != NULL,
+         "the PanVK shader subtable has shader_compile");
+   CHECK(real->rt != NULL && real->rt->cmd_trace_rays_indirect_state != NULL,
+         "the PanVK rt subtable has cmd_trace_rays_indirect_state");
+   CHECK(real->sparse != NULL && real->sparse->sparse_buffer_create != NULL,
+         "the PanVK sparse subtable has sparse_buffer_create");
+   CHECK(real->present != NULL && real->present->cmd_present_order != NULL,
+         "the PanVK present subtable has cmd_present_order");
+
+   CHECK(fake != NULL, "the fake backend table is there");
+   if (fake == NULL)
+      return;
+   CHECK(fake->cmd != NULL, "the fake table has the cmd subtable");
+   CHECK(fake->shader != NULL, "the fake table has the shader subtable");
+   CHECK(fake->rt != NULL, "the fake table has the rt subtable");
+   CHECK(fake->sparse != NULL, "the fake table has the sparse subtable");
+   CHECK(fake->present != NULL, "the fake table has the present subtable");
+   CHECK(fake->cmd != NULL && fake->cmd->cmd_draw != NULL,
+         "the fake cmd subtable has cmd_draw");
+   CHECK(fake->shader != NULL && fake->shader->shader_compile != NULL,
+         "the fake shader subtable has shader_compile");
+   CHECK(fake->rt != NULL && fake->rt->rt_build_sizes != NULL,
+         "the fake rt subtable has rt_build_sizes");
+   CHECK(fake->sparse != NULL && fake->sparse->sparse_bind != NULL,
+         "the fake sparse subtable has sparse_bind");
+   CHECK(fake->present != NULL && fake->present->queue_present_handles != NULL,
+         "the fake present subtable has queue_present_handles");
 }
 
 /* 图像格式查询的采样数掩码：只取这一项，其余字段不参与核对。 */
@@ -3589,6 +3888,9 @@ main(void)
    /* 视频子表的实例：延后段的四项都装上。不需要设备。 */
    case_video_backend_items();
 
+   /* 后端表的五个子表：真表与假表都挂上。不需要设备，放在经表走用例的各块之前。 */
+   case_backend_subtables();
+
    /* 5. 预设的物理设备建成之后，逻辑设备沿用同一个 kmod 设备：不再按 LUID 另开
     * （判据是 kmod.dev 仍是预设那一个指针，且没有多出 DEV_QUERY 的 Escape），
     * 拆逻辑设备时不销毁它，设备最后由物理设备销毁一次。 */
@@ -3726,6 +4028,10 @@ main(void)
             first_features_filled = true;
             panvk_d3d12_internal_logical_device_destroy(ldev);
          }
+
+         /* GPU 地址的两本账：另建一台，用完即拆（D12-MEM-GVA）。 */
+         if (phys != NULL)
+            case_gva(phys);
 
          /* 物理设备报告特性为真、却不报告它所属的扩展时，逐个扩展各另建一台：
           * 扩展不进名单，随它的特性结构交的几项不启用（建设备的入口为每项写一行

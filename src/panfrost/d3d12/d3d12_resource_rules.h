@@ -14,7 +14,9 @@
  * 是使用者，单测直接 include 本文件逐个输入边界取值。
  *
  * 只依赖 D3D12 DDI 头：经 d3d12_adapter.h 一并引入 windows.h、NTSTATUS 与四个
- * const 守卫。不含 PanVK 与 kmod 的头文件，x64 档在电脑上单测。
+ * const 守卫。不含 PanVK 与 kmod 的头文件，x64 档在电脑上单测。预留范围裁剪的
+ * 实现取自 panfrost/lib/pan_va_range.h（只引 <stdint.h> 的纯函数头，PanVK 适配层
+ * 预留时用同一份），本头的 d3d12_resource_clip_reserved_range 是它的薄包装。
  *
  * 文档：D12-MEM-BUF、D12-TEX-ALIAS、D12-MEM-GVA
  */
@@ -23,6 +25,8 @@
 #define D3D12_RESOURCE_RULES_H
 
 #include "d3d12_adapter.h"
+
+#include "panfrost/lib/pan_va_range.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -554,6 +558,23 @@ d3d12_resource_placement_size(const D3D12DDIARG_CREATERESOURCE_0109 *desc)
           ~(uint64_t)(D3D12_RESOURCE_TIGHT_PLACEMENT_ALIGNMENT - 1);
 }
 
+/* 按堆截短的分配大小。OpenExistingHeapFromAddress 与跨适配器堆的大小是内核驱动
+ * 按页取整的字节数（例如 4096），不一定是 64 KiB 的整数倍；UE 的 GPU 崩溃追踪在
+ * 这样的 4096 字节堆的偏移 0 上放 1536 字节的缓冲，运行时已核对收下。缓冲实际
+ * 占用的 [offset, offset + width) 落在堆内、取整后的 size 超出堆尾时，分配大小
+ * 截到堆的剩余部分；width 本身放不下时原样返回，由放置判定拒绝。64 KiB 整数倍
+ * 的堆上偏移按 64 KiB（收紧时 256 字节）对齐，堆的剩余部分是对齐粒度的整数倍，
+ * width 放得下时取整后的 size 也放得下，截短不发生，结果与不截时相同。 */
+static inline uint64_t
+d3d12_resource_placement_fit_size(uint64_t offset, uint64_t size,
+                                  uint64_t width, uint64_t heap_size)
+{
+   if (offset <= heap_size && width <= heap_size - offset &&
+       size > heap_size - offset)
+      return heap_size - offset;
+   return size;
+}
+
 /* 缓冲放置偏移的对齐：收紧时 256 字节，否则 64 KiB。 */
 static inline unsigned
 d3d12_resource_placement_alignment(
@@ -564,11 +585,21 @@ d3d12_resource_placement_alignment(
              : D3D12_RESOURCE_PLACEMENT_ALIGNMENT;
 }
 
+/* 偏移加分配大小不超过堆的大小（偏移本身越过堆尾也算放不下）。放置校验的第 2
+ * 条；建入口据此区分"放不下"（回 E_OUTOFMEMORY）与其余拒绝（回 E_INVALIDARG）。 */
+static inline int
+d3d12_resource_placement_fits(uint64_t offset, uint64_t size,
+                              uint64_t heap_size)
+{
+   return offset <= heap_size && size <= heap_size - offset;
+}
+
 /* 放置偏移的校验。收下回 1；拒绝回 0，并写出第一个不合格的对象与取值：
  *   1. 偏移与 alignment 对齐（调用方传 d3d12_resource_placement_alignment 的
  *      回答：256 或 64 KiB）；
- *   2. 偏移加资源的分配大小不超过堆的大小（size 是按对齐取整后的分配大小，
- *      heap_size 是堆的 64 KiB 取整后的大小）；
+ *   2. 偏移加资源的分配大小不超过堆的大小（size 是按对齐取整、再经
+ *      d3d12_resource_placement_fit_size 按堆截短的分配大小；heap_size 是堆的
+ *      字节数，打开的跨适配器堆按页取整，不一定是 64 KiB 的整数倍）；
  *   3. 堆的 Flags 放这一类资源（见上一个函数，类别由 d3d12_resource_placement_category
  *      回答）。
  * 次序固定（design.md"放置偏移"）。 */
@@ -589,7 +620,7 @@ d3d12_resource_placement_valid(uint64_t offset, uint64_t size,
       return 0;
    }
 
-   if (offset > heap_size || size > heap_size - offset) {
+   if (!d3d12_resource_placement_fits(offset, size, heap_size)) {
       d3d12_resource_rules_reject(
          err, "ReuseBufferGPUVA.BaseAddress.UMD.Offset", offset,
          "offset plus size exceeds the heap");
@@ -616,34 +647,22 @@ d3d12_resource_gpu_va(D3D12DDI_GPU_VIRTUAL_ADDRESS heap_va, uint64_t offset)
  *     终点都写 0）。
  *
  * 收下（交集非空）回 1，返回空回 0。回绕的两段按空处理，不把回绕后的长度
- * 当作有效范围（design.md"预留范围的裁剪"）。 */
+ * 当作有效范围（design.md"预留范围的裁剪"）。
+ *
+ * 实现是 panfrost/lib/pan_va_range.h 的 pan_va_range_clip（PanVK 适配层预留时调
+ * 同一份）；这里只把它的结果抄进前端的结构，名字与签名保持不变。 */
 static inline int
 d3d12_resource_clip_reserved_range(uint64_t start, uint64_t size,
                                    uint64_t heap_start, uint64_t heap_size,
                                    struct d3d12_resource_va_range *out)
 {
-   uint64_t end, heap_end, lo, hi;
+   struct pan_va_range clipped;
+   const int ret =
+      pan_va_range_clip(start, size, heap_start, heap_size, &clipped);
 
-   out->start = 0;
-   out->end = 0;
-
-   if (size == 0 || heap_size == 0)
-      return 0;
-   if (size > ~(uint64_t)0 - start)
-      return 0;
-   if (heap_size > ~(uint64_t)0 - heap_start)
-      return 0;
-
-   end = start + size;
-   heap_end = heap_start + heap_size;
-   lo = start > heap_start ? start : heap_start;
-   hi = end < heap_end ? end : heap_end;
-   if (lo >= hi)
-      return 0;
-
-   out->start = lo;
-   out->end = hi;
-   return 1;
+   out->start = clipped.start;
+   out->end = clipped.end;
+   return ret;
 }
 
 /* 合并预留范围时丢弃一条的原因短语（英文，调用方直接写进日志行）。回绕分两种：

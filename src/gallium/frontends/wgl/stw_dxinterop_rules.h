@@ -855,7 +855,7 @@ stw_dxinterop_format_from_dxgi(unsigned dxgi, bool depth)
    return STW_DXINTEROP_FORMAT_NONE;
 }
 
-/* D3DFORMAT 到 DXGI_FORMAT 的一行，照 src/gallium/frontends/d3d10umd/D3D9Alloc.h
+/* D3DFORMAT 到 DXGI_FORMAT 的一行，照 src/gallium/frontends/d3d10umd/d3d9/D3D9Alloc.h
  * 的 format_to_dxgi 抄写。之后走同一张 DXGI 表，D3D9 与 D3D11 的同一个管道格式
  * 不会各写一份。 */
 struct stw_dxinterop_d3d9_format_row {

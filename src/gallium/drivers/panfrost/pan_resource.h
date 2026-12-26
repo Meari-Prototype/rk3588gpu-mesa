@@ -128,25 +128,7 @@ pan_resource(struct pipe_resource *p)
    return (struct panfrost_resource *)p;
 }
 
-/* D3D11 SetResourceMinLOD 的落点。声明照
- * panfrost_resource_set_owner 的口（panfrost 的 C 头没有 extern "C"，
- * d3d10umd 前端自写 extern 声明；纯软件构建靠 /alternatename 落到空
- * 实现）。pan_resource.c 有定义，不分平台。 */
-void
-panfrost_resource_set_min_lod(struct pipe_resource *pres, float min_lod);
-
-/* 映射要等 GPU 时的诊断口（pan_resource_map_fail.h），声明口
- * 同上（d3d10umd 自写 extern 声明，纯软件构建落到空实现）。
- * panfrost_set_map_wait_sink：阻塞读映射的分段等待写"还在等 / 到点"行的去处（行不
- *   含换行；NULL = 走 mesa_loge），进程级。
- * panfrost_map_busy_describe：本上下文最近一次 PIPE_MAP_DONTBLOCK 映射报忙的说明
- *   写进 buf（不含换行，截断到 size - 1），回写入的字符数；这次映射没有报忙（例如
- *   映射失败）时返回 0、buf 为空串。在映射返回 NULL 之后、同一上下文的下一次映射之前
- *   调。 */
-void
-panfrost_set_map_wait_sink(void (*sink)(const char *line));
-unsigned
-panfrost_map_busy_describe(struct pipe_context *pctx, char *buf, unsigned size);
+#include "pan_wddm_frontend.h"   /* d3d10umd 前端直接调用的入口 */
 
 static inline unsigned
 pan_resource_plane_index(const struct panfrost_resource *rsc)
@@ -290,75 +272,6 @@ void pan_resource_modifier_convert(struct panfrost_context *ctx,
                                    uint64_t modifier, bool copy_resource,
                                    const char *reason);
 
-#ifdef _WIN32
-/*
- * 设资源属主——分配日志（ETW，provider
- * Microsoft-Windows-D3DUmdLogging）负载里的 hD3DAllocation，由 D3D 用户态驱动
- * 前端在建设备、建 / 开 / 毁资源与轮换身份时给。属主非 0 时
- * Semantic 变 0（这条分配属于一个 D3D 资源），清 0 时回到标签对应的内部用途。
- * 资源换 BO（带丢弃的映射）时新 BO 自动继承属主并置 Renamed 位，不用再调。
- * 语义见 rk3588gpu-win/docs/kmd/diagnostics/etw/design.md"用户态驱动的分配日志"。
- */
-void
-panfrost_resource_set_owner(struct panfrost_resource *rsrc, uint64_t h_d3d);
-
-/* 改资源 BO 销毁时交给 Deallocate2 的运行时资源句柄。D3D 用户态驱动前端在
- * 交换链缓冲轮换身份之后，按身份所在槽的 hRTResource 给；只对带运行时资源
- * 句柄的自有导入 BO 生效，其余返回 false。 */
-bool
-panfrost_resource_set_rt_resource(struct panfrost_resource *rsrc,
-                                  void *h_rt_resource);
-
-/* 运行时即将回收运行时资源句柄：仍以它为销毁句柄的自有 BO 改为按句柄表销毁。
- * D3D 用户态驱动前端在自有共享槽的 DestroyResource 返回之前调。回改了的块数。 */
-unsigned
-panfrost_wddm_forget_rt_resource(struct pipe_screen *pscreen, void *h_rt_resource);
-
-/* 读资源 BO 当前的销毁句柄，不是带句柄的自有导入时返回 NULL。 */
-void *
-panfrost_resource_get_rt_resource(struct panfrost_resource *rsrc);
-
-/* 把资源的 BO 标为可显示分配：写它的批在提交时把分配句柄填进 WrittenPrimaries。
- * D3D10/11 前端建带 MISC_DISPLAYABLE_SURFACE 的资源时调一次。 */
-void
-panfrost_wddm_mark_displayable(struct pipe_resource *pres);
-
-/* 平铺资源（Tier 1）的身份与固定布局。前端（d3d10umd）把下面两项约束原样
- * 传进来；本入口按约束排出 panfrost 自己的布局，预留长度取布局字节数向上取整
- * 到 64 KiB（建立后经 panfrost_wddm_tile_reservation_size 回给前端），再预留
- * GPU 地址、建身份分配。块号空间（标准块数、打包块数）由前端在建立之后按
- * 实际布局定（resource_get_param 与 panfrost_resource_gpu_va_sample_stride）。
- *
- *   row_align_B    固定 4096（一个 D3D 块拆成 4～16 段不连续地址，每段按
- *                  4096 对齐，见 tiled-objects/design.md）。平铺缓冲按线性
- *                  布局，不用这两个值，传 0。
- *   array_align_B  固定 64 KiB（数组每个切片的步长）。平铺缓冲传 0。
- *
- * 资源支持二维纹理（含数组、立方，1 与 4 个采样）与缓冲。缓冲按线性布局，
- * 一个 64 KiB 块是一段连续地址；纹理按固定的 U 形交错布局。返回的资源
- * rsrc->gpu_va_only 为真、rsrc->bo 为 NULL：没有 CPU 映射、不进缓存、不让出、
- * 不进批次的 BO 表（发射与批次跟踪的规则见 pan_gpu_va_only.h）；
- * uvec->gpu_va 是预留段的起点，块的映射由后续的页表更新路径做。
- * 失败返回 NULL 并写原因（对象、字段与取值）。 */
-struct panfrost_gpu_va_layout {
-   uint32_t row_align_B;
-   uint32_t array_align_B;
-};
-
-struct pipe_resource *
-panfrost_resource_create_gpu_va(struct pipe_screen *screen,
-                                const struct pipe_resource *template,
-                                const struct panfrost_gpu_va_layout *layout,
-                                uint64_t *out_va);
-
-/* 平铺纹理第 level 级相邻两个采样平面的距离（pan_resource_level_layout 的
- * surface_stride_B）。gallium 的 resource_get_param 没有这一项；前端按它给
- * 4 个采样的块分段。不是平铺资源、级号越界或指针为空时返回 false。 */
-bool panfrost_resource_gpu_va_sample_stride(struct pipe_resource *prsc,
-                                            unsigned level,
-                                            uint64_t *out_stride_B);
-#endif
-
 void pan_legalize_format(struct panfrost_context *ctx,
                          struct panfrost_resource *rsrc,
                          enum pipe_format format, bool write,
@@ -414,7 +327,7 @@ struct pan_resource_bo_set {
    struct panfrost_bo *bo[PAN_RESOURCE_BO_SLOTS];
 };
 
-/* BO 级入口。单测按这张表传入假实现，真实现见 pan_resource.c。 */
+/* BO 级入口。单测按这张表传入假实现，真实现见 pan_resource_wddm_offer.c。 */
 struct pan_resource_offer_ops {
    /* 提交引用该资源的批次 */
    void (*flush)(void *opaque);
@@ -614,62 +527,5 @@ pan_resource_reclaim_rsrc(struct panfrost_resource *rsrc,
 
    return out;
 }
-
-#ifdef _WIN32
-/* 资源级的让出与收回，真实现见 pan_resource.c。offer 按运行时给的优先级让出
- * 资源的全部 BO，返回 false = 有 BO 没让出，或者请求被拒（优先级越界、有共享
- * BO）。reclaim 回该资源要报给运行时的结果：true = 内容已丢弃。 */
-bool
-panfrost_resource_offer(struct pipe_context *pctx, struct panfrost_resource *rsrc,
-                        unsigned priority);
-
-bool
-panfrost_resource_reclaim(struct panfrost_resource *rsrc);
-
-/* DXGI 入口的让出日志按它报"让出了几块 BO"（六个槽位里非空的个数）。 */
-unsigned
-panfrost_resource_bo_count(struct panfrost_resource *rsrc);
-#endif
-
-#ifdef _WIN32
-/* AFBC 主表面的布局量。四个量都由 panfrost 自己的布局初始化给出，
- * 前端 CreateSharedResource 只取值，不另算尺寸。修饰符只认
- * DRM_FORMAT_MOD_ARM_AFBC(16x16 | YTR | SPARSE) 一种；软件档没有这份实现，
- * 由调用方按 /alternatename 的空桩回失败。status 给出第一条不满足的条件，
- * 供调用方按"拒绝要写原因"写日志；只有 OK 时 out 才写四个量。 */
-struct panfrost_afbc_primary_layout {
-   uint32_t wsi_row_pitch_B;
-   uint32_t header_size_B;
-   uint32_t body_offset_B;
-   uint64_t total_size_B;
-};
-
-enum panfrost_afbc_primary_status {
-   PANFROST_AFBC_PRIMARY_OK = 0,
-   PANFROST_AFBC_PRIMARY_REJECT_SCREEN,
-   PANFROST_AFBC_PRIMARY_REJECT_SIZE,
-   PANFROST_AFBC_PRIMARY_REJECT_MODIFIER,
-   PANFROST_AFBC_PRIMARY_REJECT_FORMAT,
-   PANFROST_AFBC_PRIMARY_REJECT_LAYOUT,
-};
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-const char *
-panfrost_afbc_primary_status_name(enum panfrost_afbc_primary_status status);
-
-enum panfrost_afbc_primary_status
-panfrost_afbc_primary_layout(struct pipe_screen *screen,
-                             enum pipe_format format,
-                             unsigned width, unsigned height,
-                             uint64_t modifier,
-                             struct panfrost_afbc_primary_layout *out);
-
-#ifdef __cplusplus
-}
-#endif
-#endif /* _WIN32 */
 
 #endif /* PAN_RESOURCE_H */

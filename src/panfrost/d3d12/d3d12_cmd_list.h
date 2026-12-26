@@ -54,6 +54,11 @@
  *
  * 参数校验的纯函数（建立与复位参数、四态转换表）在 d3d12_cmd_rules.h。
  *
+ * 实现分在两个文件：生命周期（建、拆、复位、关闭）、选表与根参数入口在
+ * d3d12_cmd_list.c；状态、录制入口的解析、出错上报与访问器在 d3d12_cmd_list_state.c，
+ * 它对录制模块的调用经 d3d12_cmd_list.c 建列表时装上的钩子表。原型都在本文件与
+ * 各模块的头里，调用方不必知道实现在哪一个文件。
+ *
  * Bundle 列表（Type 为 D3D12DDI_COMMAND_LIST_TYPE_BUNDLE）不建 PanVK 命令缓
  * 冲：建立、复位、关闭、销毁四处转到 d3d12_cmd_bundle.c，命令包存在列表内嵌的
  * 那份 Bundle 对象里，关闭之后由直接列表的 ExecuteBundle 重放（模块文档
@@ -80,7 +85,8 @@
 extern "C" {
 #endif
 
-/* 命令列表对象：字段在 d3d12_cmd_list.c，本文件只声明它的标记名。设备对象在
+/* 命令列表对象：字段在私有头 d3d12_cmd_list_state.h（只给 d3d12_cmd_list.c 与
+ * d3d12_cmd_list_state.c 包含），本文件只声明它的标记名。设备对象在
  * d3d12_device.h 定义；这里的前置声明不能省：录制入口解析的原型里首次出现的
  * struct 标记只在那个声明符内有效，省了它就会另起一个同名而不同的类型。 */
 struct d3d12_cmd_list;
@@ -305,7 +311,7 @@ d3d12_cmd_list_clear_root_arguments(D3D12DDI_HCOMMANDLIST hCommandList);
 /* ---- 命令列表表其余各项共用的入口 ------------------------------------------ */
 
 /* 下面四个解析函数（bind、recording、dispatch、draw）与设管线状态、设标记共用
- * d3d12_cmd_list.c 里同一份状态解析：取对象 → 按转换表核对录制态 → 出错态
+ * d3d12_cmd_list_state.c 里同一份状态解析：取对象 → 按转换表核对录制态 → 出错态
  * 静默返回 → 按需结束开着的渲染通道。四个函数只在"结束不结束渲染通道"与"交出
  * 什么"上不同。拒绝行以 entry 开头，"只写第一次"的调用点也是 entry：不同入口
  * 以同一原因被拒时各写一行（日志模块按 entry 与原因的内容计数）。 */

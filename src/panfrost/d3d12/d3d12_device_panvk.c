@@ -37,15 +37,30 @@
 
 #include "d3d12_panvk_backend.h"
 
+/* 后端表按域的五个子表与视频子表：本文件装 PanVK 的六份子表实例。 */
+#include "d3d12_cmd_backend.h"
+#include "d3d12_present_backend.h"
+#include "d3d12_rt_backend.h"
+#include "d3d12_shader_backend.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_video_backend.h"
 
 /* 光线追踪一节（模块文档 rk3588gpu-win/docs/d3d12/advanced/raytracing/）的中立结构：后端表
  * 的五项把它换成 PanVK 一侧的同形结构（panvk_d3d12.h）再转交。 */
 #include "d3d12_rt_rules.h"
 
+/* 管线一节的着色器注释：前端的段表与 sink（struct d3d12_shader_comment_*）与段数
+ * 上限 D3D12_SHADER_COMMENT_STAGES。桥把它们换成 PanVK 一侧的同形结构
+ * （panvk_d3d12.h 的 struct panvk_d3d12_comment_*）再转交。 */
+#include "d3d12_shader_comment.h"
+
+/* 顶点输入翻译（后端表的 vertex_input_translate 直接装它）。 */
+#include "d3d12_vertex_input_vk.h"
+
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "lib/kmod/pan_wddm_fence.h"
 #include "lib/kmod/pan_wddm_kmod.h"
@@ -470,34 +485,19 @@ d3d12_panvk_adapter_hw(struct d3d12_device *dev,
    return d3d12_adapter_hw(dev->adapter, out);
 }
 
-/* 内存一节的打开一项（定义在 d3d12_memory_panvk.c）。后端表各项的原型集中在
- * d3d12_panvk_backend.h 的内存一节；这一项尚未登记在那里，装表处先声明同一条
- * 原型，签名与定义由编译期核对。 */
-HRESULT
-d3d12_panvk_memory_open(struct d3d12_device *dev, uint32_t h_allocation,
-                        uint64_t size, uint64_t va_alignment,
-                        uint32_t vk_memory_properties, bool no_mmap,
-                        void **out_memory, uint64_t *out_address);
-
-/* 内存一节的分配日志属主一项（定义在 d3d12_memory_panvk.c）。原型同样尚未登记
- * 在 d3d12_panvk_backend.h，装表处先声明，签名与定义由编译期核对。 */
-void
-d3d12_panvk_memory_set_log_owner(struct d3d12_device *dev, void *memory,
-                                 uint64_t owner);
-
-/* 内存一节的按给定地址导入一项（定义在 d3d12_memory_panvk.c）。原型同样尚未
- * 登记在 d3d12_panvk_backend.h，装表处先声明，签名与定义由编译期核对。 */
-HRESULT
-d3d12_panvk_memory_import_at(struct d3d12_device *dev, uint32_t h_allocation,
-                             void *h_rt_resource, uint64_t size,
-                             uint64_t address, uint64_t va_alignment,
-                             uint32_t vk_memory_properties,
-                             bool runtime_residency, void **out_memory,
-                             uint64_t *out_address, bool *out_allocation_owned);
-
 /* 管线一节的着色器注释一项：把前端的段表与 sink 转给 PanVK 一侧，返回码按
  * d3d12_panvk_hr 折算。原型的签名与定义、装表三处由编译期核对（定义在本文件，
- * 装表在下面的 d3d12_device_backend_panvk，成员类型在 d3d12_device.h）。 */
+ * 装表在下面的 d3d12_panvk_shader_backend，成员类型在 d3d12_shader_backend.h）。
+ *
+ * 两侧不共用头文件：pipeline 指向前端的 struct d3d12_shader_comment_pipeline
+ * （d3d12_shader_comment.h），PanVK 收它自己的同形结构 struct
+ * panvk_d3d12_comment_pipeline 与 struct panvk_d3d12_comment_sink（panvk_d3d12.h）。
+ * 这里把段表逐字段换算到栈上的数组（长度 D3D12_SHADER_COMMENT_STAGES），sink 的
+ * context 与三个回调直接赋值：回调签名不一致时赋值编译失败，起核对作用。
+ *
+ * pipeline、sink、段表为空或段数为 0 时原样（空的仍是空）转给 PanVK，由它写现有的
+ * 参数拒绝行。只有段数超过 D3D12_SHADER_COMMENT_STAGES（栈上的数组放不下）时在
+ * 这里拒绝：写一行原因、返回 E_FAIL。 */
 HRESULT
 d3d12_panvk_pipeline_describe(struct d3d12_device *dev, void *pipeline,
                               struct d3d12_shader_comment_sink *sink);
@@ -506,10 +506,48 @@ HRESULT
 d3d12_panvk_pipeline_describe(struct d3d12_device *dev, void *pipeline,
                               struct d3d12_shader_comment_sink *sink)
 {
+   const struct d3d12_shader_comment_pipeline *src = pipeline;
+   struct panvk_d3d12_comment_stage stages[D3D12_SHADER_COMMENT_STAGES];
+   struct panvk_d3d12_comment_pipeline pvk_pipeline;
+   struct panvk_d3d12_comment_sink pvk_sink;
+   unsigned i;
+
    if (!D3D12_PANVK_HAS_DEVICE(dev))
       return E_FAIL;
+
+   if (src != NULL && src->stage_count > D3D12_SHADER_COMMENT_STAGES) {
+      D3D12_LOG_ONCE("too many comment stages",
+                     "%s: pipeline %p has %u stages, the stage table holds at "
+                     "most %u, return E_FAIL (0x80004005)",
+                     __func__, pipeline, src->stage_count,
+                     (unsigned)D3D12_SHADER_COMMENT_STAGES);
+      return E_FAIL;
+   }
+
+   memset(&pvk_pipeline, 0, sizeof(pvk_pipeline));
+   if (src != NULL) {
+      pvk_pipeline.stage_count = src->stage_count;
+      if (src->stages != NULL) {
+         for (i = 0; i < src->stage_count; i++) {
+            stages[i].name = src->stages[i].name;
+            stages[i].hash = src->stages[i].hash;
+            stages[i].shader = src->stages[i].shader;
+         }
+         pvk_pipeline.stages = stages;
+      }
+   }
+
+   memset(&pvk_sink, 0, sizeof(pvk_sink));
+   if (sink != NULL) {
+      pvk_sink.context = sink->context;
+      pvk_sink.stage = sink->stage;
+      pvk_sink.stat = sink->stat;
+      pvk_sink.assembly = sink->assembly;
+   }
+
    return d3d12_panvk_hr(panvk_d3d12_internal_pipeline_describe(
-      dev->logical_device, pipeline, sink));
+      dev->logical_device, src != NULL ? &pvk_pipeline : NULL,
+      sink != NULL ? &pvk_sink : NULL));
 }
 
 /* 命令一节的强制采样数一项：把这一次绘制用的取值录进 PanVK 的命令缓冲。入口定义
@@ -524,6 +562,20 @@ d3d12_panvk_cmd_set_forced_sample_count(struct d3d12_device *dev, void *cmdbuf,
 
    return d3d12_panvk_hr(panvk_d3d12_internal_cmd_set_forced_sample_count(
       dev->logical_device, cmdbuf, count));
+}
+
+/* 命令一节的呈现次序一项：把命令缓冲切到三流模式（Blt 呈现的次序契约，见
+ * d3d12_present_backend.h 的 cmd_present_order）。入口定义在 PanVK 一侧的
+ * panvk_d3d12_cmd_shader.c（按 v10 的命令缓冲布局写），本函数只判设备在不在、
+ * 把 VkResult 折算成 HRESULT。 */
+static HRESULT
+d3d12_panvk_cmd_present_order(struct d3d12_device *dev, void *cmdbuf)
+{
+   if (!D3D12_PANVK_HAS_DEVICE(dev))
+      return E_FAIL;
+
+   return d3d12_panvk_hr(
+      panvk_d3d12_internal_cmd_present_order(dev->logical_device, cmdbuf));
 }
 
 /* 一条 PanVK 队列的完成时间线在 value_in 处的 WDDM 监视栅栏与点。取法与
@@ -564,7 +616,7 @@ d3d12_panvk_queue_completion_fence(void *backend_queue, uint64_t point,
                                      out_value);
 }
 
-/* 后端表队列一节的 queue_gpu_wait_queue（说明见 d3d12_device.h 的同名成员）：在
+/* 后端表队列一节的 queue_gpu_wait_queue（说明见 d3d12_device_backend.h 的同名成员）：在
  * queue 的内核上下文上 GPU 等 other 的完成时间线到达 point，再在同一上下文上 GPU
  * 信号 queue 自己的完成时间线到 *inout_point + 1。
  *
@@ -1466,47 +1518,10 @@ d3d12_panvk_cmd_trace_rays_indirect_state(
       vk_desc_ptr));
 }
 
-const struct d3d12_device_backend d3d12_device_backend_panvk = {
-   .kmod_device_create = d3d12_panvk_kmod_device_create,
-   .kmod_device_destroy = d3d12_panvk_kmod_device_destroy,
-   .instance_create = d3d12_panvk_instance_create,
-   .instance_destroy = d3d12_panvk_instance_destroy,
-   .physical_device_create = d3d12_panvk_physical_device_create,
-   .physical_device_destroy = d3d12_panvk_physical_device_destroy,
-   .logical_device_create = d3d12_panvk_logical_device_create,
-   .logical_device_destroy = d3d12_panvk_logical_device_destroy,
-   .zero_vertex_buffer_create = d3d12_panvk_zero_vertex_buffer_create,
-   .address_reserve = d3d12_panvk_address_reserve,
-   .address_range = d3d12_panvk_address_range,
-   .gpu_info = d3d12_panvk_gpu_info,
-   .memory_import = d3d12_panvk_memory_import,
-   .memory_free = d3d12_panvk_memory_free,
-   .memory_map = d3d12_panvk_memory_map,
-   .memory_unmap = d3d12_panvk_memory_unmap,
-   .buffer_create = d3d12_panvk_buffer_create,
-   .buffer_destroy = d3d12_panvk_buffer_destroy,
-   .memory_offer = d3d12_panvk_memory_offer,
-   .memory_reclaim = d3d12_panvk_memory_reclaim,
-   .memory_open = d3d12_panvk_memory_open,
-   .memory_set_log_owner = d3d12_panvk_memory_set_log_owner,
-   .memory_import_at = d3d12_panvk_memory_import_at,
-   .binding_layouts_create = d3d12_panvk_binding_layouts_create,
-   .binding_layouts_destroy = d3d12_panvk_binding_layouts_destroy,
-   .shader_compile = d3d12_panvk_shader_compile,
-   .shader_destroy = d3d12_panvk_shader_destroy,
-   .gfx_shader_compile = d3d12_panvk_gfx_shader_compile,
-   .gfx_shader_destroy = d3d12_panvk_gfx_shader_destroy,
-   .gfx_caps = d3d12_panvk_gfx_caps,
-   .shader_caps = d3d12_panvk_shader_caps,
-   .adapter_hw = d3d12_panvk_adapter_hw,
-   .queue_create = d3d12_panvk_queue_create,
-   .queue_destroy = d3d12_panvk_queue_destroy,
-   .queue_submit = d3d12_panvk_queue_submit,
-   .queue_submit_markers = d3d12_panvk_queue_submit_markers,
-   .timestamp_info = d3d12_panvk_timestamp_info,
-   .device_lost = d3d12_panvk_device_lost,
-   .heap_set_create = d3d12_panvk_heap_set_create,
-   .heap_set_destroy = d3d12_panvk_heap_set_destroy,
+/* 后端表按域的五个子表（各自的头见 d3d12_device_backend.h 主表里五个子表指针前的
+ * 说明）。各行从主表的初始化原样挪来；实例不给 extern，单测经
+ * d3d12_device_backend_panvk.<域> 取。 */
+static const struct d3d12_cmd_backend d3d12_panvk_cmd_backend = {
    .cmd_bind_heap_sets = d3d12_panvk_cmd_bind_heap_sets,
    .cmd_push_root = d3d12_panvk_cmd_push_root,
    .cmd_pool_create = d3d12_panvk_cmd_pool_create,
@@ -1518,9 +1533,6 @@ const struct d3d12_device_backend d3d12_device_backend_panvk = {
    .cmd_copy_buffer = d3d12_panvk_cmd_copy_buffer,
    .cmd_update_buffer = d3d12_panvk_cmd_update_buffer,
    .cmd_fill_buffer = d3d12_panvk_cmd_fill_buffer,
-   .query_pool_create = d3d12_panvk_query_pool_create,
-   .query_pool_destroy = d3d12_panvk_query_pool_destroy,
-   .query_pool_reset = d3d12_panvk_query_pool_reset,
    .cmd_write_timestamp = d3d12_panvk_cmd_write_timestamp,
    .cmd_begin_query = d3d12_panvk_cmd_begin_query,
    .cmd_end_query = d3d12_panvk_cmd_end_query,
@@ -1534,13 +1546,6 @@ const struct d3d12_device_backend d3d12_device_backend_panvk = {
    .cmd_bind_xfb_buffers = d3d12_panvk_cmd_bind_xfb_buffers,
    .cmd_begin_xfb = d3d12_panvk_cmd_begin_xfb,
    .cmd_end_xfb = d3d12_panvk_cmd_end_xfb,
-   .image_query = d3d12_panvk_image_query,
-   .image_create = d3d12_panvk_image_create,
-   .image_destroy = d3d12_panvk_image_destroy,
-   .image_subresource = d3d12_panvk_image_subresource,
-   .format_features = d3d12_panvk_format_features,
-   .image_view_create = d3d12_panvk_image_view_create,
-   .image_view_destroy = d3d12_panvk_image_view_destroy,
    .cmd_begin_rendering = d3d12_panvk_cmd_begin_rendering,
    .cmd_end_rendering = d3d12_panvk_cmd_end_rendering,
    .cmd_clear_attachments = d3d12_panvk_cmd_clear_attachments,
@@ -1572,27 +1577,24 @@ const struct d3d12_device_backend d3d12_device_backend_panvk = {
    .cmd_draw_mesh_indirect_state = d3d12_panvk_cmd_draw_mesh_indirect_state,
    .cmd_set_vertex_attribute_formats =
       d3d12_panvk_cmd_set_vertex_attribute_formats,
-   .queue_present_handles = d3d12_panvk_queue_present_handles,
-   .present_blt_register = d3d12_panvk_present_blt_register,
-   .queue_point_done = d3d12_panvk_queue_point_done,
-   .queue_gpu_wait_queue = d3d12_panvk_queue_gpu_wait_queue,
-   .cmd_blit_image = d3d12_panvk_cmd_blit_image,
-   .display_adapter = d3d12_panvk_display_adapter,
+};
+
+static const struct d3d12_shader_backend d3d12_panvk_shader_backend = {
+   .shader_compile = d3d12_panvk_shader_compile,
+   .shader_destroy = d3d12_panvk_shader_destroy,
+   .gfx_shader_compile = d3d12_panvk_gfx_shader_compile,
+   .gfx_shader_destroy = d3d12_panvk_gfx_shader_destroy,
    .shader_cache_info = d3d12_panvk_shader_cache_info,
    .gfx_shader_cache_info = d3d12_panvk_gfx_shader_cache_info,
    .pipeline_describe = d3d12_panvk_pipeline_describe,
-   .video = &d3d12_panvk_video_backend,
-   .image_explicit_usable = d3d12_panvk_image_explicit_usable,
-   .sparse_buffer_create = d3d12_panvk_sparse_buffer_create,
-   .sparse_buffer_destroy = d3d12_panvk_sparse_buffer_destroy,
-   .sparse_image_create = d3d12_panvk_sparse_image_create,
-   .sparse_image_destroy = d3d12_panvk_sparse_image_destroy,
-   .sparse_image_layout = d3d12_panvk_sparse_image_layout,
-   .sparse_format_props = d3d12_panvk_sparse_format_props,
-   .sparse_features = d3d12_panvk_sparse_features,
-   .sparse_bind = d3d12_panvk_sparse_bind,
-   .sparse_bind_repeat = d3d12_panvk_sparse_bind_repeat,
    .gfx_shader_pair_interface = d3d12_panvk_gfx_shader_pair_interface,
+   /* 前端库只经表调用的五项里的着色器序列化两项（另三项在主表末尾）：
+    * d3d12_shader_panvk.c 的薄包装。 */
+   .shader_serialize = d3d12_panvk_shader_serialize,
+   .shader_deserialize = d3d12_panvk_shader_deserialize,
+};
+
+static const struct d3d12_rt_backend d3d12_panvk_rt_backend = {
    .rt_build_sizes = d3d12_panvk_rt_build_sizes,
    .cmd_rt_build = d3d12_panvk_cmd_rt_build,
    .cmd_rt_copy = d3d12_panvk_cmd_rt_copy,
@@ -1612,10 +1614,98 @@ const struct d3d12_device_backend d3d12_device_backend_panvk = {
    .cmd_trace_rays_indirect_state = d3d12_panvk_cmd_trace_rays_indirect_state,
 };
 
+static const struct d3d12_sparse_backend d3d12_panvk_sparse_backend = {
+   .sparse_buffer_create = d3d12_panvk_sparse_buffer_create,
+   .sparse_buffer_destroy = d3d12_panvk_sparse_buffer_destroy,
+   .sparse_image_create = d3d12_panvk_sparse_image_create,
+   .sparse_image_destroy = d3d12_panvk_sparse_image_destroy,
+   .sparse_image_layout = d3d12_panvk_sparse_image_layout,
+   .sparse_format_props = d3d12_panvk_sparse_format_props,
+   .sparse_features = d3d12_panvk_sparse_features,
+   .sparse_bind = d3d12_panvk_sparse_bind,
+   .sparse_bind_repeat = d3d12_panvk_sparse_bind_repeat,
+};
+
+static const struct d3d12_present_backend d3d12_panvk_present_backend = {
+   .cmd_present_order = d3d12_panvk_cmd_present_order,
+   .queue_present_handles = d3d12_panvk_queue_present_handles,
+   .present_blt_register = d3d12_panvk_present_blt_register,
+   .cmd_blit_image = d3d12_panvk_cmd_blit_image,
+   .display_adapter = d3d12_panvk_display_adapter,
+};
+
+const struct d3d12_device_backend d3d12_device_backend_panvk = {
+   .kmod_device_create = d3d12_panvk_kmod_device_create,
+   .kmod_device_destroy = d3d12_panvk_kmod_device_destroy,
+   .instance_create = d3d12_panvk_instance_create,
+   .instance_destroy = d3d12_panvk_instance_destroy,
+   .physical_device_create = d3d12_panvk_physical_device_create,
+   .physical_device_destroy = d3d12_panvk_physical_device_destroy,
+   .logical_device_create = d3d12_panvk_logical_device_create,
+   .logical_device_destroy = d3d12_panvk_logical_device_destroy,
+   .zero_vertex_buffer_create = d3d12_panvk_zero_vertex_buffer_create,
+   .address_reserve = d3d12_panvk_address_reserve,
+   .address_range = d3d12_panvk_address_range,
+   .gpu_info = d3d12_panvk_gpu_info,
+   .memory_import = d3d12_panvk_memory_import,
+   .memory_free = d3d12_panvk_memory_free,
+   .memory_map = d3d12_panvk_memory_map,
+   .memory_unmap = d3d12_panvk_memory_unmap,
+   .buffer_create = d3d12_panvk_buffer_create,
+   .buffer_destroy = d3d12_panvk_buffer_destroy,
+   .memory_offer = d3d12_panvk_memory_offer,
+   .memory_reclaim = d3d12_panvk_memory_reclaim,
+   .memory_open = d3d12_panvk_memory_open,
+   .memory_set_log_owner = d3d12_panvk_memory_set_log_owner,
+   .memory_import_at = d3d12_panvk_memory_import_at,
+   .binding_layouts_create = d3d12_panvk_binding_layouts_create,
+   .binding_layouts_destroy = d3d12_panvk_binding_layouts_destroy,
+   .gfx_caps = d3d12_panvk_gfx_caps,
+   .shader_caps = d3d12_panvk_shader_caps,
+   .adapter_hw = d3d12_panvk_adapter_hw,
+   .queue_create = d3d12_panvk_queue_create,
+   .queue_destroy = d3d12_panvk_queue_destroy,
+   .queue_submit = d3d12_panvk_queue_submit,
+   .queue_submit_markers = d3d12_panvk_queue_submit_markers,
+   .timestamp_info = d3d12_panvk_timestamp_info,
+   .device_lost = d3d12_panvk_device_lost,
+   .heap_set_create = d3d12_panvk_heap_set_create,
+   .heap_set_destroy = d3d12_panvk_heap_set_destroy,
+   .query_pool_create = d3d12_panvk_query_pool_create,
+   .query_pool_destroy = d3d12_panvk_query_pool_destroy,
+   .query_pool_reset = d3d12_panvk_query_pool_reset,
+   .image_query = d3d12_panvk_image_query,
+   .image_create = d3d12_panvk_image_create,
+   .image_destroy = d3d12_panvk_image_destroy,
+   .image_subresource = d3d12_panvk_image_subresource,
+   .format_features = d3d12_panvk_format_features,
+   .image_view_create = d3d12_panvk_image_view_create,
+   .image_view_destroy = d3d12_panvk_image_view_destroy,
+   .queue_point_done = d3d12_panvk_queue_point_done,
+   .queue_gpu_wait_queue = d3d12_panvk_queue_gpu_wait_queue,
+   .video = &d3d12_panvk_video_backend,
+   .cmd = &d3d12_panvk_cmd_backend,
+   .shader = &d3d12_panvk_shader_backend,
+   .rt = &d3d12_panvk_rt_backend,
+   .sparse = &d3d12_panvk_sparse_backend,
+   .present = &d3d12_panvk_present_backend,
+   .image_explicit_usable = d3d12_panvk_image_explicit_usable,
+   /* 前端库只经表调用的五项里留在主表的三项（主表末尾，d3d12_device_backend.h；
+    * 着色器序列化两项在 shader 子表）：取内核设备、取四套布局与顶点输入翻译直接装
+    * 同一份库里的函数。 */
+   .kmod_device_get = d3d12_panvk_kmod_device,
+   .binding_layouts_get = d3d12_panvk_layouts_get,
+   .vertex_input_translate = d3d12_vertex_input_translate,
+   /* 主表末尾两项（模块文档 memory/gpu-va/）：导入交回取址来源与失败原因，应用堆
+    * 从数据窗取地址；两个地址堆的统计。都在 d3d12_memory_panvk.c。 */
+   .memory_import_ex = d3d12_panvk_memory_import_ex,
+   .address_stats = d3d12_panvk_address_stats,
+};
+
 /* ---- 用预设 kmod 设备建后端 ------------------------------------------------- */
 
-/* 离线编译设备的后端建立入口（声明在本文件的编译单元里，定义在下面；原型与定义
- * 的签名由编译期核对）：与 d3d12_device.c 的 pfnCreateDevice 的后端各步相同，区别
+/* 离线编译设备的后端建立入口（声明在 d3d12_panvk_backend.h，本文件与调用方
+ * d3d12_compile_device.c 都包含它，原型与定义的签名由编译期核对）：与 d3d12_device.c 的 pfnCreateDevice 的后端各步相同，区别
  * 只在第 1 步——kmod 设备由调用方在离线传输上建好交进来，本入口不读运行时句柄与
  * 两张回调表。d3d12_device.c 的建法要求 pfnEscapeCb 等回调，这台机器上都没有。
  * 这里没有预留地址范围那一步（离线建后端没有运行时参数），因此零顶点缓冲紧跟逻辑

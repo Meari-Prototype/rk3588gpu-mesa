@@ -272,9 +272,19 @@ d3d12_video_list_destroy(D3D12DDI_HDEVICE hDevice,
                    "record(s) kept in the command pool's CPU memory",
                    (void *)list, list->records);
 
+   /* 已 Close 且未提交的视频列表销毁：池的已 Close 未提交计数减掉自己这一份
+    * （池销毁过时经注册表查不到，不碰悬空指针，只清标志）。 */
+   if (list->submit.pool_closed_counted) {
+      if (list->submit.pool != NULL)
+         d3d12_cmd_pool_closed_drop(list->submit.pool,
+                                    list->submit.pool_reset_gen);
+      list->submit.pool_closed_counted = false;
+   }
    list->magic = 0;
    list->state = (enum d3d12_cmd_list_state)0;
    list->pool = NULL;
+   list->submit.pool = NULL;
+   list->submit.pool_reset_gen = 0u;
    list->first = NULL;
    list->last = NULL;
    list->records = 0;
@@ -356,9 +366,19 @@ d3d12_video_list_reset(D3D12DDI_HCOMMANDLIST hCommandList,
       return;
    }
 
+   /* 旧列表已 Close 且未提交：这次复位把旧内容作废，池的已 Close 未提交计数
+    * 减掉自己这一份（B2；用旧池与旧世代）。 */
+   if (list->submit.pool_closed_counted) {
+      if (list->submit.pool != NULL)
+         d3d12_cmd_pool_closed_drop(list->submit.pool,
+                                    list->submit.pool_reset_gen);
+      list->submit.pool_closed_counted = false;
+   }
    /* 新的录制从内存区的当前位置开始：不清池的 CPU 内存区，上一次的记录保持有
     * 效（池复位之前不回收）。复位不取命令缓冲：伴随段在第一次取用时开。 */
    list->pool = pool;
+   list->submit.pool = pool;
+   list->submit.pool_reset_gen = d3d12_cmd_pool_reset_generation(pool);
    list->first = NULL;
    list->last = NULL;
    list->records = 0;
@@ -430,6 +450,11 @@ d3d12_video_list_close(D3D12DDI_HCOMMANDLIST hCommandList)
    }
 
    list->submit.closed = clean;
+   /* 已 Close 未提交：给所属池的计数加一（B2；成功提交或复位/销毁列表时减掉）。 */
+   if (clean && list->submit.pool != NULL) {
+      d3d12_cmd_pool_closed_add(list->submit.pool);
+      list->submit.pool_closed_counted = true;
+   }
    list->state = next;
    /* 关闭之后不再录制：谓词随本次录制结束，下一次复位从没有谓词开始。 */
    list->predicated = false;
@@ -460,6 +485,9 @@ d3d12_video_list_pool_destroyed(void *video_list, const struct d3d12_cmd_pool *p
     * 记录与参数块在池的 CPU 内存区里，已随池释放，留下的记录指针会指向已释放
     * 的内存。 */
    list->pool = NULL;
+   list->submit.pool = NULL;
+   list->submit.pool_reset_gen = 0u;
+   list->submit.pool_closed_counted = false;
    list->first = NULL;
    list->last = NULL;
    list->records = 0;

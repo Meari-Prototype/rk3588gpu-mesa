@@ -730,13 +730,15 @@ d3d12_rsig_create_static_samplers(D3D12DDI_HDEVICE hDevice,
 
    rs->static_set = set;
    rs->embedded_live = 1;
-   /* 建成行每次都写：绑定一侧换根签名时要从日志对出根签名与集合。 */
-   d3d12_log("pfnCreateRootSignature: root signature %p static sampler set "
-             "created: set %u, %u samplers, %u bytes, gpu 0x%llx, cpu %p, "
-             "set %p",
-             (void *)rs, (unsigned)D3D12_BIND_SET_STATIC_SAMPLERS, num,
-             (unsigned)(num * D3D12_BIND_HW_DESCRIPTOR_BYTES),
-             (unsigned long long)gpu_address, map_ptr, set);
+   /* 建成行前 8 条写关键行，详细开关下每次都写（绑定一侧换根签名时从详细日志
+    * 对出根签名与集合）；关闭时第 9 条起只计数（d3d12_log_first_n）。 */
+   d3d12_log_first_n("pfnCreateRootSignature", "static sampler set",
+                     "pfnCreateRootSignature: root signature %p static sampler "
+                     "set created: set %u, %u samplers, %u bytes, gpu 0x%llx, "
+                     "cpu %p, set %p",
+                     (void *)rs, (unsigned)D3D12_BIND_SET_STATIC_SAMPLERS, num,
+                     (unsigned)(num * D3D12_BIND_HW_DESCRIPTOR_BYTES),
+                     (unsigned long long)gpu_address, map_ptr, set);
    return S_OK;
 }
 
@@ -860,18 +862,23 @@ d3d12_root_signature_create(
    }
 
    live = InterlockedIncrement(&d3d12_rsig_live);
-   d3d12_log("pfnCreateRootSignature: root signature %p created, Version=%s "
-             "(0x%x) NumParameters=%u NumStaticSamplers=%u Flags=0x%08x "
-             "NodeMask=%u, push-constant dwords=%u/%u, private size=%llu "
-             "bytes, heap_indexing=%s, live=%ld",
-             (void *)rs, d3d12_rsig_version_name(rs->version),
-             (unsigned)rs->version, (unsigned)rs->num_parameters,
-             (unsigned)rs->num_static_samplers, (unsigned)rs->flags,
-             (unsigned)rs->node_mask, (unsigned)rs->push_constant_dwords,
-             (unsigned)D3D12_RSIG_MAX_DWORDS,
-             (unsigned long long)rs->private_size,
-             d3d12_rsig_heap_indexing_name(
-                d3d12_root_signature_heap_indexing(rs)), live);
+   /* 建成行：游戏一局要建几百个根签名（文明 6 一局 518 个），本进程前 8 个写
+    * 关键行，之后详细开关下写详细行、关闭时只计数（d3d12_log_first_n）；下面的
+    * 逐参数详细行照旧。 */
+   d3d12_log_first_n("pfnCreateRootSignature", "root signature",
+                     "pfnCreateRootSignature: root signature %p created, "
+                     "Version=%s (0x%x) NumParameters=%u NumStaticSamplers=%u "
+                     "Flags=0x%08x NodeMask=%u, push-constant dwords=%u/%u, "
+                     "private size=%llu bytes, heap_indexing=%s, live=%ld",
+                     (void *)rs, d3d12_rsig_version_name(rs->version),
+                     (unsigned)rs->version, (unsigned)rs->num_parameters,
+                     (unsigned)rs->num_static_samplers, (unsigned)rs->flags,
+                     (unsigned)rs->node_mask, (unsigned)rs->push_constant_dwords,
+                     (unsigned)D3D12_RSIG_MAX_DWORDS,
+                     (unsigned long long)rs->private_size,
+                     d3d12_rsig_heap_indexing_name(
+                        d3d12_root_signature_heap_indexing(rs)),
+                     live);
 
    if (d3d12_log_verbose_enabled()) {
       for (i = 0; i < rs->num_parameters; i++) {

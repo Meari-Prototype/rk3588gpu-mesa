@@ -772,7 +772,7 @@ void panfrost_bo_cache_evict_all(struct panfrost_device *dev);
 
 /* BO 缓存的计数与日志。
  *
- * 计数只在 pan_bo.c 里累加。累计计数行在每新建 1000 块 BO（最多前 10 行）与
+ * 计数只在 pan_bo.c 与 pan_bo_wddm.c 里累加。累计计数行在每新建 1000 块 BO（最多前 10 行）与
  * 设备销毁时各写一行，行内括号注明来源；与上一行完全相同的不再写。进程退出与
  * 本库卸载时不写（卸载回调里取 CRT 流锁不安全，见 pan_bo.c 文件开头）。逐次日志
  * 只写前 PANFROST_BO_CACHE_LOG_FIRST 条，所以缺省日志不会被缓存往返产生的重复行占满。
@@ -785,9 +785,9 @@ void panfrost_bo_cache_evict_all(struct panfrost_device *dev);
  * panfrost_bo_cache_log_stats）。
  */
 enum panfrost_bo_stat_event {
-   /* 平铺资源的设备级访问记录已满，先等一项完成（pan_bo.c） */
+   /* 平铺资源的设备级访问记录已满，先等一项完成（pan_bo_wddm.c） */
    PANFROST_BO_STAT_GPU_VA_SYNC_FULL,
-   /* 平铺资源的设备级访问记录等不到空位而没记下（pan_bo.c） */
+   /* 平铺资源的设备级访问记录等不到空位而没记下（pan_bo_wddm.c） */
    PANFROST_BO_STAT_GPU_VA_SYNC_DROPPED,
    /* panfrost_wddm_tile_wait_idle 逐个上下文等失败（pan_context.c） */
    PANFROST_BO_STAT_TILE_IDLE_WAIT_FAILED,

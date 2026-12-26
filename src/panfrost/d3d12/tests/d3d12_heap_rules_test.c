@@ -629,6 +629,86 @@ case_desc_text(void)
    CHECK(strcmp(d3d12_heap_desc_text(&desc, NULL, 0), "") == 0);
 }
 
+/* 应用堆的容纳判定、地址堆的四档与失败行的限频（D12-MEM-GVA，模块文档
+ * memory/gpu-va/）。首窗取开发板实测的 [0x102000000, 0x200000000)。 */
+static void
+case_app_range_levels_burst(void)
+{
+   const uint64_t as_start = 0x102000000ull, as_size = 0xFE000000ull;
+   const uint64_t win = 0x100000000ull;
+   const uint64_t guard_win = win - 0x10000ull; /* PanVK 报的每窗可用长度 */
+
+   /* 数据窗口径：放得进一个数据窗就收 */
+   CHECK(d3d12_heap_fits_app_range(0xFE010000ull, 65536, win, as_start,
+                                   as_size));
+   CHECK(d3d12_heap_fits_app_range(win, 65536, win, as_start, as_size));
+   CHECK(!d3d12_heap_fits_app_range(win + 0x10000ull, 65536, win, as_start,
+                                    as_size));
+   /* PanVK 报的每窗可用长度（4 GiB 减去窗顶 64 KiB）：恰好放得下，多 64 KiB
+    * 放不下。隔离段在窗顶、窗起点 4 GiB 对齐，4 MiB 对齐也从窗起点起算，这个判定
+    * 与 PanVK 实际取址一致（panvk_va_budget_test 的
+    * test_data_window_big_alignment） */
+   CHECK(d3d12_heap_fits_app_range(guard_win, 4194304, guard_win, as_start,
+                                   as_size));
+   CHECK(!d3d12_heap_fits_app_range(win, 65536, guard_win, as_start,
+                                    as_size));
+   /* 退路口径（data_window_size 为 0）：按首窗判，与 fits_address_range 相同 */
+   CHECK(!d3d12_heap_fits_app_range(0xFE010000ull, 65536, 0, as_start,
+                                    as_size));
+   CHECK(d3d12_heap_fits_app_range(as_size, 65536, 0, as_start, as_size));
+   /* size 为 0、对齐不是 2 的幂：两种口径都拒 */
+   CHECK(!d3d12_heap_fits_app_range(0, 65536, win, as_start, as_size));
+   CHECK(!d3d12_heap_fits_app_range(65536, 3, win, as_start, as_size));
+   CHECK(!d3d12_heap_fits_app_range(65536, 0, 0, as_start, as_size));
+
+   /* 四档：50/75/90/95%，等于档值算到了 */
+   CHECK(d3d12_heap_va_level_percents()[0] == 50 &&
+         d3d12_heap_va_level_percents()[3] == 95);
+   CHECK(d3d12_heap_va_level_bits(0, as_size) == 0);
+   CHECK(d3d12_heap_va_level_bits(49, 100) == 0);
+   CHECK(d3d12_heap_va_level_bits(50, 100) == 0x1);
+   CHECK(d3d12_heap_va_level_bits(74, 100) == 0x1);
+   CHECK(d3d12_heap_va_level_bits(75, 100) == 0x3);
+   CHECK(d3d12_heap_va_level_bits(89, 100) == 0x3);
+   CHECK(d3d12_heap_va_level_bits(90, 100) == 0x7);
+   CHECK(d3d12_heap_va_level_bits(95, 100) == 0xF);
+   CHECK(d3d12_heap_va_level_bits(100, 100) == 0xF);
+   CHECK(d3d12_heap_va_level_bits(200, 100) == 0xF);
+   /* 文明 6 那一刻：首窗已用 0xDFE66000（88.1%）到了两档 */
+   CHECK(d3d12_heap_va_level_bits(0xDFE66000ull, as_size) == 0x3);
+   CHECK(d3d12_heap_va_level_bits(as_size / 2 - 1, as_size) == 0);
+   CHECK(d3d12_heap_va_level_bits(as_size / 2, as_size) == 0x1);
+   /* 容量为 0 不算档；64 位边界值不溢出 */
+   CHECK(d3d12_heap_va_level_bits(123, 0) == 0);
+   CHECK(d3d12_heap_va_level_bits(~0ull, ~0ull) == 0xF);
+   CHECK(d3d12_heap_va_level_bits(~0ull / 2, ~0ull) == 0);
+   CHECK(d3d12_heap_va_level_bits(~0ull / 2 + 1, ~0ull) == 0x1);
+   /* ceil((2^64 - 1) × 95 / 100) = 0xF333333333333333 */
+   CHECK(d3d12_heap_va_level_bits(0xF333333333333333ull, ~0ull) == 0xF);
+   CHECK(d3d12_heap_va_level_bits(0xF333333333333332ull, ~0ull) == 0x7);
+
+   /* 限频：0（登记失败）与第 1～8 次照写，之后只在 2 的幂次写 */
+   CHECK(d3d12_log_burst_wanted(0));
+   for (unsigned long n = 1; n <= 8; n++)
+      CHECK(d3d12_log_burst_wanted(n));
+   CHECK(!d3d12_log_burst_wanted(9));
+   CHECK(!d3d12_log_burst_wanted(15));
+   CHECK(d3d12_log_burst_wanted(16));
+   CHECK(!d3d12_log_burst_wanted(17));
+   CHECK(!d3d12_log_burst_wanted(31));
+   CHECK(d3d12_log_burst_wanted(32));
+   CHECK(d3d12_log_burst_wanted(1024));
+   CHECK(!d3d12_log_burst_wanted(1025));
+   CHECK(d3d12_log_burst_wanted(0x80000000ul));
+   {
+      unsigned written = 0;
+
+      for (unsigned long n = 1; n <= 20; n++)
+         written += d3d12_log_burst_wanted(n) ? 1u : 0u;
+      CHECK(written == 9);
+   }
+}
+
 int
 main(void)
 {
@@ -640,6 +720,7 @@ main(void)
    case_alloc_priv2();
    case_address_range();
    case_desc_text();
+   case_app_range_levels_burst();
 
    printf("d3d12_heap_rules_test: %s (%d checks failed)\n",
           fails ? "FAIL" : "PASS", fails);

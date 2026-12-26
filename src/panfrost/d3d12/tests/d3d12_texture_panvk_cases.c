@@ -114,6 +114,7 @@
 /* kmod 的借来导入：打开的分配在释放之后再导入同一个句柄时引用计数从 1 起，
  * 用例据此核对上一块借来的 BO 已经放干净。 */
 #include "lib/kmod/pan_kmod.h"
+#include "lib/kmod/pan_wddm_kmod.h"   /* pan_kmod_bo_import_wddm 的声明 */
 #include "util/u_atomic.h"
 
 #include "drm-uapi/drm_fourcc.h"

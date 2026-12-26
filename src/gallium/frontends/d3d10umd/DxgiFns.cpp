@@ -47,92 +47,17 @@
 #include "UmdPolicy.h"
 #include "X3Smoke.h"
 #include "StereoPrimary.h"
-#include "Video.h"
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#include "video/Video.h"
+#if defined(D3D10UMD_HAVE_PANFROST)
 #include "PresentKit.h"
 #endif
-/* 资源级让出与收回的入口在 panfrost 里（pan_resource.c），只在
- * panfrost 档编，条件与 D3D10UMD_HAVE_PRESENT_KIT 相同（meson.build）。
- *
- * 不包含 panfrost 的头：那是 C 头，没有 extern "C" 包裹，本文件是 C++，声明会按
- * C++ 的名字修饰走，链接时对不上；整块包进 extern "C" 又会带进 C++ 头
- * （no_extern_c.h）编不过。像 Rotate.cpp 那样自己声明这几个入口。
- * resource 的类型只在这里当不透明指针用。 */
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
-struct panfrost_resource;
-
-extern "C" unsigned panfrost_resource_bo_count(struct panfrost_resource *rsrc);
-extern "C" bool panfrost_resource_offer(struct pipe_context *pctx,
-                                        struct panfrost_resource *rsrc,
-                                        unsigned priority);
-extern "C" bool panfrost_resource_reclaim(struct panfrost_resource *rsrc);
-#endif
-
-/* 驻留管理的两个入口在 panfrost 档（lib/kmod）里，软件屏的构建
- * 链不进它们：用 /alternatename 落到空实现（写法同 VideoFuncs.cpp 的
- * d3d10umd_no_video_kmod_dev）。panfrost_wddm_video_kmod_dev 取屏的 kmod 设备
- * （pan_wddm_video.c，D3D9/D3D11 视频也经它取）；trim 是 kmod 的
- * pfnTrimResidencySet 入口。 */
-extern "C" struct pan_kmod_dev *
-panfrost_wddm_video_kmod_dev(struct pipe_screen *screen);
-extern "C" void
-pan_wddm_kmod_resid_trim(struct pan_kmod_dev *dev, uint32_t flags,
-                         uint64_t num_bytes_to_trim, uint32_t *out_evicted,
-                         uint64_t *out_evicted_bytes, uint32_t *out_failed);
-
-/* panfrost_wddm_video_kmod_dev 的软件档空实现在 VideoFuncs.cpp（同一个 DLL），
- * 这里不再写第二个 /alternatename（同一符号两个别名会让 lld 报 conflicts）。 */
-extern "C" void
-d3d10umd_no_resid_trim(struct pan_kmod_dev *dev, uint32_t flags,
-                       uint64_t num_bytes_to_trim, uint32_t *out_evicted,
-                       uint64_t *out_evicted_bytes, uint32_t *out_failed)
-{
-   (void)dev;
-   (void)flags;
-   (void)num_bytes_to_trim;
-   if (out_evicted)
-      *out_evicted = 0;
-   if (out_evicted_bytes)
-      *out_evicted_bytes = 0;
-   if (out_failed)
-      *out_failed = 0;
-}
-#pragma comment(linker, "/alternatename:pan_wddm_kmod_resid_trim=d3d10umd_no_resid_trim")
-
-/* 呈现时长查询的 kmod 入口（同样在 panfrost 档，软件屏的构建链不进它）：声明照
- * pan_wddm_kmod.h 写（不引 kmod 的 C 头，理由同上），软件档落到空实现、回"发不
- * 出去"。D3D9 一侧的入口（D3D9Mpo.cpp）与这里共用同一个符号与同一个空实现。 */
-extern "C" int
-pan_wddm_present_duration_query(struct pan_kmod_dev *dev,
-                                uint32_t vidpn_source_id,
-                                uint32_t desired_present_duration,
-                                uint32_t *out_closest_smaller,
-                                uint32_t *out_closest_larger,
-                                uint32_t *out_reason, uint32_t *out_status,
-                                uint32_t *out_nt);
-extern "C" int
-d3d10umd_no_present_duration(struct pan_kmod_dev *dev, uint32_t vidpn_source_id,
-                             uint32_t desired_present_duration,
-                             uint32_t *out_closest_smaller,
-                             uint32_t *out_closest_larger, uint32_t *out_reason,
-                             uint32_t *out_status, uint32_t *out_nt)
-{
-   (void)dev;
-   (void)vidpn_source_id;
-   (void)desired_present_duration;
-   if (out_closest_smaller)
-      *out_closest_smaller = 0;
-   if (out_closest_larger)
-      *out_closest_larger = 0;
-   if (out_reason)
-      *out_reason = 0;
-   if (out_status)
-      *out_status = 0;
-   if (out_nt)
-      *out_nt = 0;
-   return -1;
-}
-#pragma comment(linker, "/alternatename:pan_wddm_present_duration_query=d3d10umd_no_present_duration")
+/* panfrost 与 kmod 的前端入口：资源级让出与收回、运行时上下文、驻留修剪、呈现时长
+ * 查询与按运行时上下文取硬件队列（与定义方共用的原型头，带 extern "C" 守卫）。
+ * 让出与收回只在 D3D10UMD_HAVE_PANFROST 档调；其余在纯软件档落到
+ * PanfrostStubs.c 的空实现（screen_cookie 恒空，交帧与修剪的路线走不到）。 */
+#include "gallium/drivers/panfrost/pan_wddm_frontend.h"
+#include "gallium/drivers/panfrost/pan_wddm_video.h"
+#include "panfrost/lib/kmod/pan_wddm_kmod_frontend.h"
 
 #include "Debug.h"
 
@@ -593,19 +518,6 @@ PresentGdiBlt(Device *device, Resource *pSrcResource,
    return ok ? GDIBLT_OK : GDIBLT_FAILED;
 }
 
-/* 渲染所用的运行时上下文 HANDLE（panfrost 的组）。交帧回调的 hContext 填它，呈现包
- * 才排在此前已提交的渲染之后。该函数只在 panfrost 构建里有；纯软件构建（panfrost
- * 没编入，本前端静态库照样链进 DLL）靠 /alternatename 落到下面的空实现——软件构建
- * 里 screen_cookie 恒 NULL，交 pfnPresentCb 的路线根本不会走到。 */
-extern "C" void *panfrost_wddm_context_runtime_hcontext(struct pipe_context *pctx);
-extern "C" void *
-d3d10umd_no_runtime_hcontext(struct pipe_context *pctx)
-{
-   (void)pctx;
-   return NULL;
-}
-#pragma comment(linker, "/alternatename:panfrost_wddm_context_runtime_hcontext=d3d10umd_no_runtime_hcontext")
-
 /* 交 pfnPresentCb 的三条路线（PresentHwq.h 的 Path）。下标也用于日志前缀与每路的
  * 首行记录。 */
 typedef d3d10umd_present_hwq::Path PresentCbPath;
@@ -620,37 +532,6 @@ static_assert(d3d10umd_present_hwq::DDI_INTERFACE_WDDM2_4 == D3DWDDM2_4_DDI_INTE
                  d3d10umd_present_hwq::DDI_INTERFACE_WDDM2_5 ==
                     D3DWDDM2_5_DDI_INTERFACE_VERSION,
               "PresentHwq.h interface thresholds must match d3d10umddi.h");
-
-/* 两个入口的约定见 kmod 的 pan_wddm_xport.h：前者只取队列句柄（系统没有为适配器
- * 打开硬件调度时组没有记录，返回 false）；后者在 kmod 取号的临界区里调 present，
- * present 返回 0（系统接受）之后才把进度值存回计数器 */
-typedef int32_t (*PresentHwqSubmitFn)(void *arg, uint64_t hhwqueue,
-                                      uint64_t progress);
-extern "C" bool pan_wddm_xport_d3dddi_group_hw_queue(void *h_rt_context,
-                                                     uint64_t *out_hwqueue);
-extern "C" bool pan_wddm_xport_d3dddi_group_hw_queue_present(
-   void *h_rt_context, PresentHwqSubmitFn present, void *arg);
-
-/* 纯软件构建里没有 kmod 库：调用方在 hctx 为空时不会走到这里，符号仍要落地 */
-extern "C" bool
-d3d10umd_no_hw_queue_lookup(void *h_rt_context, uint64_t *out_hwqueue)
-{
-   (void)h_rt_context;
-   (void)out_hwqueue;
-   return false;
-}
-#pragma comment(linker, "/alternatename:pan_wddm_xport_d3dddi_group_hw_queue=d3d10umd_no_hw_queue_lookup")
-
-extern "C" bool
-d3d10umd_no_hw_queue_present(void *h_rt_context, PresentHwqSubmitFn present,
-                             void *arg)
-{
-   (void)h_rt_context;
-   (void)present;
-   (void)arg;
-   return false;
-}
-#pragma comment(linker, "/alternatename:pan_wddm_xport_d3dddi_group_hw_queue_present=d3d10umd_no_hw_queue_present")
 
 /* 2.4.2 的单队列呈现回调（DXGI 表的那一份）。kmod 在取号的临界区里调用它：返回
  * 0（回调成功）表示系统接受了这一帧，kmod 才把进度值存回队列的计数器；失败时
@@ -1223,7 +1104,7 @@ public:
 
    bool KitReady() override
    {
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
       kit_state = d3d10umd_present_kit(device) != NULL ? 1 : 0;
 #else
       kit_state = 0;
@@ -2301,7 +2182,7 @@ static_assert(d3d10umd_policy::DXGI_REPLY_E_INVALIDARG == E_INVALIDARG,
  * 做法与判据见 rk3588gpu-win/docs/d3d-umd/resources/offer-reclaim/README.md。
  */
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
 
 /* 按句柄找资源。资源还没建好（resource 为空）与句柄为空一样按找不到处理：
  * 没有 BO 可让出，调用方按参数无效回给运行时并写明是哪一个句柄。BO 块数只进
@@ -2348,7 +2229,7 @@ static const d3d10umd_offer::Ops panfrost_offer_ops = {
    ReclaimOne,
 };
 
-#endif /* D3D10UMD_HAVE_PANFROST_OFFER */
+#endif /* D3D10UMD_HAVE_PANFROST */
 
 /* DXGI 1.2 的 pfnOfferResources（应用让出显存，IDXGIDevice2::
  * OfferResources 与 IDXGIDevice4::OfferResources1 都落到这里）。日志写明让出了
@@ -2384,7 +2265,7 @@ _OfferResources(DXGI_DDI_ARG_OFFERRESOURCES *Offer)
       return E_INVALIDARG;
    }
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    /* 软件屏（RK_D3D10_SW=1 / PC 的 -swdll）的资源是
     * softpipe_resource，不是 panfrost_resource——OfferResolve 数 BO 是类型
     * 混淆，第一个资源就 0xc0000005（PC 上 d3d11probe -swdll -offer 复现）。
@@ -2540,7 +2421,7 @@ ReclaimResourcesCommon(Device *device, DXGI_DDI_HDEVICE hDevice,
 {
    static unsigned counter = 0;
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    /* 软件屏同 _OfferResources——收回路径的资源级入口也是
     * panfrost 侧的，softpipe 的资源不能进（ReclaimOne 类型混淆）。软件屏没
     * 让出过，没有内容被丢弃，结果逐个写"内容完好"。 */

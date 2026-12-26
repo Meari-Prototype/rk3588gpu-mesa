@@ -40,6 +40,7 @@
 #include "Format.h"
 #include "UmdPolicy.h"   /* 无附件帧缓冲与软件屏的判定 */
 #include "UavClearPolicy.h"
+#include "VideoInternal.h"   /* 视频视图分流与视频视图的清 */
 
 #include "util/u_framebuffer.h"
 #include "util/format/u_format.h"
@@ -133,13 +134,10 @@ CalcPrivateRenderTargetViewSize(
  * ----------------------------------------------------------------------
  */
 
-/* 视频格式资源的平面视图分流（VideoResource.cpp 定义）。
- * 返回 0 非视频、1 视频视图成立、2 视频视图拒绝。RTV 走 CreateRenderTargetView
- * （11.0 / 11.1 表同槽、2.0 经 DeviceFuncsWddm.cpp 复制后调它），一处分流覆盖三版。 */
-extern "C" int
-VideoViewResolve(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDrvResource,
-                 unsigned view_dxgi_format, unsigned resource_dimension,
-                 int view_kind, struct pipe_resource **out_alias);
+/* 视频格式资源的平面视图分流 VideoViewResolve（VideoResource.cpp 定义，原型在
+ * VideoInternal.h）。返回 0 非视频、1 视频视图成立、2 视频视图拒绝。RTV 走
+ * CreateRenderTargetView（11.0 / 11.1 表同槽、2.0 经 DeviceFuncsWddm.cpp 复制后调
+ * 它），一处分流覆盖三版。 */
 void APIENTRY
 CreateRenderTargetView(
    D3D10DDI_HDEVICE hDevice,                                               // IN
@@ -426,14 +424,6 @@ ClearSurfaceRects(struct pipe_context *pipe, const struct pipe_surface *surface,
                        span.y, span.width, span.height);
    }
 }
-
-/* 视频视图的逐平面清（VideoResource.cpp 定义）。三种视频视图（视频处理器输入
- * 视图、输出视图、解码器输出视图）按逻辑尺寸清，颜色分量按视频格式映射到各
- * 平面（D3D11.3 §5.2.3.3）。 */
-extern "C" void
-VideoViewClearViewRects(D3D10DDI_HDEVICE hDevice, unsigned view_type,
-                        void *hView, const FLOAT Color[4],
-                        const D3D10_DDI_RECT *pRects, UINT NumRects);
 
 /* 11.1 的按矩形清视图（PFND3D11_1DDI_CLEARVIEW）。收渲染目标、无序访问视图、
  * 只含深度的深度模板视图与三种视频视图。整数 UAV 把浮点颜色向零取整并夹到

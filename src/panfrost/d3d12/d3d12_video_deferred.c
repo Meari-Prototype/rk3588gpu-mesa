@@ -48,6 +48,7 @@
 #include "util/os_time.h"
 
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_log.h"
 #include "d3d12_queue.h"
@@ -664,8 +665,8 @@ d3d12_video_worker_shutdown(struct d3d12_video_worker *w, bool device_removed)
                    (void *)w->queue, w->cmdbuf_pool,
                    (unsigned long long)w->in_flight_point);
       } else if (w->backend != NULL && w->dev != NULL && w->dev->backend != NULL &&
-                 w->dev->backend->cmd_pool_destroy != NULL) {
-         w->dev->backend->cmd_pool_destroy(w->dev, w->cmdbuf_pool);
+                 w->dev->backend->cmd->cmd_pool_destroy != NULL) {
+         w->dev->backend->cmd->cmd_pool_destroy(w->dev, w->cmdbuf_pool);
       }
       w->cmdbuf_pool = NULL;
       w->cmdbuf = NULL;
@@ -917,8 +918,10 @@ d3d12_video_worker_scratch(struct d3d12_video_worker *w, void **out_cpu,
 static size_t
 worker_cmdbuf_missing(const struct d3d12_device *dev, char *out, size_t bytes)
 {
-   const struct d3d12_device_backend *cmd = dev != NULL ? dev->backend : NULL;
-   const struct d3d12_video_backend *video = cmd != NULL ? cmd->video : NULL;
+   const struct d3d12_cmd_backend *cmd =
+      dev != NULL && dev->backend != NULL ? dev->backend->cmd : NULL;
+   const struct d3d12_video_backend *video =
+      dev != NULL && dev->backend != NULL ? dev->backend->video : NULL;
 
    return (size_t)snprintf(
       out, bytes,
@@ -938,8 +941,10 @@ worker_cmdbuf_missing(const struct d3d12_device *dev, char *out, size_t bytes)
 static bool
 worker_cmdbuf_items_ready(const struct d3d12_device *dev)
 {
-   const struct d3d12_device_backend *cmd = dev != NULL ? dev->backend : NULL;
-   const struct d3d12_video_backend *video = cmd != NULL ? cmd->video : NULL;
+   const struct d3d12_cmd_backend *cmd =
+      dev != NULL && dev->backend != NULL ? dev->backend->cmd : NULL;
+   const struct d3d12_video_backend *video =
+      dev != NULL && dev->backend != NULL ? dev->backend->video : NULL;
 
    return cmd != NULL && video != NULL && cmd->cmd_pool_create != NULL &&
           cmd->cmdbuf_acquire != NULL && cmd->cmdbuf_end != NULL &&
@@ -1000,7 +1005,7 @@ worker_wait_segment_start(struct d3d12_video_worker *w)
 HRESULT
 d3d12_video_worker_cmdbuf_begin(struct d3d12_video_worker *w, void **out_cmdbuf)
 {
-   const struct d3d12_device_backend *cmd;
+   const struct d3d12_cmd_backend *cmd;
    char missing[256];
    HRESULT hr;
 
@@ -1058,7 +1063,7 @@ d3d12_video_worker_cmdbuf_begin(struct d3d12_video_worker *w, void **out_cmdbuf)
       return E_INVALIDARG;
    }
 
-   cmd = w->dev->backend;
+   cmd = w->dev->backend->cmd;
    if (w->cmdbuf_pool == NULL) {
       hr = cmd->cmd_pool_create(w->dev, &w->cmdbuf_pool);
       if (FAILED(hr)) {
@@ -1098,7 +1103,7 @@ HRESULT
 d3d12_video_worker_cmdbuf_submit_wait(struct d3d12_video_worker *w,
                                       void *cmdbuf)
 {
-   const struct d3d12_device_backend *cmd;
+   const struct d3d12_cmd_backend *cmd;
    char missing[256];
    uint64_t start, point = 0;
    HRESULT hr, end_hr;
@@ -1154,7 +1159,7 @@ d3d12_video_worker_cmdbuf_submit_wait(struct d3d12_video_worker *w,
       return E_FAIL;
    }
 
-   cmd = w->dev->backend;
+   cmd = w->dev->backend->cmd;
    start = (uint64_t)os_time_get_nano();
 
    /* 关闭前先录全局屏障（与命令列表关闭时同一组掩码）：源的写对后续所有阶段与
@@ -1255,7 +1260,7 @@ d3d12_video_worker_cmdbuf_submit_wait(struct d3d12_video_worker *w,
 void
 d3d12_video_worker_cmdbuf_cancel(struct d3d12_video_worker *w, void *cmdbuf)
 {
-   const struct d3d12_device_backend *cmd;
+   const struct d3d12_cmd_backend *cmd;
    HRESULT hr;
 
    if (w == NULL || cmdbuf == NULL || !w->cmdbuf_open || cmdbuf != w->cmdbuf) {
@@ -1268,7 +1273,8 @@ d3d12_video_worker_cmdbuf_cancel(struct d3d12_video_worker *w, void *cmdbuf)
       return;
    }
 
-   cmd = w->dev != NULL ? w->dev->backend : NULL;
+   cmd = w->dev != NULL && w->dev->backend != NULL ? w->dev->backend->cmd
+                                                 : NULL;
    w->cmdbuf_open = false;
    if (cmd == NULL || cmd->cmdbuf_end == NULL) {
       D3D12_LOG_ONCE("worker cmdbuf cancel without backend",

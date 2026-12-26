@@ -58,6 +58,7 @@
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
 #include "d3d12_queue.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_reserved.h"
 #include "d3d12_resource.h"
 #include "d3d12_texture_rules.h"
@@ -133,16 +134,6 @@ static uint64_t queue_q[64];
 static uint64_t queue_q2[64];
 /* 块映射与提交走的队列：缺省 queue_q，两条队列交错的用例里切到 queue_q2。 */
 static uint64_t *active_queue = queue_q;
-
-/* 队列对象对外不透明，这三项实现在 d3d12_queue.c（d3d12_tile_map.c 同一组声明）。 */
-struct d3d12_device *
-d3d12_queue_device(const struct d3d12_queue *queue);
-
-void
-d3d12_queue_lock_submit(struct d3d12_queue *queue);
-
-void
-d3d12_queue_unlock_submit(struct d3d12_queue *queue);
 
 static D3D12DDI_HDEVICE
 make_device(void)

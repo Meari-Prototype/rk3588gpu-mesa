@@ -10,7 +10,7 @@
  * rk3588gpu-win/docs/d3d12/backend/internal-api/）
  *
  * 后端表的纹理一节与视图两项：把 PanVK 一侧的图像、格式能力与视图入口交给
- * D3D12 前端。这些项在 d3d12_device.h 的 struct d3d12_device_backend 里，由
+ * D3D12 前端。这些项在 d3d12_device_backend.h 的 struct d3d12_device_backend 里，由
  * d3d12_device_panvk.c 填进 d3d12_device_backend_panvk。本文件做三件事：
  *
  * - 把前端的建图像参数（struct d3d12_image_params，d3d12_layout_rules.h）换成

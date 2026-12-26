@@ -18,9 +18,9 @@
  * 两个来源：
  *   - 键取自管线状态创建时存下的副本（d3d12_pipeline_get_cache_key 与
  *     d3d12_pipeline_gfx_get_library_key），本文件不重算键；
- *   - 序列化字节取自 PanVK 一侧的 panvk_d3d12_shader_serialize（与着色器缓存同一条
- *     路径，vk_shader_serialize 写出的运行时字节）。前端不包含 Vulkan 头：入口按
- *     调用形状另声明一次，与 d3d12_shader_cache.c 的写法相同。
+ *   - 序列化字节经后端表的 shader_serialize 取（d3d12_shader_backend.h；与着色器缓存同一
+ *     条路径，PanVK 一侧 vk_shader_serialize 写出的运行时字节）。前端不点名调 PanVK
+ *     一侧的入口，表项为空（不带 PanVK 的档）时按"没有 PanVK 一侧"处理。
  *
  * 校验的次序与返回码照 vkd3d-proton（ext-src/vkd3d-proton/libs/vkd3d/cache.c）：
  *   - 头放不下（2183-2199 之外的 2220-2221 的长度不符）、魔数与格式版本不对
@@ -57,18 +57,9 @@
 #include "d3d12_log.h"
 #include "d3d12_pipeline.h"
 #include "d3d12_pipeline_gfx.h"
+#include "d3d12_shader_backend.h"
 
 #include "util/blob.h"
-
-/* PanVK 一侧的序列化入口（src/panfrost/vulkan/panvk_d3d12.h 的着色器缓存一节）。
- * 前端不包含 Vulkan 头，按调用形状另声明一次：句柄与着色器按 void * 传，blob 是
- * util/blob.h 的结构，返回码是 VkResult（32 位枚举），这里按 int32_t 收，成功是 0。
- * 没有编 PanVK 一侧时（meson.build 的 D3D12_WITH_PANVK_DEVICE 为假）入口不存在：
- * 不声明，存入走"没有 PanVK 一侧"的失败行。 */
-#ifdef D3D12_WITH_PANVK_DEVICE
-int32_t
-panvk_d3d12_shader_serialize(void *device, void *shader, void *out);
-#endif
 
 /* 库对象在私有内存里的标记（'D'、'2'、'L'、'L' 按小端读成的 32 位值），销毁与
  * 取条目时按它判对象是否建成过。运行时的库句柄类型是 D3D12DDI_HT_0010_PIPELINE_
@@ -862,7 +853,7 @@ library_read_entries(struct d3d12_pipeline_library *lib, const void *data,
       d3d12_log_verbose("pfnCreatePipelineLibrary: entry %u read: "
                         "PipelineIndex %u, %u stage(s), stage composition "
                         "0x%x, %u variant(s), a %u-byte link block, %zu "
-                        "serialized bytes in the first stage\n",
+                        "serialized bytes in the first stage",
                         (unsigned)read - 1u, (unsigned)entry.pipeline_index,
                         entry.stage_count, entry.composition,
                         entry.variant_count,
@@ -1115,7 +1106,7 @@ d3d12_pipeline_library_serialize(D3D12DDI_HDEVICE hDevice,
    }
 
    d3d12_log_verbose("pfnSerializeLibrary: library %p, %u entr(ies), %llu "
-                     "bytes written for device %p\n", (void *)lib,
+                     "bytes written for device %p", (void *)lib,
                      lib->entry_count, (unsigned long long)total,
                      hDevice.pDrvPrivate);
    return S_OK;
@@ -1175,7 +1166,7 @@ d3d12_pipeline_library_create(
 
    if (pArgs->pInitialData == NULL || pArgs->InitialDataSize == 0) {
       d3d12_log_verbose("pfnCreatePipelineLibrary: empty library %p built for "
-                        "device %p (initial data %s)\n", (void *)lib,
+                        "device %p (initial data %s)", (void *)lib,
                         (void *)dev, pArgs->pInitialData == NULL ? "NULL" :
                         "size 0");
       return S_OK;
@@ -1255,7 +1246,7 @@ d3d12_pipeline_library_create(
                         (size_t)pArgs->InitialDataSize, header.entry_count);
    d3d12_log_verbose("pfnCreatePipelineLibrary: library %p built from %llu "
                      "initial bytes: %u of %u declared entr(ies) loaded, "
-                     "device %p\n", (void *)lib,
+                     "device %p", (void *)lib,
                      (unsigned long long)pArgs->InitialDataSize,
                      lib->entry_count, header.entry_count, (void *)dev);
    return S_OK;
@@ -1283,7 +1274,7 @@ d3d12_pipeline_library_destroy(D3D12DDI_HDEVICE hDevice,
    free(lib->entries);
    memset(lib, 0, sizeof(*lib));
    d3d12_log_verbose("pfnDestroyPipelineLibrary: library %p released %u "
-                     "entr(ies), device %p\n", (void *)lib, count,
+                     "entr(ies), device %p", (void *)lib, count,
                      hDevice.pDrvPrivate);
 }
 
@@ -1543,7 +1534,7 @@ library_entry_from_pso(struct d3d12_device *dev, void *pso,
                      &entry->variant_stages[(v - 1u) * entry->stage_count + s]
                          .payload;
          void *shader;
-         int32_t result;
+         HRESULT hr;
 
          if (is_compute)
             shader = d3d12_pipeline_get_shader(
@@ -1562,26 +1553,24 @@ library_entry_from_pso(struct d3d12_device *dev, void *pso,
                      shader, stage, v);
             return false;
          }
-#ifdef D3D12_WITH_PANVK_DEVICE
-         result = panvk_d3d12_shader_serialize(dev->logical_device, shader,
-                                               payload);
-#else
-         result = 1; /* 本档没有 PanVK 一侧，与序列化失败同样处理 */
-#endif
-         if (result != 0 || payload->size == 0) {
+         /* 序列化经后端表的 shader_serialize（d3d12_shader_backend.h）；表项为空（不带
+          * PanVK 的档）时写"没有 PanVK 一侧"的原因行。 */
+         if (dev->backend == NULL || dev->backend->shader->shader_serialize == NULL) {
             *key = "serialize failed";
-#ifdef D3D12_WITH_PANVK_DEVICE
-            snprintf(reason, reason_size,
-                     "the shader %p of stage %u (variant %u) did not serialize "
-                     "(VkResult %d, %zu bytes), device %p", shader, stage, v,
-                     (int)result, payload->size, (void *)dev);
-#else
             snprintf(reason, reason_size,
                      "this build has no PanVK device backend (the DLL links no "
                      "Vulkan driver), the shader %p of stage %u (variant %u) "
                      "cannot be serialized, device %p", shader, stage, v,
                      (void *)dev);
-#endif
+            return false;
+         }
+         hr = dev->backend->shader->shader_serialize(dev, shader, payload);
+         if (FAILED(hr) || payload->size == 0) {
+            *key = "serialize failed";
+            snprintf(reason, reason_size,
+                     "the shader %p of stage %u (variant %u) did not serialize "
+                     "(HRESULT 0x%08lx, %zu bytes), device %p", shader, stage, v,
+                     (unsigned long)hr, payload->size, (void *)dev);
             return false;
          }
          if (payload->size > D3D12_PIPELINE_LIBRARY_MAX_PAYLOAD_BYTES) {

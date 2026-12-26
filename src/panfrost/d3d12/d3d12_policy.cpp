@@ -9,8 +9,9 @@
  *
  * 判定次序（README"判定次序"表）：D3D 用户态驱动的总开关 → D3D12 关闭开关 →
  * 驱动内建拒绝名单表 → 拒绝名单（`*` 或本进程名）→ 放行。名单的语法、来源的
- * 先后与来源串不在这里重写：经 d3d10umd 的纯逻辑头 UmdPolicy.h（命名空间
- * d3d10umd_policy，只包含、不修改）的 ScanList / EvaluateDeny / DenySourceName
+ * 先后与来源串不在这里重写：经 win32_umd_common 的纯逻辑头（UmdDeny.h、
+ * UmdSwitch.h，命名空间 d3d10umd_policy，只包含、不修改）的 ScanList /
+ * EvaluateDeny / DenySourceName
  * 判定，C 前端与 D3D 用户态驱动共用同一份逻辑。本文件只管：
  * - 取输入（进程名、RK_D3D12、三处关闭文件、旧打开文件、总开关三处、名单
  *   四路与驱动内建名单表）；
@@ -31,9 +32,10 @@
 
 #include "d3d12_log.h"
 
-/* 拒绝名单的判定与总开关的固定路径：d3d10umd 的纯逻辑头（header-only，不引
- * windows.h；只包含、不修改）。 */
-#include "gallium/frontends/d3d10umd/UmdPolicy.h"
+/* 拒绝名单的判定与总开关的固定路径（UmdDeny.h）、开关读数的小判定（UmdSwitch.h）：
+ * win32_umd_common 的纯逻辑头（header-only，不引 windows.h；只包含、不修改）。 */
+#include "panfrost/win32_umd_common/UmdDeny.h"
+#include "panfrost/win32_umd_common/UmdSwitch.h"
 
 /* 本 DLL 自身的模块基址：名单与总开关文件在"加载的那份 DLL 同目录"（reference
  * .md"开关"表注），写法同 d3d10umd 的 X3Smoke.cpp。 */
@@ -42,7 +44,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 /* 只供单测的输入钩子（d3d12_policy.h）：设了之后放行门不读系统。 */
 static const struct d3d12_policy_input *d3d12_policy_test_in;
 
-/* 驱动内建拒绝名单表：一行一项，语法与 UmdPolicy.h 的名单条目相同（进程名
+/* 驱动内建拒绝名单表：一行一项，语法与 UmdDeny.h 的名单条目相同（进程名
  * 不区分大小写，容忍带路径写法；`*` 拒绝一切；`;#` 之后写原因）。事实第 5 条
  * 没有取到需要拒绝的进程，初始内容为空。加一项只需在下面加一行；命中时
  * REFUSE 行的来源串写 "table"。本表排在关闭开关之后、共享的四路名单之前。 */
@@ -118,7 +120,7 @@ d3d12_policy_decide(const struct d3d12_policy_input *in,
    }
 
    /* 4. 共享拒绝名单：四路原文按 env → file → legacy-env → legacy-file 交给
-    * UmdPolicy.h（总开关已在上一步判过，这里传 false）。 */
+    * UmdDeny.h 的 EvaluateDeny（总开关已在上一步判过，这里传 false）。 */
    dr = d3d10umd_policy::EvaluateDeny(base, in->deny_env, in->deny_file,
                                       in->legacy_env, in->legacy_file, false);
    if (!dr.accept) {
@@ -173,7 +175,7 @@ d3d12_policy_read_dll_file(const char *fname, char *buf, size_t size,
 
 /* 总开关的三处来源（环境变量 → 固定路径 → DLL 同目录，前面的赢），where 回
  * 触发的那一项。写法同 X3Smoke.cpp 的 x3_kill_switch；固定路径与文件名用
- * UmdPolicy.h 的宏，与 D3D 用户态驱动同一处定义。 */
+ * UmdDeny.h 的宏，与 D3D 用户态驱动同一处定义。 */
 static int
 d3d12_policy_kill_read(char *where, size_t where_size)
 {
@@ -335,7 +337,7 @@ d3d12_policy_gate(void)
       legacy_file_p = legacy_file;
 
    /* 名单文件每个进程只报一次第一次读的结果：条目数不含注释与空条目
-    * （UmdPolicy.h 的 ScanList），打不开时带回错误码（2 = 找不到文件）。 */
+    * （UmdDeny.h 的 ScanList），打不开时带回错误码（2 = 找不到文件）。 */
    if (file_found) {
       d3d10umd_policy::ListScan sc = { false, false, false, false, 0, 0 };
       d3d10umd_policy::ScanList(base, deny_file, &sc);

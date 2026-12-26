@@ -16,10 +16,24 @@
  * 每条命令队列一张表，按（格式、宽、高）缓存至多 D3D12_PRESENT_STAGING_SLOTS 份
  * （D3D12 的 DDI 不给窗口句柄；D3D12TranslationLayer 按窗口缓存，同一条队列上可能
  * 有几条交换链交替呈现，例如 D3D9 的附加交换链与 D3D11 的多个窗口）。命中就复用；
- * 没有命中时建一份，表满时把最久没用的那一份换下。换下的那一份最后一次被交给内核
- * 的呈现排在队列下一个提交点之前（同一上下文的作业按序执行，退役按序报），换下时
- * 记下这个点，之后每次取中转资源时按 0 超时查它是否完成，完成才释放；拆队列时后端
- * 已等到最后一个提交点，剩下的一并释放，等待超时（GPU 可能还在读）时留下不放。
+ * 没有命中时建一份，表满时把最久没用的那一份换下。换下时记下队列的下一个提交点，
+ * 之后每次取中转资源时按 0 超时查它是否完成，完成才释放；拆队列时后端已等到最后
+ * 一个提交点，剩下的一并释放，等待超时（GPU 可能还在读）时留下不放。
+ *
+ * 这个点完成为什么说明内核已读完被换下那一份（ISS-D12-LAYR-ON12-T525 核过）：内核
+ * 不按上下文串行，一次提交的各条子队列流各进各的环，内核写的 Blt 只是子队列 0
+ * 环上的一个作业，"同一上下文的作业按序执行"并不成立。成立的是下面三条：
+ *   - 下一个提交点就是这次 pfnPresent 所在列表的那次提交（同一条队列上的两次
+ *     pfnPresent 不并发、列表录完由运行时紧接着交出，见下文的前提 [推断]）；
+ *   - 带 Blt 呈现的列表置了三流模式（后端的 cmd_present_order），这次提交一定有
+ *     子队列 0 的流，它在子队列 0 的环上排在被换下那一份最后一次的 Blt 之后；
+ *   - 提交点的信号等齐这次提交的各条流：开硬件调度时信号发在组的最后一条硬件
+ *     队列上，先等其余每条队列走到它最近一次提交的进度（pan_wddm_fence.c 的
+ *     fence_hwq_signal_objects），子队列 0 的进度就是上一条里那条流的；各点的
+ *     信号在同一条硬件队列上按序执行，后面的点完成说明前面的也完成了。
+ * 三流模式之前，纯计算的呈现列表不出子队列 0 的流，信号不等子队列 0，提交点可能
+ * 先于旧的 Blt 完成。前提不成立（呈现与它的列表提交之间插进一张不带呈现、不出
+ * 子队列 0 流的列表）时同样可能提前，那时要改成等"换下之后第一次带呈现的提交"。
  *
  * 锁：设备的 present_kit_lock 只在读写表时持有。建与拆中转资源要经运行时的
  * pfnAllocateCb 与 pfnDeallocateCb，查提交点要经 PanVK 的等待，这几步都在锁外做：
@@ -47,6 +61,7 @@
 #include "d3d12_heap.h"
 #include "d3d12_heap_rules.h"
 #include "d3d12_log.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_present_rules.h"
 #include "d3d12_queue.h"
 #include "d3d12_resource.h"
@@ -353,7 +368,7 @@ d3d12_present_blt_register(struct d3d12_device *dev, struct d3d12_queue *queue)
    if (registered)
       return S_OK;
 
-   if (dev->backend == NULL || dev->backend->present_blt_register == NULL) {
+   if (dev->backend == NULL || dev->backend->present->present_blt_register == NULL) {
       D3D12_LOG_ONCE("blt register backend",
                      "pfnPresent: this build has no present_blt_register "
                      "backend: the kernel runs a blt present only on a context "
@@ -363,7 +378,7 @@ d3d12_present_blt_register(struct d3d12_device *dev, struct d3d12_queue *queue)
       return E_FAIL;
    }
    /* 登记在锁外：要建拷贝程序（申请 BO）与发 Escape，都经运行时的回调。 */
-   hr = dev->backend->present_blt_register(
+   hr = dev->backend->present->present_blt_register(
       dev, d3d12_queue_backend_queue(queue), &nt);
    if (FAILED(hr)) {
       /* 拷贝程序建不成（nt 为 0，原因由后端写出）或内核拒绝登记：内核会以
@@ -470,8 +485,9 @@ d3d12_present_staging_acquire(struct d3d12_device *dev,
             if (set->slots[i]->last_use < set->slots[lru]->last_use)
                lru = i;
          }
-         /* 换下最久没用的一份：它最后一次交给内核的呈现排在队列下一个提交点
-          * 之前。 */
+         /* 换下最久没用的一份：下一个提交点是这次呈现所在列表的提交，它的
+          * 子队列 0 流排在这一份最后一次的 Blt 之后（文件头"这个点完成为什么
+          * 说明内核已读完"）。 */
          old = set->slots[lru];
          old->retire_point = d3d12_queue_last_point(queue) + 1;
          old->next = set->retired;

@@ -775,10 +775,10 @@ panvk_AllocateMemory(VkDevice _device,
       uint64_t va_align =
          pan_choose_gpu_va_alignment(device->kmod.vm, op.va.size);
 
-      /* rk3588gpu-win：普通应用 vkAllocateMemory 走独立数据堆（as.data_heap），
-       * 按需申请 4 GiB 数据窗；退路单窗或扩窗失败时回退 as.heap。内部同窗对象
-       * 不经过这里，首窗的 4 GiB 同窗约束保持不变 */
-      op.va.start = panvk_as_alloc_data(device, op.va.size, va_align);
+      /* rk3588gpu-win：应用内存走独立数据堆（as.data_heap，与 D3D12 的应用堆
+       * 共用），按需申请 4 GiB 数据窗；退路单窗或扩窗失败时回退 as.heap。内部
+       * 同窗对象不经过这里，首窗的 4 GiB 同窗约束保持不变 */
+      op.va.start = panvk_as_alloc_data(device, op.va.size, va_align, NULL);
       if (!op.va.start) {
          panvk_report_alloc_failure(device, PANVK_ALLOC_FAIL_VA_HEAP,
                                     "vkAllocateMemory", op.va.size, va_align,

@@ -316,3 +316,47 @@ pan_wddm_rt_version_set_for_test(enum pan_wddm_rt_version_source source,
    test_value[i] = *v;
    test_set[i] = true;
 }
+
+/* ---- 本进程的比对结论（接口与规则见 pan_wddm_rt_version.h） ---------------- */
+
+/* 记与取都在 lock 下：导入线程与导出线程可以同时到 */
+static struct pan_wddm_rt_family_note family;
+
+bool
+pan_wddm_rt_family_record(const struct pan_wddm_rt_family_note *note)
+{
+   bool recorded = false;
+
+   if (note == NULL || note->verdict == PAN_WDDM_RT_FAMILY_PENDING)
+      return false;
+   call_once(&lock_once, lock_init);
+   mtx_lock(&lock);
+   if (family.verdict == PAN_WDDM_RT_FAMILY_PENDING) {
+      family = *note;
+      family.object[sizeof(family.object) - 1] = '\0';
+      recorded = true;
+   }
+   mtx_unlock(&lock);
+   return recorded;
+}
+
+struct pan_wddm_rt_family_note
+pan_wddm_rt_family_get(void)
+{
+   struct pan_wddm_rt_family_note copy;
+
+   call_once(&lock_once, lock_init);
+   mtx_lock(&lock);
+   copy = family;
+   mtx_unlock(&lock);
+   return copy;
+}
+
+void
+pan_wddm_rt_family_reset_for_test(void)
+{
+   call_once(&lock_once, lock_init);
+   mtx_lock(&lock);
+   memset(&family, 0, sizeof(family));
+   mtx_unlock(&lock);
+}

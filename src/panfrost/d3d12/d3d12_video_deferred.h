@@ -145,7 +145,7 @@ d3d12_video_worker_scratch(struct d3d12_video_worker *w, void **out_cpu,
 
 /* 在本队列的 W 专用节点 0 计算队列上取一张已开始录制的 PanVK 命令缓冲。
  * 只在 job->run 之内、由这条队列的工作线程调用；同一时刻至多一张未交出。
- * 录制经设备后端表的命令项（dev->backend->cmd_copy_buffer 等）与
+ * 录制经设备后端表的命令项（dev->backend->cmd->cmd_copy_buffer 等）与
  * d3d12_internal_shader_dispatch_cmdbuf。成功返回 S_OK 并写 *out_cmdbuf；
  * 回值约定见 d3d12_video_worker_cmdbuf_submit_wait。 */
 HRESULT
@@ -171,6 +171,14 @@ d3d12_video_worker_cmdbuf_cancel(struct d3d12_video_worker *w, void *cmdbuf);
 HRESULT
 d3d12_video_worker_enqueue(struct d3d12_video_exec *ex,
                            const struct d3d12_video_job *job, uint32_t segment);
+
+/* 执行器（d3d12_video_exec.c）的入队失败路径用：把延后段的 X 信号到 segment。与
+ * 工作线程同一套"读后决定"：先读 X 的当前值，再决定是否信号到段号，X 不会倒退；
+ * 没有工作线程（线程无法创建）时只按栅栏的当前值决定。ex、它的组、设备或后端表为空
+ * 时返回 E_INVALIDARG。 */
+HRESULT
+d3d12_video_exec_signal_deferred_done(struct d3d12_video_exec *ex,
+                                      uint64_t segment);
 
 /* 排空并结束一个工作线程。device_removed 为真时不执行仍排队的任务，只按段号信号
  * X；为假时先停止接收、唤醒线程走完队列，再等线程结束。暂存块在最后拆掉。 */

@@ -152,9 +152,10 @@
 #pragma clang diagnostic pop
 
 /* 图形语料与翻译入口（d3d12_gfx_shader_compile_test.c 的同一输入）：语料的
- * 程序头与变体键在前端的头里，翻译实现在前端库里（链接行已带）。后端表
- * （d3d12_device.h）与假后端（d3d12_fake_backend.h）给场景 7 与 8；图形管线
+ * 程序头与变体键在前端的头里，翻译实现在前端库里（链接行已带）。后端表的 cmd 与
+ * shader 子表（d3d12_cmd_backend.h、d3d12_shader_backend.h）与假后端（d3d12_fake_backend.h）给场景 7 与 8；图形管线
  * 状态摘要（d3d12_pipeline_gfx.h）给场景 8 与 9 的设状态用例。 */
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_dxil_program.h"
@@ -162,6 +163,7 @@
 #include "d3d12_gfx_shader_key.h"
 #include "d3d12_log.h"
 #include "d3d12_pipeline_gfx.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_shader_dxil.h"
 #include "d3d12_tess_spirv.h"
 
@@ -733,7 +735,7 @@ draw_gfx_compile(struct panvk_device *ldev,
       gs_spirv != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, ps.spirv,
       ps.spirv_size,
       ps_entry != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, layouts,
-      0, state, NULL, 0, NULL, 0, NULL, vs_out, NULL, NULL, &hull_out,
+      0, state, NULL, 0, NULL, 0, NULL, false, vs_out, NULL, NULL, &hull_out,
       &domain_out, &geometry_out, ps_out, &shader_info);
 
    d3d12_shader_dxil_output_free(&vs);
@@ -1436,20 +1438,20 @@ resolve_backend_cases(struct panvk_device *ldev)
 
       printf("  -- D12-RT-RSLV backend table (panvk) --\n");
 
-      hr = backend->cmd_resolve_image(NULL, NULL, NULL, NULL, &r);
+      hr = backend->cmd->cmd_resolve_image(NULL, NULL, NULL, NULL, &r);
       CHECK(hr == E_FAIL,
             "backend cmd_resolve_image rejects a NULL device");
-      hr = backend->cmd_resolve_image(&table_no_logical, NULL, NULL, NULL, &r);
+      hr = backend->cmd->cmd_resolve_image(&table_no_logical, NULL, NULL, NULL, &r);
       CHECK(hr == E_FAIL,
             "backend cmd_resolve_image rejects a device without a logical "
             "device");
 
       table_dev.logical_device = ldev;
-      hr = backend->cmd_pool_create(&table_dev, &table_pool);
+      hr = backend->cmd->cmd_pool_create(&table_dev, &table_pool);
       CHECK(hr == S_OK && table_pool != NULL,
             "backend cmd_pool_create built a pool for the resolve cases");
       if (hr == S_OK && table_pool != NULL) {
-         hr = backend->cmdbuf_acquire(&table_dev, table_pool, NULL,
+         hr = backend->cmd->cmdbuf_acquire(&table_dev, table_pool, NULL,
                                       &table_cmdbuf);
          CHECK(hr == S_OK && table_cmdbuf != NULL,
                "backend cmdbuf_acquire handed out a command buffer for the "
@@ -1457,32 +1459,32 @@ resolve_backend_cases(struct panvk_device *ldev)
       }
       if (table_cmdbuf != NULL && ms != VK_NULL_HANDLE &&
           ss != VK_NULL_HANDLE) {
-         hr = backend->cmd_resolve_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_resolve_image(&table_dev, table_cmdbuf,
                                          (void *)ms, (void *)ss, NULL);
          CHECK(hr == E_INVALIDARG,
                "backend cmd_resolve_image rejects a NULL region");
-         hr = backend->cmd_resolve_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_resolve_image(&table_dev, table_cmdbuf,
                                          (void *)ms, (void *)ss, &r);
          CHECK(hr == S_OK, "backend cmd_resolve_image recorded the resolve");
          r.mode = D3D12_DRAW_RESOLVE_MODE_MAX;
-         hr = backend->cmd_resolve_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_resolve_image(&table_dev, table_cmdbuf,
                                          (void *)ms, (void *)ss, &r);
          CHECK(hr == S_OK,
                "backend cmd_resolve_image recorded the resolve with MAX");
          r.src_layer_count = 0;
-         hr = backend->cmd_resolve_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_resolve_image(&table_dev, table_cmdbuf,
                                          (void *)ms, (void *)ss, &r);
          CHECK(hr == E_FAIL,
                "backend cmd_resolve_image rejects a zero source layer count "
                "on the PanVK side");
 
-         hr = backend->cmdbuf_end(&table_dev, table_cmdbuf);
+         hr = backend->cmd->cmdbuf_end(&table_dev, table_cmdbuf);
          CHECK(hr == S_OK,
                "backend cmdbuf_end ended the recording after the resolve "
                "cases");
       }
       if (table_pool != NULL)
-         backend->cmd_pool_destroy(&table_dev, table_pool);
+         backend->cmd->cmd_pool_destroy(&table_dev, table_pool);
       if (ms != VK_NULL_HANDLE)
          panvk_d3d12_internal_image_destroy(ldev, ms);
       if (ss != VK_NULL_HANDLE)
@@ -1518,7 +1520,7 @@ resolve_backend_cases(struct panvk_device *ldev)
       printf("  -- D12-RT-RSLV backend table (fake) --\n");
       d3d12_fake_backend_reset();
 
-      hr = backend->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
+      hr = backend->cmd->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
                                       fake_dst_image, &r);
       rec = d3d12_fake_backend_draw_call(0);
       CHECK(hr == S_OK && rec != NULL &&
@@ -1554,14 +1556,14 @@ resolve_backend_cases(struct panvk_device *ldev)
             "modes and the flags unchanged");
 
       d3d12_fake_backend_fail_cmd_resolve_image(E_FAIL);
-      hr = backend->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
+      hr = backend->cmd->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
                                       fake_dst_image, &r);
       CHECK(hr == E_FAIL && d3d12_fake_backend_draw_call_count() == 2,
             "fake cmd_resolve_image returns the injected failure and still "
             "records the call");
 
       d3d12_fake_backend_fail_cmd_resolve_image(S_OK);
-      hr = backend->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
+      hr = backend->cmd->cmd_resolve_image(&fake_dev, fake_cmdbuf, fake_src_image,
                                       fake_dst_image, NULL);
       CHECK(hr == E_INVALIDARG &&
                d3d12_fake_backend_draw_call(2) != NULL &&
@@ -1632,7 +1634,7 @@ clear_color_image_backend_cases(struct panvk_device *ldev)
    }
 
    /* 设备没有内部逻辑设备：换算处拒绝并返回 E_FAIL。 */
-   hr = backend->cmd_clear_color_image(&no_logical, NULL, (void *)image,
+   hr = backend->cmd->cmd_clear_color_image(&no_logical, NULL, (void *)image,
                                        D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
                                        clear_value, &range);
    CHECK(hr == E_FAIL,
@@ -1641,42 +1643,42 @@ clear_color_image_backend_cases(struct panvk_device *ldev)
 
    if (image != VK_NULL_HANDLE) {
       dev.logical_device = ldev;
-      hr = backend->cmd_pool_create(&dev, &pool);
+      hr = backend->cmd->cmd_pool_create(&dev, &pool);
       CHECK(hr == S_OK && pool != NULL,
             "uav clear: a pool is built for the whole-image clear");
       if (hr == S_OK && pool != NULL) {
-         hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+         hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
          CHECK(hr == S_OK && cmdbuf != NULL,
                "uav clear: a command buffer is acquired");
       }
       if (cmdbuf != NULL) {
          /* 换算处的三个空参数：图像、清除值、子资源范围。 */
-         hr = backend->cmd_clear_color_image(&dev, cmdbuf, NULL,
+         hr = backend->cmd->cmd_clear_color_image(&dev, cmdbuf, NULL,
                                              D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
                                              clear_value, &range);
          CHECK(hr == E_INVALIDARG,
                "backend cmd_clear_color_image rejects a null image");
-         hr = backend->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
+         hr = backend->cmd->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
                                              D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
                                              NULL, &range);
          CHECK(hr == E_INVALIDARG,
                "backend cmd_clear_color_image rejects a null clear value");
-         hr = backend->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
+         hr = backend->cmd->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
                                              D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
                                              clear_value, NULL);
          CHECK(hr == E_INVALIDARG,
                "backend cmd_clear_color_image rejects a null range");
-         hr = backend->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
+         hr = backend->cmd->cmd_clear_color_image(&dev, cmdbuf, (void *)image,
                                              D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
                                              clear_value, &range);
          CHECK(hr == S_OK,
                "backend cmd_clear_color_image records the whole-image clear "
                "of 0xcafebabe");
-         CHECK(backend->cmdbuf_end(&dev, cmdbuf) == S_OK,
+         CHECK(backend->cmd->cmdbuf_end(&dev, cmdbuf) == S_OK,
                "the command buffer ends after the whole-image clear");
       }
       if (pool != NULL)
-         backend->cmd_pool_destroy(&dev, pool);
+         backend->cmd->cmd_pool_destroy(&dev, pool);
       panvk_d3d12_internal_image_destroy(ldev, image);
    }
 }
@@ -1703,7 +1705,7 @@ indirect_fake_cases(void)
    d3d12_fake_backend_reset();
 
    /* 设谓词：缓冲、偏移与覆盖位按原样到达。 */
-   hr = backend->cmd_set_predicate(&fake_dev, fake_cmdbuf, fake_buffer, 24, true);
+   hr = backend->cmd->cmd_set_predicate(&fake_dev, fake_cmdbuf, fake_buffer, 24, true);
    CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(0) != NULL &&
             strcmp(d3d12_fake_backend_cmd_call(0)->name, "cmd:set_predicate") ==
                0 &&
@@ -1714,7 +1716,7 @@ indirect_fake_cases(void)
          "fake cmd_set_predicate received the buffer, offset and cover_meta");
 
    /* 清谓词：空缓冲、偏移 0 与覆盖位假。 */
-   hr = backend->cmd_set_predicate(&fake_dev, fake_cmdbuf, NULL, 0, false);
+   hr = backend->cmd->cmd_set_predicate(&fake_dev, fake_cmdbuf, NULL, 0, false);
    CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(1) != NULL &&
             d3d12_fake_backend_cmd_call(1)->cmdbuf == fake_cmdbuf &&
             d3d12_fake_backend_cmd_call(1)->predicate_buffer == NULL &&
@@ -1723,7 +1725,7 @@ indirect_fake_cases(void)
          "fake cmd_set_predicate received the clear");
 
    /* 间接绘制：带索引、有计数缓冲，两个缓冲与四个取值按原样到达。 */
-   hr = backend->cmd_draw_indirect(&fake_dev, fake_cmdbuf, true, fake_buffer, 32,
+   hr = backend->cmd->cmd_draw_indirect(&fake_dev, fake_cmdbuf, true, fake_buffer, 32,
                                    fake_count, 40, 4, 20);
    CHECK(hr == S_OK && d3d12_fake_backend_draw_call(0) != NULL &&
             strcmp(d3d12_fake_backend_draw_call(0)->name, "draw:draw_indirect") ==
@@ -1740,7 +1742,7 @@ indirect_fake_cases(void)
          "fake cmd_draw_indirect received both buffers and the four values");
 
    /* 不带索引、没有计数缓冲：计数缓冲记空，条数 1 与步长 16 照记。 */
-   hr = backend->cmd_draw_indirect(&fake_dev, fake_cmdbuf, false, fake_buffer, 8,
+   hr = backend->cmd->cmd_draw_indirect(&fake_dev, fake_cmdbuf, false, fake_buffer, 8,
                                    NULL, 0, 1, 16);
    CHECK(hr == S_OK && d3d12_fake_backend_draw_call(1) != NULL &&
             !d3d12_fake_backend_draw_call(1)->indirect_indexed &&
@@ -1755,12 +1757,12 @@ indirect_fake_cases(void)
 
    /* 失败注入：两项各返回注入的 HRESULT，失败那一次也各记一条。 */
    d3d12_fake_backend_fail_cmd_set_predicate(E_OUTOFMEMORY);
-   hr = backend->cmd_set_predicate(&fake_dev, fake_cmdbuf, fake_buffer, 0, false);
+   hr = backend->cmd->cmd_set_predicate(&fake_dev, fake_cmdbuf, fake_buffer, 0, false);
    CHECK(hr == E_OUTOFMEMORY,
          "fake cmd_set_predicate returns the injected failure");
    d3d12_fake_backend_fail_cmd_set_predicate(S_OK);
    d3d12_fake_backend_fail_cmd_draw_indirect(E_FAIL);
-   hr = backend->cmd_draw_indirect(&fake_dev, fake_cmdbuf, false, fake_buffer, 0,
+   hr = backend->cmd->cmd_draw_indirect(&fake_dev, fake_cmdbuf, false, fake_buffer, 0,
                                    NULL, 0, 1, 16);
    CHECK(hr == E_FAIL, "fake cmd_draw_indirect returns the injected failure");
    d3d12_fake_backend_fail_cmd_draw_indirect(S_OK);
@@ -1820,7 +1822,7 @@ istat_fake_cases(void)
       desc.zero_formats[i] = 0x40u + i;
 
    /* 带索引、有计数缓冲：两个缓冲、六个标量与补丁表按原样到达。 */
-   hr = backend->cmd_draw_indirect_state(&fake_dev, fake_cmdbuf, true,
+   hr = backend->cmd->cmd_draw_indirect_state(&fake_dev, fake_cmdbuf, true,
                                          fake_buffer, 32, 48, 20, 4, fake_count,
                                          8, &desc);
    rec = d3d12_fake_backend_draw_call(0);
@@ -1853,7 +1855,7 @@ istat_fake_cases(void)
 
    /* 失败注入：返回注入的 HRESULT，失败那一次也记一条。 */
    d3d12_fake_backend_fail_cmd_draw_indirect_state(E_FAIL);
-   hr = backend->cmd_draw_indirect_state(&fake_dev, fake_cmdbuf, false,
+   hr = backend->cmd->cmd_draw_indirect_state(&fake_dev, fake_cmdbuf, false,
                                          fake_buffer, 0, 16, 16, 1, NULL, 0,
                                          &desc);
    CHECK(hr == E_FAIL && d3d12_fake_backend_draw_call_count() == 2 &&
@@ -3053,7 +3055,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                CHECK(reason == NULL && vs_spv.spirv != NULL && ps_spv.spirv,
                      "case 5c: the corpus translated for the table compile");
 
-               hr = table_backend->gfx_shader_compile(&table_dev, vs_spv.spirv,
+               hr = table_backend->shader->gfx_shader_compile(&table_dev, vs_spv.spirv,
                   vs_spv.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL,
                   0, NULL, NULL, 0, NULL, hs_quad_spv, sizeof(hs_quad_spv),
                   D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, tes_quad_spv,
@@ -3070,12 +3072,12 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                      "case 5c: the table compiled the vertex, hull, domain and "
                      "fragment stages together");
 
-               CHECK(table_backend->cmd_set_patch_control_points(
+               CHECK(table_backend->cmd->cmd_set_patch_control_points(
                         &table_dev, cmdbuf, 4) == S_OK,
                      "case 5c: 4 patch control points set via the backend "
                      "table");
 
-               table_backend->gfx_shader_destroy(&table_dev, tvs, NULL, NULL,
+               table_backend->shader->gfx_shader_destroy(&table_dev, tvs, NULL, NULL,
                   ths, tdes, tgs, tps);
                table_backend->binding_layouts_destroy(&table_dev);
                d3d12_shader_dxil_output_free(&vs_spv);
@@ -3529,36 +3531,36 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             uint64_t stride12 = 12;
             uint64_t stride0 = 0;
 
-            CHECK(backend->cmd_begin_rendering(&table_dev, cmdbuf, &rparams) ==
+            CHECK(backend->cmd->cmd_begin_rendering(&table_dev, cmdbuf, &rparams) ==
                      S_OK,
                   "zero vertex buffer: rendering pass opened");
-            CHECK(backend->cmd_bind_gfx_shaders(&table_dev, cmdbuf, vs_tri,
+            CHECK(backend->cmd->cmd_bind_gfx_shaders(&table_dev, cmdbuf, vs_tri,
                                                 NULL, NULL, NULL, NULL, NULL,
                                                 ps_tri) == S_OK &&
-                     backend->cmd_set_gfx_state(&table_dev, cmdbuf,
+                     backend->cmd->cmd_set_gfx_state(&table_dev, cmdbuf,
                                                 &unbnd_info, 0) == S_OK,
                   "zero vertex buffer: graphics shaders and two-slot state set");
-            CHECK(backend->cmd_set_topology(
+            CHECK(backend->cmd->cmd_set_topology(
                      &table_dev, cmdbuf,
                      (uint32_t)VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
                      false) == S_OK &&
-                     backend->cmd_set_viewports(&table_dev, cmdbuf, 1, &vp) ==
+                     backend->cmd->cmd_set_viewports(&table_dev, cmdbuf, 1, &vp) ==
                         S_OK &&
-                     backend->cmd_set_scissors(&table_dev, cmdbuf, 1, &sc) ==
+                     backend->cmd->cmd_set_scissors(&table_dev, cmdbuf, 1, &sc) ==
                         S_OK &&
-                     backend->cmd_set_depth_stencil_write(&table_dev, cmdbuf,
+                     backend->cmd->cmd_set_depth_stencil_write(&table_dev, cmdbuf,
                                                           false, 0) == S_OK,
                   "zero vertex buffer: dynamic states set");
 
             /* 第 1 次绘制：槽 2 未绑定，改写格式为 109、偏移为 0，绑全零缓冲。 */
-            CHECK(backend->cmd_set_vertex_attribute_formats(
+            CHECK(backend->cmd->cmd_set_vertex_attribute_formats(
                      &table_dev, cmdbuf, 1u << 1, zero_formats,
                      zero_offsets) == S_OK,
                   "zero vertex buffer: unbound slot 2 attribute rewritten");
-            CHECK(backend->cmd_bind_vertex_buffers(
+            CHECK(backend->cmd->cmd_bind_vertex_buffers(
                      &table_dev, cmdbuf, 0, 1, &vb0, &off0, &size_vb,
                      &stride12) == S_OK &&
-                     backend->cmd_bind_vertex_buffers(
+                     backend->cmd->cmd_bind_vertex_buffers(
                         &table_dev, cmdbuf, 2, 1, &vb_zero, &off0, &size_zero,
                         &stride0) == S_OK,
                   "zero vertex buffer: slot 0 bound to vb and slot 2 bound to "
@@ -3575,14 +3577,14 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                      panvk_cmd->state.gfx.vb.bufs[2].size >= 16,
                   "zero vertex buffer: cmdbuf state.gfx.vb.bufs[2] has "
                   "non-zero address and size >= 16 (no NULL_DESCRIPTOR)");
-            CHECK(backend->cmd_draw(&table_dev, cmdbuf, 3, 1, 0, 0) == S_OK,
+            CHECK(backend->cmd->cmd_draw(&table_dev, cmdbuf, 3, 1, 0, 0) == S_OK,
                   "zero vertex buffer: unbound-slot draw recorded");
 
             /* 第 2 次绘制：槽 2 重新绑定，恢复原格式与原偏移 4096，绑真实缓冲。 */
-            CHECK(backend->cmd_set_vertex_attribute_formats(
+            CHECK(backend->cmd->cmd_set_vertex_attribute_formats(
                      &table_dev, cmdbuf, 1u << 1, restore_formats,
                      restore_offsets) == S_OK &&
-                     backend->cmd_bind_vertex_buffers(
+                     backend->cmd->cmd_bind_vertex_buffers(
                         &table_dev, cmdbuf, 2, 1, &vb0, &off0, &size_vb,
                         &stride12) == S_OK,
                   "zero vertex buffer: slot 2 rebound and format/offset "
@@ -3597,8 +3599,8 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                      panvk_cmd->state.gfx.vb.bufs[2].size == draw_buf_size,
                   "zero vertex buffer: rebound slot 2 reads back original "
                   "format, offset 4096, stride 12 and real buffer address");
-            CHECK(backend->cmd_draw(&table_dev, cmdbuf, 3, 1, 0, 0) == S_OK &&
-                     backend->cmd_end_rendering(&table_dev, cmdbuf) == S_OK &&
+            CHECK(backend->cmd->cmd_draw(&table_dev, cmdbuf, 3, 1, 0, 0) == S_OK &&
+                     backend->cmd->cmd_end_rendering(&table_dev, cmdbuf) == S_OK &&
                      panvk_d3d12_internal_cmdbuf_end(ldev, cmdbuf) ==
                         VK_SUCCESS,
                   "zero vertex buffer: rebound draw recorded and command "
@@ -3723,31 +3725,31 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          uint64_t size24 = 24;
          uint64_t stride12 = 12;
 
-         CHECK(backend->cmd_begin_rendering(&table_dev, cmdbuf, &rparams) ==
+         CHECK(backend->cmd->cmd_begin_rendering(&table_dev, cmdbuf, &rparams) ==
                   S_OK &&
-                  backend->cmd_bind_gfx_shaders(&table_dev, cmdbuf, vs_tri,
+                  backend->cmd->cmd_bind_gfx_shaders(&table_dev, cmdbuf, vs_tri,
                                                 NULL, NULL, NULL, NULL, NULL,
                                                 ps_tri) == S_OK &&
-                  backend->cmd_set_gfx_state(&table_dev, cmdbuf,
+                  backend->cmd->cmd_set_gfx_state(&table_dev, cmdbuf,
                                              &oob_info, 0) == S_OK &&
-                  backend->cmd_set_topology(
+                  backend->cmd->cmd_set_topology(
                      &table_dev, cmdbuf,
                      (uint32_t)VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
                      false) == S_OK &&
-                  backend->cmd_set_viewports(&table_dev, cmdbuf, 1, &vp) ==
+                  backend->cmd->cmd_set_viewports(&table_dev, cmdbuf, 1, &vp) ==
                      S_OK &&
-                  backend->cmd_set_scissors(&table_dev, cmdbuf, 1, &sc) ==
+                  backend->cmd->cmd_set_scissors(&table_dev, cmdbuf, 1, &sc) ==
                      S_OK &&
-                  backend->cmd_set_depth_stencil_write(&table_dev, cmdbuf,
+                  backend->cmd->cmd_set_depth_stencil_write(&table_dev, cmdbuf,
                                                        false, 0) == S_OK,
                "vertex oob: pass, shaders, board input_oob state and dynamic "
                "states set");
-         CHECK(backend->cmd_bind_vertex_buffers(&table_dev, cmdbuf, 1, 1, &vb1,
+         CHECK(backend->cmd->cmd_bind_vertex_buffers(&table_dev, cmdbuf, 1, 1, &vb1,
                                                 &off0, &size24,
                                                 &stride12) == S_OK,
                "vertex oob: slot 1 bound with SizeInBytes=24 and "
                "StrideInBytes=12");
-         CHECK(backend->cmd_draw(&table_dev, cmdbuf, 4, 1, 0, 0) == S_OK,
+         CHECK(backend->cmd->cmd_draw(&table_dev, cmdbuf, 4, 1, 0, 0) == S_OK,
                "vertex oob: DrawInstanced(4, 1, 0, 0) recorded without "
                "assertion");
          CHECK(panvk_cmd->state.gfx.vb.bufs[1].address != 0 &&
@@ -3766,7 +3768,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                   got.vi_offsets[0] == 0 && got.vi_binding_strides[1] == 12,
                "vertex oob: dyn->vi->attributes[0].format stays "
                "VK_FORMAT_R32G32B32_SFLOAT with offset 0 and stride 12");
-         CHECK(backend->cmd_end_rendering(&table_dev, cmdbuf) == S_OK &&
+         CHECK(backend->cmd->cmd_end_rendering(&table_dev, cmdbuf) == S_OK &&
                   panvk_d3d12_internal_cmdbuf_end(ldev, cmdbuf) == VK_SUCCESS,
                "vertex oob: rendering pass and command buffer end cleanly");
       }
@@ -4022,83 +4024,83 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
       /* 设备或内部逻辑设备为空：十七个有返回值的入口各拒绝一次并返回
        * E_FAIL，原因由转接写出（走丢弃钩子，不进真实日志文件）。 */
-      hr = backend->cmd_begin_rendering(NULL, NULL, &render);
+      hr = backend->cmd->cmd_begin_rendering(NULL, NULL, &render);
       CHECK(hr == E_FAIL, "backend cmd_begin_rendering rejects a NULL device");
-      hr = backend->cmd_end_rendering(&table_no_logical, NULL);
+      hr = backend->cmd->cmd_end_rendering(&table_no_logical, NULL);
       CHECK(hr == E_FAIL,
             "backend cmd_end_rendering rejects a device without a logical "
             "device");
-      hr = backend->cmd_clear_attachments(&table_no_logical, NULL, 1, clears,
+      hr = backend->cmd->cmd_clear_attachments(&table_no_logical, NULL, 1, clears,
                                           1, clear_rects);
       CHECK(hr == E_FAIL,
             "backend cmd_clear_attachments rejects a device without a "
             "logical device");
-      hr = backend->cmd_bind_vertex_buffers(&table_no_logical, NULL, 0, 1,
+      hr = backend->cmd->cmd_bind_vertex_buffers(&table_no_logical, NULL, 0, 1,
                                             (void *const *)table_vbs,
                                             table_offsets, table_sizes,
                                             table_strides);
       CHECK(hr == E_FAIL,
             "backend cmd_bind_vertex_buffers rejects a device without a "
             "logical device");
-      hr = backend->cmd_bind_index_buffer(&table_no_logical, NULL,
+      hr = backend->cmd->cmd_bind_index_buffer(&table_no_logical, NULL,
                                           (void *)draw_ib, 0, draw_buf_size,
                                           D3D12_DRAW_INDEX_TYPE_UINT16);
       CHECK(hr == E_FAIL,
             "backend cmd_bind_index_buffer rejects a device without a "
             "logical device");
-      hr = backend->cmd_set_topology(&table_no_logical, NULL,
+      hr = backend->cmd->cmd_set_topology(&table_no_logical, NULL,
                                      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
                                      false);
       CHECK(hr == E_FAIL,
             "backend cmd_set_topology rejects a device without a logical "
             "device");
-      hr = backend->cmd_set_viewports(&table_no_logical, NULL, 1,
+      hr = backend->cmd->cmd_set_viewports(&table_no_logical, NULL, 1,
                                       table_viewports);
       CHECK(hr == E_FAIL,
             "backend cmd_set_viewports rejects a device without a logical "
             "device");
-      hr = backend->cmd_set_scissors(&table_no_logical, NULL, 1,
+      hr = backend->cmd->cmd_set_scissors(&table_no_logical, NULL, 1,
                                      table_scissors);
       CHECK(hr == E_FAIL,
             "backend cmd_set_scissors rejects a device without a logical "
             "device");
-      hr = backend->cmd_set_blend_constants(&table_no_logical, NULL,
+      hr = backend->cmd->cmd_set_blend_constants(&table_no_logical, NULL,
                                             table_blend);
       CHECK(hr == E_FAIL,
             "backend cmd_set_blend_constants rejects a device without a "
             "logical device");
-      hr = backend->cmd_set_stencil_reference(&table_no_logical, NULL, 3, 3);
+      hr = backend->cmd->cmd_set_stencil_reference(&table_no_logical, NULL, 3, 3);
       CHECK(hr == E_FAIL,
             "backend cmd_set_stencil_reference rejects a device without a "
             "logical device");
-      hr = backend->cmd_set_depth_stencil_write(&table_no_logical, NULL, true,
+      hr = backend->cmd->cmd_set_depth_stencil_write(&table_no_logical, NULL, true,
                                                 0xffu);
       CHECK(hr == E_FAIL,
             "backend cmd_set_depth_stencil_write rejects a device without a "
             "logical device");
-      hr = backend->cmd_draw(&table_no_logical, NULL, 3, 1, 0, 0);
+      hr = backend->cmd->cmd_draw(&table_no_logical, NULL, 3, 1, 0, 0);
       CHECK(hr == E_FAIL,
             "backend cmd_draw rejects a device without a logical device");
-      hr = backend->cmd_draw_indexed(&table_no_logical, NULL, 6, 1, 0, 0, 0);
+      hr = backend->cmd->cmd_draw_indexed(&table_no_logical, NULL, 6, 1, 0, 0, 0);
       CHECK(hr == E_FAIL,
             "backend cmd_draw_indexed rejects a device without a logical "
             "device");
-      hr = backend->cmd_bind_gfx_shaders(&table_no_logical, NULL, NULL, NULL,
+      hr = backend->cmd->cmd_bind_gfx_shaders(&table_no_logical, NULL, NULL, NULL,
                                          NULL, NULL, NULL, NULL, NULL);
       CHECK(hr == E_FAIL,
             "backend cmd_bind_gfx_shaders rejects a device without a logical "
             "device");
-      hr = backend->cmd_set_gfx_state(&table_no_logical, NULL, NULL, 0);
+      hr = backend->cmd->cmd_set_gfx_state(&table_no_logical, NULL, NULL, 0);
       CHECK(hr == E_FAIL,
             "backend cmd_set_gfx_state rejects a device without a logical "
             "device");
-      hr = backend->cmd_set_predicate(&table_no_logical, NULL, NULL, 0, false);
+      hr = backend->cmd->cmd_set_predicate(&table_no_logical, NULL, NULL, 0, false);
       CHECK(hr == E_FAIL,
             "backend cmd_set_predicate rejects a device without a logical "
             "device");
-      hr = backend->cmd_draw_indirect(NULL, NULL, true, NULL, 0, NULL, 0, 1, 20);
+      hr = backend->cmd->cmd_draw_indirect(NULL, NULL, true, NULL, 0, NULL, 0, 1, 20);
       CHECK(hr == E_FAIL, "backend cmd_draw_indirect rejects a NULL device");
-      hr = backend->cmd_draw_indirect(&table_no_logical, NULL, false, NULL, 0,
+      hr = backend->cmd->cmd_draw_indirect(&table_no_logical, NULL, false, NULL, 0,
                                       NULL, 0, 1, 16);
       CHECK(hr == E_FAIL,
             "backend cmd_draw_indirect rejects a device without a logical "
@@ -4120,7 +4122,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             CHECK(backend->memory_reclaim(&table_no_logical, NULL) == E_FAIL,
                   "backend memory_reclaim rejects a device without a "
                   "logical device");
-            CHECK(backend->cmd_dispatch_indirect(&table_no_logical, NULL, NULL,
+            CHECK(backend->cmd->cmd_dispatch_indirect(&table_no_logical, NULL, NULL,
                                                  0) == E_FAIL,
                   "backend cmd_dispatch_indirect rejects a device without a "
                   "logical device");
@@ -4135,11 +4137,11 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
        * 框、混合系数、模板参考值、写入、两类绘制、结束通道、结束命令缓冲。
        * 命令缓冲经命令一节的入口取用与结束（真后端表自己的取用入口）。 */
       table_dev.logical_device = ldev;
-      hr = backend->cmd_pool_create(&table_dev, &table_pool);
+      hr = backend->cmd->cmd_pool_create(&table_dev, &table_pool);
       CHECK(hr == S_OK && table_pool != NULL,
             "backend cmd_pool_create built a pool for the draw walkthrough");
       if (hr == S_OK && table_pool != NULL) {
-         hr = backend->cmdbuf_acquire(&table_dev, table_pool, NULL,
+         hr = backend->cmd->cmdbuf_acquire(&table_dev, table_pool, NULL,
                                       &table_cmdbuf);
          CHECK(hr == S_OK && table_cmdbuf != NULL,
                "backend cmdbuf_acquire handed out a command buffer");
@@ -4152,27 +4154,27 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             .color_count = 9,
          };
 
-         hr = backend->cmd_begin_rendering(&table_dev, table_cmdbuf, NULL);
+         hr = backend->cmd->cmd_begin_rendering(&table_dev, table_cmdbuf, NULL);
          CHECK(hr == E_FAIL,
                "backend cmd_begin_rendering rejects null render params");
-         hr = backend->cmd_begin_rendering(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_begin_rendering(&table_dev, table_cmdbuf,
                                            &too_many_colors);
          CHECK(hr == E_FAIL,
                "backend cmd_begin_rendering rejects nine color attachments");
-         hr = backend->cmd_bind_index_buffer(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_bind_index_buffer(&table_dev, table_cmdbuf,
                                              (void *)draw_ib, 0,
                                              draw_buf_size, 2);
          CHECK(hr == E_FAIL,
                "backend cmd_bind_index_buffer rejects the out-of-table index "
                "type 2");
-         hr = backend->cmd_bind_index_buffer(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_bind_index_buffer(&table_dev, table_cmdbuf,
                                              (void *)draw_ib, 0,
                                              draw_buf_size, 0xffffffffu);
          CHECK(hr == E_FAIL,
                "backend cmd_bind_index_buffer rejects the out-of-table index "
                "type 0xffffffff");
 
-         CHECK(backend->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_tri,
+         CHECK(backend->cmd->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_tri,
                                              NULL, NULL, NULL, NULL, NULL,
                                              ps_tri) == S_OK,
                "walkthrough: the shaders bound via the backend table");
@@ -4182,17 +4184,17 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             struct d3d12_pipeline_gfx_info walk_info;
 
             table_info_vertex_pixel(&walk_info);
-            CHECK(backend->cmd_set_gfx_state(&table_dev, table_cmdbuf,
+            CHECK(backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf,
                                              &walk_info, 0) == S_OK,
                   "walkthrough: the pipeline state set via the backend table");
          }
-         hr = backend->cmd_begin_rendering(&table_dev, table_cmdbuf, &render);
+         hr = backend->cmd->cmd_begin_rendering(&table_dev, table_cmdbuf, &render);
          CHECK(hr == S_OK, "backend cmd_begin_rendering opened the channel");
-         hr = backend->cmd_clear_attachments(&table_dev, table_cmdbuf, 1,
+         hr = backend->cmd->cmd_clear_attachments(&table_dev, table_cmdbuf, 1,
                                              clears, 2, clear_rects);
          CHECK(hr == S_OK,
                "backend cmd_clear_attachments cleared inside the channel");
-         hr = backend->cmd_bind_vertex_buffers(
+         hr = backend->cmd->cmd_bind_vertex_buffers(
             &table_dev, table_cmdbuf, 0, 2, (void *const *)table_vbs,
             table_offsets, table_sizes, table_strides);
          CHECK(hr == S_OK, "backend cmd_bind_vertex_buffers recorded the binds");
@@ -4203,46 +4205,46 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             void *many_vbs[33] = {0};
             uint64_t many_zero[33] = {0};
 
-            hr = backend->cmd_bind_vertex_buffers(
+            hr = backend->cmd->cmd_bind_vertex_buffers(
                &table_dev, table_cmdbuf, 0, 33, many_vbs, many_zero,
                many_zero, many_zero);
             CHECK(hr == E_FAIL,
                   "backend cmd_bind_vertex_buffers rejects 33 vertex buffers "
                   "(more than the 32 D3D12 slots)");
          }
-         hr = backend->cmd_bind_index_buffer(
+         hr = backend->cmd->cmd_bind_index_buffer(
             &table_dev, table_cmdbuf, (void *)draw_ib, 0, draw_buf_size,
             D3D12_DRAW_INDEX_TYPE_UINT16);
          CHECK(hr == S_OK, "backend cmd_bind_index_buffer recorded the bind");
-         hr = backend->cmd_set_topology(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_set_topology(&table_dev, table_cmdbuf,
                                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
                                         true);
          CHECK(hr == S_OK, "backend cmd_set_topology recorded the topology");
-         hr = backend->cmd_set_viewports(&table_dev, table_cmdbuf, 1,
+         hr = backend->cmd->cmd_set_viewports(&table_dev, table_cmdbuf, 1,
                                          table_viewports);
          CHECK(hr == S_OK, "backend cmd_set_viewports recorded the viewport");
-         hr = backend->cmd_set_scissors(&table_dev, table_cmdbuf, 1,
+         hr = backend->cmd->cmd_set_scissors(&table_dev, table_cmdbuf, 1,
                                         table_scissors);
          CHECK(hr == S_OK, "backend cmd_set_scissors recorded the scissor");
-         hr = backend->cmd_set_blend_constants(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_set_blend_constants(&table_dev, table_cmdbuf,
                                                table_blend);
          CHECK(hr == S_OK,
                "backend cmd_set_blend_constants recorded the constants");
-         hr = backend->cmd_set_stencil_reference(&table_dev, table_cmdbuf, 3,
+         hr = backend->cmd->cmd_set_stencil_reference(&table_dev, table_cmdbuf, 3,
                                                  3);
          CHECK(hr == S_OK,
                "backend cmd_set_stencil_reference recorded the reference");
-         hr = backend->cmd_set_depth_bias(&table_dev, table_cmdbuf, true, 2.0f,
+         hr = backend->cmd->cmd_set_depth_bias(&table_dev, table_cmdbuf, true, 2.0f,
                                           0.25f, 1.5f);
          CHECK(hr == S_OK,
                "backend cmd_set_depth_bias recorded the bias");
-         hr = backend->cmd_set_depth_stencil_write(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_set_depth_stencil_write(&table_dev, table_cmdbuf,
                                                    false, 0);
          CHECK(hr == S_OK,
                "backend cmd_set_depth_stencil_write recorded the write");
-         hr = backend->cmd_draw(&table_dev, table_cmdbuf, 3, 1, 0, 0);
+         hr = backend->cmd->cmd_draw(&table_dev, table_cmdbuf, 3, 1, 0, 0);
          CHECK(hr == S_OK, "backend cmd_draw recorded the draw");
-         hr = backend->cmd_draw_indexed(&table_dev, table_cmdbuf, 6, 1, 0, 0,
+         hr = backend->cmd->cmd_draw_indexed(&table_dev, table_cmdbuf, 6, 1, 0, 0,
                                         0);
          CHECK(hr == S_OK, "backend cmd_draw_indexed recorded the draw");
          /* 画后读回的深度偏移四项与交下去的一致（真后端：设状态入口要求的
@@ -4264,27 +4266,27 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          /* 谓词与间接绘制（本节的这两项）：设谓词后录一次间接绘制（谓词开着
           * 时命令流多一段按谓词跳过的包装），清谓词，再按带不带索引、有没有
           * 计数缓冲四种各录一次。 */
-         hr = backend->cmd_set_predicate(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_set_predicate(&table_dev, table_cmdbuf,
                                          (void *)draw_vb, 8, false);
          CHECK(hr == S_OK,
                "walkthrough: the predicate set via the backend table");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
                                          (void *)draw_vb, 0, NULL, 0, 1, 16);
          CHECK(hr == S_OK,
                "walkthrough: a non-indexed indirect draw recorded with the "
                "predicate set");
-         hr = backend->cmd_set_predicate(&table_dev, table_cmdbuf, NULL, 0,
+         hr = backend->cmd->cmd_set_predicate(&table_dev, table_cmdbuf, NULL, 0,
                                          false);
          CHECK(hr == S_OK, "walkthrough: the predicate cleared");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
                                          (void *)draw_vb, 0, NULL, 0, 1, 20);
          CHECK(hr == S_OK, "walkthrough: an indexed indirect draw recorded");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
                                          (void *)draw_vb, 0, (void *)draw_vb, 8,
                                          4, 20);
          CHECK(hr == S_OK,
                "walkthrough: a counted indexed indirect draw recorded");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
                                          (void *)draw_vb, 0, (void *)draw_vb, 8,
                                          4, 16);
          CHECK(hr == S_OK,
@@ -4430,13 +4432,13 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                .ops = &istat_incrementing,
             };
 
-            hr = backend->cmd_draw_indirect_state(
+            hr = backend->cmd->cmd_draw_indirect_state(
                &table_dev, table_cmdbuf, false, (void *)draw_vb, 0, 32, 16, 3,
                NULL, 0, &istat_desc);
             CHECK(hr == S_OK,
                   "walkthrough: backend cmd_draw_indirect_state recorded three "
                   "draws");
-            hr = backend->cmd_draw_indirect_state(
+            hr = backend->cmd->cmd_draw_indirect_state(
                &table_dev, table_cmdbuf, false, (void *)draw_vb, 0, 18, 16, 3,
                NULL, 0, &istat_desc);
             CHECK(hr == E_FAIL,
@@ -4447,18 +4449,18 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          /* 四个取值各拒绝一次：步长 18（不是 4 的倍数）、不带索引而条数 2 时
           * 步长 12（小于 VkDrawIndirectCommand 的 16 字节）、参数偏移 2、计数
           * 偏移 6。拒绝在录命令之前返回，各写一行原因。 */
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
                                          (void *)draw_vb, 0, NULL, 0, 4, 18);
          CHECK(hr == E_FAIL, "backend cmd_draw_indirect rejects the stride 18");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, false,
                                          (void *)draw_vb, 0, NULL, 0, 2, 12);
          CHECK(hr == E_FAIL,
                "backend cmd_draw_indirect rejects the stride 12 below one "
                "non-indexed command");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
                                          (void *)draw_vb, 2, NULL, 0, 1, 20);
          CHECK(hr == E_FAIL, "backend cmd_draw_indirect rejects the offset 2");
-         hr = backend->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
+         hr = backend->cmd->cmd_draw_indirect(&table_dev, table_cmdbuf, true,
                                          (void *)draw_vb, 0, (void *)draw_vb, 6,
                                          1, 20);
          CHECK(hr == E_FAIL,
@@ -4567,7 +4569,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                    "restart values of the two index buffer passes");
           }
 
-         hr = backend->cmd_end_rendering(&table_dev, table_cmdbuf);
+         hr = backend->cmd->cmd_end_rendering(&table_dev, table_cmdbuf);
          CHECK(hr == S_OK, "backend cmd_end_rendering closed the channel");
 
          /* 挂载条件：模板专用 DSV 的视图只有模板平面。视图非空而两面 attach
@@ -4605,12 +4607,12 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                   .layer_count = 1,
                };
 
-               hr = backend->cmd_begin_rendering(&table_dev, table_cmdbuf,
+               hr = backend->cmd->cmd_begin_rendering(&table_dev, table_cmdbuf,
                                                  &render_stencil);
                CHECK(hr == S_OK,
                      "backend cmd_begin_rendering mounts the stencil face "
                      "only when the depth attach flag is false");
-               hr = backend->cmd_end_rendering(&table_dev, table_cmdbuf);
+               hr = backend->cmd->cmd_end_rendering(&table_dev, table_cmdbuf);
                CHECK(hr == S_OK,
                      "backend cmd_end_rendering closed the single-face "
                      "channel");
@@ -4619,11 +4621,11 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             }
          }
 
-         hr = backend->cmdbuf_end(&table_dev, table_cmdbuf);
+         hr = backend->cmd->cmdbuf_end(&table_dev, table_cmdbuf);
          CHECK(hr == S_OK, "backend cmdbuf_end ended the recording");
       }
       if (table_pool != NULL)
-         backend->cmd_pool_destroy(&table_dev, table_pool);
+         backend->cmd->cmd_pool_destroy(&table_dev, table_pool);
    }
 
    /* 场景 8：经假后端核对十三项收下的参数按原样到达、开通道注入一次失败、
@@ -4685,7 +4687,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
       printf("  -- D12-RT-PASS / D12-DRAW-DRAW backend table (fake) --\n");
       d3d12_fake_backend_reset();
 
-      hr = backend->cmd_begin_rendering(&fake_dev, fake_cmdbuf, &render);
+      hr = backend->cmd->cmd_begin_rendering(&fake_dev, fake_cmdbuf, &render);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(0) != NULL &&
                d3d12_fake_backend_draw_call(0)->cmdbuf == fake_cmdbuf &&
                d3d12_fake_backend_draw_call(0)->color_count == 2 &&
@@ -4718,12 +4720,12 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(0)->layers == 2,
             "fake cmd_begin_rendering received the render params unchanged");
 
-      hr = backend->cmd_end_rendering(&fake_dev, fake_cmdbuf);
+      hr = backend->cmd->cmd_end_rendering(&fake_dev, fake_cmdbuf);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(1) != NULL &&
                d3d12_fake_backend_draw_call(1)->cmdbuf == fake_cmdbuf,
             "fake cmd_end_rendering received the command buffer");
 
-      hr = backend->cmd_clear_attachments(&fake_dev, fake_cmdbuf, 2, clears,
+      hr = backend->cmd->cmd_clear_attachments(&fake_dev, fake_cmdbuf, 2, clears,
                                           2, clear_rects);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(2) != NULL &&
                d3d12_fake_backend_draw_call(2)->attachment_count == 2 &&
@@ -4742,7 +4744,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(2)->rects[1][3] == 10,
             "fake cmd_clear_attachments received the attachments and rects");
 
-      hr = backend->cmd_bind_vertex_buffers(
+      hr = backend->cmd->cmd_bind_vertex_buffers(
          &fake_dev, fake_cmdbuf, 1, 2, (void *const *)fake_vbs, fake_offsets,
          fake_sizes, fake_strides);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(3) != NULL &&
@@ -4757,7 +4759,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(3)->vb_strides[1] == 12,
             "fake cmd_bind_vertex_buffers received the slots unchanged");
 
-      hr = backend->cmd_bind_index_buffer(
+      hr = backend->cmd->cmd_bind_index_buffer(
          &fake_dev, fake_cmdbuf, (void *)(uintptr_t)0x2203, 4, 128,
          D3D12_DRAW_INDEX_TYPE_UINT32);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(4) != NULL &&
@@ -4769,7 +4771,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                   D3D12_DRAW_INDEX_TYPE_UINT32,
             "fake cmd_bind_index_buffer received the bind unchanged");
 
-      hr = backend->cmd_set_topology(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_set_topology(&fake_dev, fake_cmdbuf,
                                      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
                                      true);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(5) != NULL &&
@@ -4778,7 +4780,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(5)->restart_enable,
             "fake cmd_set_topology received the topology and restart");
 
-      hr = backend->cmd_set_viewports(&fake_dev, fake_cmdbuf, 2,
+      hr = backend->cmd->cmd_set_viewports(&fake_dev, fake_cmdbuf, 2,
                                       fake_viewports);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(6) != NULL &&
                d3d12_fake_backend_draw_call(6)->viewport_count == 2 &&
@@ -4790,7 +4792,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(6)->viewports[1][2] == 30.0f,
             "fake cmd_set_viewports received the viewports unchanged");
 
-      hr = backend->cmd_set_scissors(&fake_dev, fake_cmdbuf, 2, fake_scissors);
+      hr = backend->cmd->cmd_set_scissors(&fake_dev, fake_cmdbuf, 2, fake_scissors);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(7) != NULL &&
                d3d12_fake_backend_draw_call(7)->scissor_count == 2 &&
                d3d12_fake_backend_draw_call(7)->scissors[0][0] == 1 &&
@@ -4798,26 +4800,26 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(7)->scissors[1][2] == 7,
             "fake cmd_set_scissors received the scissors unchanged");
 
-      hr = backend->cmd_set_blend_constants(&fake_dev, fake_cmdbuf, fake_blend);
+      hr = backend->cmd->cmd_set_blend_constants(&fake_dev, fake_cmdbuf, fake_blend);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(8) != NULL &&
                d3d12_fake_backend_draw_call(8)->blend_constants[0] == 0.1f &&
                d3d12_fake_backend_draw_call(8)->blend_constants[3] == 0.4f,
             "fake cmd_set_blend_constants received the constants");
 
-      hr = backend->cmd_set_stencil_reference(&fake_dev, fake_cmdbuf, 42, 43);
+      hr = backend->cmd->cmd_set_stencil_reference(&fake_dev, fake_cmdbuf, 42, 43);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(9) != NULL &&
                d3d12_fake_backend_draw_call(9)->stencil_reference_front == 42 &&
                d3d12_fake_backend_draw_call(9)->stencil_reference_back == 43,
             "fake cmd_set_stencil_reference received both references");
 
-      hr = backend->cmd_set_depth_stencil_write(&fake_dev, fake_cmdbuf, true,
+      hr = backend->cmd->cmd_set_depth_stencil_write(&fake_dev, fake_cmdbuf, true,
                                                 0xffu);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(10) != NULL &&
                d3d12_fake_backend_draw_call(10)->depth_write_enable &&
                d3d12_fake_backend_draw_call(10)->stencil_write_mask == 0xffu,
             "fake cmd_set_depth_stencil_write received the write");
 
-      hr = backend->cmd_draw(&fake_dev, fake_cmdbuf, 3, 2, 1, 5);
+      hr = backend->cmd->cmd_draw(&fake_dev, fake_cmdbuf, 3, 2, 1, 5);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(11) != NULL &&
                d3d12_fake_backend_draw_call(11)->draw_count == 3 &&
                d3d12_fake_backend_draw_call(11)->instance_count == 2 &&
@@ -4825,7 +4827,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(11)->first_instance == 5,
             "fake cmd_draw received the counts unchanged");
 
-      hr = backend->cmd_draw_indexed(&fake_dev, fake_cmdbuf, 6, 1, 2, -4, 5);
+      hr = backend->cmd->cmd_draw_indexed(&fake_dev, fake_cmdbuf, 6, 1, 2, -4, 5);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(12) != NULL &&
                d3d12_fake_backend_draw_call(12)->draw_count == 6 &&
                d3d12_fake_backend_draw_call(12)->instance_count == 1 &&
@@ -4836,7 +4838,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
       /* 绑图形两段：两段指针照记（哨兵值核对，不解引用）；几何段传空（几何段
        * 的编出与绑定由场景 5b 单独核对）。 */
-      hr = backend->cmd_bind_gfx_shaders(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_bind_gfx_shaders(&fake_dev, fake_cmdbuf,
                                          (void *)(uintptr_t)0x2401, NULL, NULL,
                                          NULL, NULL, NULL,
                                          (void *)(uintptr_t)0x2402);
@@ -4857,7 +4859,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          struct d3d12_pipeline_gfx_info fake_info;
 
          table_info_vertex_pixel(&fake_info);
-         hr = backend->cmd_set_gfx_state(&fake_dev, fake_cmdbuf, &fake_info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&fake_dev, fake_cmdbuf, &fake_info, 0);
          CHECK(hr == S_OK && d3d12_fake_backend_draw_call(14) != NULL &&
                   d3d12_fake_backend_draw_call(14)->cmdbuf == fake_cmdbuf &&
                   d3d12_fake_backend_draw_call(14)->gfx_info == &fake_info &&
@@ -4872,7 +4874,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
       /* 开通道注入失败：回注入的 HRESULT，失败这一次也记一条。 */
       d3d12_fake_backend_fail_cmd_begin_rendering(E_FAIL);
-      hr = backend->cmd_begin_rendering(&fake_dev, fake_cmdbuf, &render);
+      hr = backend->cmd->cmd_begin_rendering(&fake_dev, fake_cmdbuf, &render);
       CHECK(hr == E_FAIL && d3d12_fake_backend_draw_call(15) != NULL,
             "fake cmd_begin_rendering honours the injected failure");
       d3d12_fake_backend_fail_cmd_begin_rendering(S_OK);
@@ -4930,13 +4932,13 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
              "(panvk) --\n");
 
       /* 设备缺席的拒绝：设备核对在前，命令缓冲与摘要还轮不到核。 */
-      hr = backend->cmd_bind_gfx_shaders(NULL, NULL, NULL, NULL, NULL, NULL,
+      hr = backend->cmd->cmd_bind_gfx_shaders(NULL, NULL, NULL, NULL, NULL, NULL,
                                          NULL, NULL, NULL);
       CHECK(hr == E_FAIL,
             "backend cmd_bind_gfx_shaders rejects a NULL device");
-      hr = backend->cmd_set_gfx_state(NULL, NULL, NULL, 0);
+      hr = backend->cmd->cmd_set_gfx_state(NULL, NULL, NULL, 0);
       CHECK(hr == E_FAIL, "backend cmd_set_gfx_state rejects a NULL device");
-      hr = backend->cmd_set_gfx_state(&table_no_logical, NULL, NULL, 0);
+      hr = backend->cmd->cmd_set_gfx_state(&table_no_logical, NULL, NULL, 0);
       CHECK(hr == E_FAIL,
             "backend cmd_set_gfx_state rejects a device without a logical "
             "device");
@@ -4946,13 +4948,13 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
       table_dev.logical_device = ldev;
       table_info_vertex_pixel(&info);
       info.render_target_formats[0] = (DXGI_FORMAT)0xffffffffu;
-      hr = backend->cmd_set_gfx_state(&table_dev, NULL, &info, 0);
+      hr = backend->cmd->cmd_set_gfx_state(&table_dev, NULL, &info, 0);
       CHECK(hr == E_INVALIDARG,
             "backend cmd_set_gfx_state rejects an out-of-table render target "
             "format with E_INVALIDARG");
       table_info_internal(&info);
       info.dsv_format = (DXGI_FORMAT)0xffffffffu;
-      hr = backend->cmd_set_gfx_state(&table_dev, NULL, &info, 0);
+      hr = backend->cmd->cmd_set_gfx_state(&table_dev, NULL, &info, 0);
       CHECK(hr == E_INVALIDARG,
             "backend cmd_set_gfx_state rejects an out-of-table DSV format "
             "with E_INVALIDARG");
@@ -5111,19 +5113,19 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
       }
 
       /* 两组参数各交一次：绑两段与设状态经真后端表，读回核对。 */
-      hr = backend->cmd_pool_create(&table_dev, &table_pool);
+      hr = backend->cmd->cmd_pool_create(&table_dev, &table_pool);
       CHECK(hr == S_OK && table_pool != NULL,
             "backend cmd_pool_create built a pool for the pipeline state "
             "cases");
       if (hr == S_OK && table_pool != NULL) {
-         hr = backend->cmdbuf_acquire(&table_dev, table_pool, NULL,
+         hr = backend->cmd->cmdbuf_acquire(&table_dev, table_pool, NULL,
                                       &table_cmdbuf);
          CHECK(hr == S_OK && table_cmdbuf != NULL,
                "backend cmdbuf_acquire handed out a command buffer for the "
                "pipeline state cases");
       }
       if (table_cmdbuf != NULL) {
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, NULL, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, NULL, 0);
          CHECK(hr == E_FAIL,
                "backend cmd_set_gfx_state rejects a NULL pipeline state info");
 
@@ -5131,12 +5133,12 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
           * 与正面取 D3D12 缺省（背面剔除、实心、顺时针）；深度格式 UNKNOWN
           * 使运行时把静态深度测试按关。 */
          table_info_internal(&info);
-         hr = backend->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_point,
+         hr = backend->cmd->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_point,
                                             NULL, NULL, NULL, NULL, NULL,
                                             NULL);
          CHECK(hr == S_OK,
                "the vertex-only shaders bound via the backend table");
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the internal-pipeline info set via the backend table");
          memset(&got, 0, sizeof(got));
@@ -5157,12 +5159,12 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
          /* 第二组：顶点加像素——三角形、一个 R8G8B8A8_UNORM、两个属性。 */
          table_info_vertex_pixel(&info);
-         hr = backend->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_tri,
+         hr = backend->cmd->cmd_bind_gfx_shaders(&table_dev, table_cmdbuf, vs_tri,
                                             NULL, NULL, NULL, NULL, NULL,
                                             ps_tri);
          CHECK(hr == S_OK,
                "the vertex and fragment shaders bound via the backend table");
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the vertex-and-fragment info set via the backend table");
          memset(&got, 0, sizeof(got));
@@ -5188,7 +5190,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
           * 时渲染信息带深度附件格式，读回的静态深度测试是开。 */
          table_info_vertex_pixel(&info);
          info.dsv_format = DXGI_FORMAT_D32_FLOAT;
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the board draw_depth info (DSV format 40) set via the "
                "backend table");
@@ -5207,7 +5209,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          info.depth_stencil.stencil_test_enable = true;
          info.depth_stencil.front.pass_op = D3D12_VK_STENCIL_OP_REPLACE;
          info.depth_stencil.back.pass_op = D3D12_VK_STENCIL_OP_REPLACE;
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the stencil-test info (DSV format 45) set via the backend "
                "table");
@@ -5226,13 +5228,13 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
          table_info_vertex_pixel(&info);
          info.has_pixel = false;
          info.raster.rasterizer_discard_enable = true;
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the stream output info without rasterization (discard) set via "
                "the backend table");
          table_info_vertex_pixel(&info);
          info.raster.rasterization_stream = 1;
-         hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
+         hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info, 0);
          CHECK(hr == S_OK,
                "the stream output info with rasterization stream 1 set via the "
                "backend table");
@@ -5299,7 +5301,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                                 raster_cases[c].forced > 1;
                info.rasterization_samples =
                   raster_cases[c].rasterization_samples;
-               hr = backend->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info,
+               hr = backend->cmd->cmd_set_gfx_state(&table_dev, table_cmdbuf, &info,
                                                0);
                CHECK(hr == S_OK, raster_cases[c].what);
                memset(&got, 0, sizeof(got));
@@ -5314,13 +5316,13 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
             }
          }
 
-         hr = backend->cmdbuf_end(&table_dev, table_cmdbuf);
+         hr = backend->cmd->cmdbuf_end(&table_dev, table_cmdbuf);
          CHECK(hr == S_OK,
                "backend cmdbuf_end ended the recording after the pipeline "
                "state cases");
       }
       if (table_pool != NULL)
-         backend->cmd_pool_destroy(&table_dev, table_pool);
+         backend->cmd->cmd_pool_destroy(&table_dev, table_pool);
    }
 
    /* 场景 11：纹理拷贝三项经真的后端表（D12-DRAW-TCOPY 的转接）。前端结构
@@ -5366,16 +5368,16 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
       printf("  -- D12-DRAW-TCOPY backend table (panvk) --\n");
 
-      hr = backend->cmd_copy_image_to_buffer(NULL, NULL, NULL, NULL, 1,
+      hr = backend->cmd->cmd_copy_image_to_buffer(NULL, NULL, NULL, NULL, 1,
                                              &table_region);
       CHECK(hr == E_FAIL,
             "backend cmd_copy_image_to_buffer rejects a NULL device");
-      hr = backend->cmd_copy_buffer_to_image(&table_no_logical, NULL, NULL,
+      hr = backend->cmd->cmd_copy_buffer_to_image(&table_no_logical, NULL, NULL,
                                              NULL, 1, &table_region);
       CHECK(hr == E_FAIL,
             "backend cmd_copy_buffer_to_image rejects a device without a "
             "logical device");
-      hr = backend->cmd_copy_image(&table_no_logical, NULL, NULL, NULL, 1,
+      hr = backend->cmd->cmd_copy_image(&table_no_logical, NULL, NULL, NULL, 1,
                                    &table_image_copy);
       CHECK(hr == E_FAIL,
             "backend cmd_copy_image rejects a device without a logical device");
@@ -5389,52 +5391,52 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
       }
 
       table_dev.logical_device = ldev;
-      hr = backend->cmd_pool_create(&table_dev, &table_pool);
+      hr = backend->cmd->cmd_pool_create(&table_dev, &table_pool);
       CHECK(hr == S_OK && table_pool != NULL,
             "backend cmd_pool_create built a pool for the texture copy cases");
       if (hr == S_OK && table_pool != NULL) {
-         hr = backend->cmdbuf_acquire(&table_dev, table_pool, NULL,
+         hr = backend->cmd->cmdbuf_acquire(&table_dev, table_pool, NULL,
                                       &table_cmdbuf);
          CHECK(hr == S_OK && table_cmdbuf != NULL,
                "backend cmdbuf_acquire handed out a command buffer for the "
                "texture copy cases");
       }
       if (table_cmdbuf != NULL) {
-         hr = backend->cmd_copy_image_to_buffer(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_copy_image_to_buffer(&table_dev, table_cmdbuf,
                                                 (void *)color.image,
                                                 (void *)draw_vb, 1,
                                                 &table_region);
          CHECK(hr == S_OK,
                "backend cmd_copy_image_to_buffer recorded the copy");
-         hr = backend->cmd_copy_buffer_to_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_copy_buffer_to_image(&table_dev, table_cmdbuf,
                                                 (void *)draw_vb,
                                                 (void *)color.image, 1,
                                                 &table_region);
          CHECK(hr == S_OK,
                "backend cmd_copy_buffer_to_image recorded the copy");
-         hr = backend->cmd_copy_image(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_copy_image(&table_dev, table_cmdbuf,
                                       (void *)color.image, (void *)copy_dst, 1,
                                       &table_image_copy);
          CHECK(hr == S_OK, "backend cmd_copy_image recorded the copy");
-         hr = backend->cmd_copy_image_to_buffer(
+         hr = backend->cmd->cmd_copy_image_to_buffer(
             &table_dev, table_cmdbuf, (void *)twelve, (void *)draw_vb,
             ARRAY_SIZE(table_rows), table_rows);
          CHECK(hr == S_OK,
                "backend cmd_copy_image_to_buffer recorded four one-row "
                "segments without merging them");
-         hr = backend->cmd_copy_image_to_buffer(&table_dev, table_cmdbuf,
+         hr = backend->cmd->cmd_copy_image_to_buffer(&table_dev, table_cmdbuf,
                                                 (void *)color.image,
                                                 (void *)draw_vb, 0, NULL);
          CHECK(hr == E_FAIL,
                "backend cmd_copy_image_to_buffer rejects a zero region count");
 
-         hr = backend->cmdbuf_end(&table_dev, table_cmdbuf);
+         hr = backend->cmd->cmdbuf_end(&table_dev, table_cmdbuf);
          CHECK(hr == S_OK,
                "backend cmdbuf_end ended the recording after the texture copy "
                "cases");
       }
       if (table_pool != NULL)
-         backend->cmd_pool_destroy(&table_dev, table_pool);
+         backend->cmd->cmd_pool_destroy(&table_dev, table_pool);
    }
 
    /* 场景 12：纹理拷贝三项经假后端核对参数、次序与失败注入。假后端不读设备，
@@ -5486,7 +5488,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
       printf("  -- D12-DRAW-TCOPY backend table (fake) --\n");
       d3d12_fake_backend_reset();
 
-      hr = backend->cmd_copy_image_to_buffer(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_copy_image_to_buffer(&fake_dev, fake_cmdbuf,
                                              fake_image, fake_buffer, 2,
                                              fake_regions);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(0) != NULL &&
@@ -5526,7 +5528,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                d3d12_fake_backend_draw_call(0)->copy_regions[1].extent[1] == 1,
             "fake cmd_copy_image_to_buffer received the regions unchanged");
 
-      hr = backend->cmd_copy_buffer_to_image(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_copy_buffer_to_image(&fake_dev, fake_cmdbuf,
                                              fake_buffer, fake_dst_image, 1,
                                              fake_regions);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(1) != NULL &&
@@ -5542,7 +5544,7 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
                   64,
             "fake cmd_copy_buffer_to_image received the region unchanged");
 
-      hr = backend->cmd_copy_image(&fake_dev, fake_cmdbuf, fake_image,
+      hr = backend->cmd->cmd_copy_image(&fake_dev, fake_cmdbuf, fake_image,
                                    fake_dst_image, 1, &fake_image_copy);
       CHECK(hr == S_OK && d3d12_fake_backend_draw_call(2) != NULL &&
                strcmp(d3d12_fake_backend_draw_call(2)->name,
@@ -5575,19 +5577,19 @@ d3d12_draw_panvk_cases(struct panvk_device *ldev)
 
       /* 失败注入：三项各返回注入的 HRESULT，仍各记一条。 */
       d3d12_fake_backend_fail_cmd_copy_image_to_buffer(E_FAIL);
-      hr = backend->cmd_copy_image_to_buffer(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_copy_image_to_buffer(&fake_dev, fake_cmdbuf,
                                              fake_image, fake_buffer, 1,
                                              fake_regions);
       CHECK(hr == E_FAIL,
             "fake cmd_copy_image_to_buffer returns the injected failure");
       d3d12_fake_backend_fail_cmd_copy_buffer_to_image(E_OUTOFMEMORY);
-      hr = backend->cmd_copy_buffer_to_image(&fake_dev, fake_cmdbuf,
+      hr = backend->cmd->cmd_copy_buffer_to_image(&fake_dev, fake_cmdbuf,
                                              fake_buffer, fake_dst_image, 1,
                                              fake_regions);
       CHECK(hr == E_OUTOFMEMORY,
             "fake cmd_copy_buffer_to_image returns the injected failure");
       d3d12_fake_backend_fail_cmd_copy_image(E_FAIL);
-      hr = backend->cmd_copy_image(&fake_dev, fake_cmdbuf, fake_image,
+      hr = backend->cmd->cmd_copy_image(&fake_dev, fake_cmdbuf, fake_image,
                                    fake_dst_image, 1, &fake_image_copy);
       CHECK(hr == E_FAIL,
             "fake cmd_copy_image returns the injected failure");

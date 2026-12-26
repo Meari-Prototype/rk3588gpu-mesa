@@ -42,6 +42,7 @@
 #include "d3d12_arch.h"
 #include "d3d12_asd_ddi.h"
 #include "d3d12_background.h"
+#include "d3d12_draw_types.h"
 #include "d3d12_gfx_caps.h"
 #include "d3d12_marker.h"
 #include "d3d12_rt_rules.h"
@@ -116,6 +117,19 @@ struct d3d12_queue;
 /* 一段 GPU 地址范围 [start, end)，定义在 d3d12_resource_rules.h：设备对象里
  * 合并后的预留范围存它的指针，本头只在前置声明它。 */
 struct d3d12_resource_va_range;
+
+/* 前端库只经表调用的五项（shader 子表末尾的着色器序列化两项，主表末尾的取内核
+ * 设备、取四套绑定布局、顶点输入翻译三项）的形参类型，本头只前置声明，不加包含：
+ * - struct blob：util/blob.h 的序列化缓冲（shader_serialize 往里追加字节）；
+ * - struct d3d12_vk_vertex_input 与 struct d3d12_gfx_shader_key：
+ *   d3d12_vertex_input_vk.h 与 d3d12_gfx_shader_key.h（vertex_input_translate 的
+ *   输出与顶点变体键）；
+ * - struct panvk_d3d12_binding_layouts：panvk_d3d12.h 的四套布局句柄
+ *   （binding_layouts_get 按不透明结构写，前端不包含 PanVK 的头）。 */
+struct blob;
+struct d3d12_vk_vertex_input;
+struct d3d12_gfx_shader_key;
+struct panvk_d3d12_binding_layouts;
 
 /* 内部设备的 GPU 参数：建成之后写一行日志用。GPU 号与变体号取自 kmod 设备的
  * GPU_INFO，核心掩码是物理设备报出的计算核心掩码，L2 切片数取自内存特性，地址
@@ -265,281 +279,8 @@ struct d3d12_format_features {
    uint32_t sample_counts;
 };
 
-/* 一份纹理视图描述的字节数，与 PanVK 一侧的 PANVK_D3D12_IMAGE_VIEW_DESC_BYTES
- * 相等：Valhall 的纹理描述，32 字节。两个头都不引 genxml 的类型，取值相等由
- * d3d12_texture_panvk.c 的编译期断言核对。 */
-#define D3D12_IMAGE_VIEW_DESC_BYTES 32
-
-/* 视图维度、aspect 位与分量映射的取值。本头不引 Vulkan 头，这里按整数给出，
- * 取值与 VkImageViewType、VkImageAspectFlags、VkComponentSwizzle 相等
- * （d3d12_texture_panvk.c 用编译期断言核对）。分量映射的次序是 R、G、B、A：
- * D3D12 的映射值 0～3 分别对应源分量 0～3，前端换算时换成下面的 R～A，强制 0
- * 与强制 1 换成 SWIZZLE_ZERO 与 SWIZZLE_ONE。 */
-#define D3D12_IMAGE_VIEW_TYPE_1D 0u
-#define D3D12_IMAGE_VIEW_TYPE_2D 1u
-#define D3D12_IMAGE_VIEW_TYPE_3D 2u
-#define D3D12_IMAGE_VIEW_TYPE_CUBE 3u
-#define D3D12_IMAGE_VIEW_TYPE_1D_ARRAY 4u
-#define D3D12_IMAGE_VIEW_TYPE_2D_ARRAY 5u
-#define D3D12_IMAGE_VIEW_TYPE_CUBE_ARRAY 6u
-
-#define D3D12_IMAGE_ASPECT_COLOR 0x1u
-#define D3D12_IMAGE_ASPECT_DEPTH 0x2u
-#define D3D12_IMAGE_ASPECT_STENCIL 0x4u
-
-#define D3D12_IMAGE_VIEW_SWIZZLE_IDENTITY 0u
-#define D3D12_IMAGE_VIEW_SWIZZLE_ZERO 1u
-#define D3D12_IMAGE_VIEW_SWIZZLE_ONE 2u
-#define D3D12_IMAGE_VIEW_SWIZZLE_R 3u
-#define D3D12_IMAGE_VIEW_SWIZZLE_G 4u
-#define D3D12_IMAGE_VIEW_SWIZZLE_B 5u
-#define D3D12_IMAGE_VIEW_SWIZZLE_A 6u
-
-/* 一次视图建立的参数，与 PanVK 一侧的 struct panvk_d3d12_image_view_params
- * 同口径（模块文档 rk3588gpu-win/docs/d3d12/textures/texture-views/）：图像句柄、视图格式、
- * 视图维度、aspect 位、mip 与层的范围、分量映射、视图用途、三维存储视图的 z 片
- * 范围与最小 LOD。
- *
- * image 是纹理对象建出的图像（PanVK 的 VkImage），按不透明指针传递；format 是
- * pipe 格式的数值（前端不引格式表）；type、aspects 与 components 取上面三组
- * 常量。level_count 与 layer_count 是明确的个数，不支持"取剩余"的写法；三维
- * 视图的层范围恒为 0 与 1，二维数组视图看三维图像时层是 z 片。
- *
- * usage 是视图的用途，取值同 VkImageUsageFlags（d3d12_layout_rules.h 的
- * D3D12_IMAGE_USAGE_*）：SRV 为采样，UAV 为存储，RTV 为颜色附件，DSV 为深度
- * 模板附件；PanVK 只在带存储用途的视图上写存储描述。z_slice_offset 与
- * z_slice_count 只对三维 UAV 非零：存储描述从第 z_slice_offset 片起，深度为
- * z_slice_count；其余视图两项为 0。min_lod 是 SRV 的最小 LOD，按图像的 mip
- * 号计（绝对值，不减视图的第一级），0 表示不钳制；取值不超过视图的最后一级。
- * 参数只在本项调用期间读取，调用方不得把它存进纹理对象。 */
-struct d3d12_image_view_params {
-   void *image;
-   uint32_t format;
-   uint32_t type;
-   uint32_t aspects;
-   uint32_t base_mip_level;
-   uint32_t level_count;
-   uint32_t base_array_layer;
-   uint32_t layer_count;
-   uint32_t components[4];
-   uint32_t usage;
-   uint32_t z_slice_offset;
-   uint32_t z_slice_count;
-   float min_lod;
-};
-
-/* 一次视图建立交出的两份硬件描述，与 PanVK 一侧的
- * struct panvk_d3d12_image_view_descs 同口径：texture 是采样视图（SRV）用的
- * 纹理描述，storage 是存储视图（UAV）用的存储描述。字节就是 PanVK 为这个视图
- * 写下的，本模块不重算、不改写；视图用途不带存储时 storage 为全 0。描述里的数据地址指向视图自己的描述表，视图在描述被使用期间必须存活。 */
-struct d3d12_image_view_descs {
-   uint8_t texture[D3D12_IMAGE_VIEW_DESC_BYTES];
-   uint8_t storage[D3D12_IMAGE_VIEW_DESC_BYTES];
-};
-
-/* 渲染通道附件的加载方式（后端表"绘制"一节用）。本头不引 Vulkan 头，取值与
- * VkAttachmentLoadOp 相等（d3d12_draw_panvk.c 用编译期断言核对）。存储方式不经
- * 参数交：D3D12 前端推断的通道存储一律 STORE（清除与丢弃并入为 CLEAR 的加载，
- * 存储不变），换算在 d3d12_draw_panvk.c 写定。 */
-#define D3D12_DRAW_LOAD_OP_LOAD 0u
-#define D3D12_DRAW_LOAD_OP_CLEAR 1u
-#define D3D12_DRAW_LOAD_OP_DONT_CARE 2u
-#define D3D12_DRAW_LOAD_OP_NONE 1000400000u
-
-/* 索引缓冲的索引大小。D3D12 的索引缓冲只有 16 位与 32 位两种
- * （IASetIndexBuffer 的格式只收 R16_UINT 与 R32_UINT）。取值与 VkIndexType 的
- * VK_INDEX_TYPE_UINT16、VK_INDEX_TYPE_UINT32 相等（同上核对）。 */
-#define D3D12_DRAW_INDEX_TYPE_UINT16 0u
-#define D3D12_DRAW_INDEX_TYPE_UINT32 1u
-
-/* 解析方式（后端表"绘制"一节的 cmd_resolve_image 用）。取值与 Vulkan 的
- * VkResolveModeFlagBits 相等（d3d12_draw_panvk.c 用编译期断言核对）；NONE 只用于
- * 模板一面"不解析"。 */
-#define D3D12_DRAW_RESOLVE_MODE_NONE 0x0u
-#define D3D12_DRAW_RESOLVE_MODE_SAMPLE_ZERO 0x1u
-#define D3D12_DRAW_RESOLVE_MODE_AVERAGE 0x2u
-#define D3D12_DRAW_RESOLVE_MODE_MIN 0x4u
-#define D3D12_DRAW_RESOLVE_MODE_MAX 0x8u
-/* 解析的转换位：两端按线性格式解析（D3D12 的 Format 不是 sRGB 而资源是 sRGB
- * 时用）。取值与 VK_RESOLVE_IMAGE_SKIP_TRANSFER_FUNCTION_BIT_KHR 相等。 */
-#define D3D12_DRAW_RESOLVE_SKIP_TRANSFER_FUNCTION 0x1u
-
-/* 整张清除的图像布局（后端表"绘制"一节的 cmd_clear_color_image 用）。D3D12 与
- * PanVK 都不按布局做转换，本节图像布局只有这一种，与拷贝三项相同；取值与
- * VkImageLayout 的 VK_IMAGE_LAYOUT_GENERAL 相等（换算处用编译期断言核对）。 */
-#define D3D12_DRAW_IMAGE_LAYOUT_GENERAL 1u
-
-/* 后端表"绘制"一节的前端结构，由调用方（渲染通道推断与命令列表的绘制一侧，
- * 模块文档 rk3588gpu-win/docs/d3d12/render-targets/pass-inference/ 与 rk3588gpu-win/docs/d3d12/draw/draws/）
- * 填好交下来；d3d12_draw_panvk.c 把它们换成 PanVK 一侧收的 Vulkan 结构。 */
-
-/* 一个颜色附件：视图（纹理一节建出的视图，按不透明指针传递）、加载方式与
- * 清除值。空槽的视图为空（推断把空槽也占一个附件位），加载方式照交。 */
-struct d3d12_draw_color_attachment {
-   void *view;
-   uint32_t load_op;     /* D3D12_DRAW_LOAD_OP_* */
-   float clear_value[4]; /* load_op 为 CLEAR 时的清除颜色，其余取值忽略 */
-};
-
-/* 深度或模板一面：挂不挂、只读标志、加载方式与清除值。按深度模板格式的平面
- * 挂（格式没有的面不挂）；只读标志是 DSV 的只读标志，换算按它取只读布局，
- * 绘制路径按它压写入。深度一面用 clear_depth，模板一面用 clear_stencil。 */
-struct d3d12_draw_ds_face {
-   bool attach;
-   bool read_only;
-   uint32_t load_op;       /* D3D12_DRAW_LOAD_OP_* */
-   float clear_depth;      /* 深度一面：清除值 */
-   uint32_t clear_stencil; /* 模板一面：清除值 */
-};
-
-/* 一次开通道的渲染参数。颜色附件按 D3D12 的渲染目标槽位排列（个数为交下来的
- * 槽位数，不超过 8）；深度模板视图为空时不挂两面。渲染区域与层数由调用方按
- * 推断的规则取好（全部附件该 mip 尺寸的最小值；没有附件时取设备的帧缓冲
- * 上限；层数取附件层数的最小值）。 */
-struct d3d12_draw_render_params {
-   struct d3d12_draw_color_attachment color[8];
-   uint32_t color_count;
-   void *depth_stencil_view;
-   struct d3d12_draw_ds_face depth;
-   struct d3d12_draw_ds_face stencil;
-   uint32_t area_x;     /* 渲染区域：起点与宽高（像素） */
-   uint32_t area_y;
-   uint32_t area_width;
-   uint32_t area_height;
-   uint32_t layer_count;
-   /* 视图实例化的视图掩码：非 0 时经 VkRenderingInfo.viewMask 交给渲染通道，图层
-    * 号就是视图号，层数由掩码的位数决定（Vulkan 的
-    * VUID-VkRenderingInfo-viewMask-06128）；0 表示单视图，层数照 layer_count。 */
-   uint32_t view_mask;
-};
-
-/* 建图形管线状态与图形编译用的视图实例化参数（模块文档
- * rk3588gpu-win/docs/d3d12/cmd-12x/view-instancing/）。前端按 D3D12 的视图实例化描述算出这四项，
- * 后端一侧换成 Vulkan 的渲染通道视图掩码与两个特化常量：
- *   - view_mask 是各视图 RenderTargetArrayIndex 的层位之或，0 表示这条管线不做
- *     视图实例化；
- *   - view_index_to_view_id 是视图号表：第 i 个视图的层号写在 2 × i 起的两位；
- *   - view_id_to_viewport 是视口表：第 i 个视图的视口号写在 8 × i 起的八位，没有
- *     视口表时为 0；
- *   - viewport_output 为真表示要写视口号（着色器由 SV_ViewportArrayIndex 定视口），
- *     视口表非 0 才有意义；
- *   - layer 是逐视图展开的一份要写的层号：view_mask 为 0（单视图编译），最后一个
- *     光栅化前的阶段把 Layer 写成它，0 表示不写；多视图路径恒为 0。
- * 两张表走翻译库的特化常量，编号见下面两个宏；结构非空时两个特化常量照设（逐视图
- * 展开的 view_mask 为 0 也设）。 */
-#define D3D12_VINST_SPEC_ID_VIEW_INDEX_TO_VIEW_ID 1u
-#define D3D12_VINST_SPEC_ID_VIEW_ID_TO_VIEWPORT 2u
-
-struct d3d12_gfx_view_instancing {
-   uint32_t view_mask;
-   uint32_t view_index_to_view_id;
-   uint32_t view_id_to_viewport;
-   bool viewport_output;
-   uint32_t layer;
-};
-
-/* 一个要清的附件：aspect 位（D3D12_IMAGE_ASPECT_*）、颜色附件下标与清除值。
- * 深度与模板的清除值按 aspect 位取；aspect 只有色时取 color_attachment 一项。 */
-struct d3d12_draw_clear_attachment {
-   uint32_t aspects;
-   uint32_t color_attachment;
-   float color[4];
-   float depth;
-   uint32_t stencil;
-};
-
-/* 一个清除矩形：像素坐标、宽高与层数（通道内按矩形清附件用）。 */
-struct d3d12_draw_clear_rect {
-   uint32_t x;
-   uint32_t y;
-   uint32_t width;
-   uint32_t height;
-   uint32_t base_layer;
-   uint32_t layer_count;
-};
-
-/* 整张清除的一个子资源范围：aspect 位（D3D12_IMAGE_ASPECT_*，颜色图像只有
- * 颜色一位）、mip 与数组层的起点与个数。字段对应 Vulkan 的
- * VkImageSubresourceRange；三维纹理的清理由调用方按视图的 W 切片换成整层。 */
-struct d3d12_draw_image_range {
-   uint32_t aspects;
-   uint32_t mip_level;
-   uint32_t level_count;
-   uint32_t base_array_layer;
-   uint32_t layer_count;
-};
-
-/* 一个视口：D3D12 前端换算好的六个浮点。RSSetViewports 的矩形按 Y 翻转
- * （y 取 TopLeftY 加 Height、高度取负），深度范围钳到 [0, 1] 都在前端完成，
- * 这里原样交。 */
-struct d3d12_draw_viewport {
-   float x;
-   float y;
-   float width;
-   float height;
-   float min_depth;
-   float max_depth;
-};
-
-/* 一个裁剪框：RSSetScissorRects 的 RECT 换成的偏移与宽高（右小于左或下小于
- * 上时宽高为 0，换算在前端）。 */
-struct d3d12_draw_scissor {
-   uint32_t x;
-   uint32_t y;
-   uint32_t width;
-   uint32_t height;
-};
-
-/* 缓冲与图像之间的一次拷贝区域（后端表"绘制"一节用）。字段对应 Vulkan 的
- * VkBufferImageCopy2：缓冲偏移、行距与图像高度、图像一侧的子资源、偏移与
- * 尺寸。行距按纹素计、图像高度按行计，0 表示按图像的宽高紧凑排布；缓冲不在
- * 这个结构里，一次调用只有一个缓冲。 */
-struct d3d12_draw_image_copy_region {
-   uint64_t buffer_offset;
-   uint32_t buffer_row_length;
-   uint32_t buffer_image_height;
-   uint32_t aspects;          /* D3D12_IMAGE_ASPECT_*，只有一位 */
-   uint32_t mip_level;
-   uint32_t base_array_layer;
-   uint32_t layer_count;
-   int32_t image_offset[3];   /* x、y、z */
-   uint32_t image_extent[3];  /* 宽、高、深 */
-};
-
-/* 图像之间的一次拷贝区域：两端的子资源与偏移，加共用的尺寸。 */
-struct d3d12_draw_image_copy {
-   uint32_t src_aspects;      /* D3D12_IMAGE_ASPECT_*，只有一位 */
-   uint32_t src_mip_level;
-   uint32_t src_base_array_layer;
-   uint32_t src_layer_count;
-   int32_t src_offset[3];
-   uint32_t dst_aspects;
-   uint32_t dst_mip_level;
-   uint32_t dst_base_array_layer;
-   uint32_t dst_layer_count;
-   int32_t dst_offset[3];
-   uint32_t extent[3];
-};
-
-/* 一次解析：两端的子资源与偏移、共用的尺寸，加方式与转换位。mode 用于颜色
- * 与深度一面，stencil_mode 用于模板一面（D3D12_DRAW_RESOLVE_MODE_*）；flags 取
- * D3D12_DRAW_RESOLVE_SKIP_TRANSFER_FUNCTION 或 0。 */
-struct d3d12_draw_image_resolve {
-   uint32_t src_aspects;      /* D3D12_IMAGE_ASPECT_*，只有一位 */
-   uint32_t src_mip_level;
-   uint32_t src_base_array_layer;
-   uint32_t src_layer_count;
-   int32_t src_offset[3];
-   uint32_t dst_aspects;      /* 与 src_aspects 相同 */
-   uint32_t dst_mip_level;
-   uint32_t dst_base_array_layer;
-   uint32_t dst_layer_count;
-   int32_t dst_offset[3];
-   uint32_t extent[3];
-   uint32_t mode;
-   uint32_t stencil_mode;
-   uint32_t flags;
-};
+/* 图像视图与绘制交接用的 POD 与常量（视图描述字节数、视图参数、aspect、加载方式、
+ * 解析方式、渲染参数、视图实例化、清除、视口、裁剪框、拷贝与解析）在 d3d12_draw_types.h。 */
 
 /* 图像之间的一次 blit 区域（后端表"呈现"一节用）。字段对应 Vulkan 的
  * VkImageBlit2：两端的子资源层与各自的矩形。矩形用两个角点表示，rect[0] 是
@@ -738,6 +479,10 @@ struct d3d12_so_plan;
  * gfx_shader_destroy 按 PanVK 建出各段的
  * 次序收回，任务、网格、外壳、域、几何与片元段可以为空。两项同样在建设备之后、
  * 拆逻辑设备之前调用。实现是 d3d12_shader_panvk.c。
+ *
+ * 表的定义见 d3d12_device_backend.h（主表，本头的分节头，在本头后面包含）；按域拆出
+ * 的五个子表（cmd、shader、rt、sparse、present）各在 d3d12_<域>_backend.h，主表里
+ * 五个子表指针前的说明写各收哪些项。
  */
 
 /* 稀疏一节（模块文档 rk3588gpu-win/docs/d3d12/tiled/reserved/ 与
@@ -1010,1007 +755,75 @@ struct d3d12_rt_trace_rays {
    uint32_t depth;
 };
 
-/* PanVK 一侧的每图元像素输入结构（panvk_d3d12.h）：后端表的图形编译只按指针
- * 使用它，本头不引 PanVK 的头。 */
-struct panvk_d3d12_gfx_primitive_input;
-
-struct d3d12_device_backend {
-   HRESULT (*kmod_device_create)(struct d3d12_device *dev);
-   void (*kmod_device_destroy)(struct d3d12_device *dev);
-   HRESULT (*instance_create)(struct d3d12_device *dev);
-   void (*instance_destroy)(struct d3d12_device *dev);
-   HRESULT (*physical_device_create)(struct d3d12_device *dev);
-   void (*physical_device_destroy)(struct d3d12_device *dev);
-   HRESULT (*logical_device_create)(struct d3d12_device *dev);
-   void (*logical_device_destroy)(struct d3d12_device *dev);
-   /* 设备级全零顶点缓冲：只从逻辑设备的地址分配器取一块 64 字节的缓冲，不碰别的
-    * 对象。步表把它排在预留地址范围之后（见 d3d12_device.c 的 steps[]），因此它
-    * 取到的地址不会落进运行时要求留空的窗口；建不成时建设备失败。
-    *
-    * 它的逆操作没有单独一项：零顶点缓冲归逻辑设备所有，
-    * logical_device_destroy 按 present kit → 零顶点缓冲 → 逻辑设备的次序一并拆
-    * 掉，即"逻辑设备、零顶点缓冲"两步的逆序仍是"零顶点缓冲、逻辑设备"。 */
-   HRESULT (*zero_vertex_buffer_create)(struct d3d12_device *dev);
-   bool (*address_reserve)(struct d3d12_device *dev, uint64_t address,
-                           uint64_t size);
-   bool (*address_range)(struct d3d12_device *dev, uint64_t *out_start,
-                         uint64_t *out_size);
-   bool (*gpu_info)(struct d3d12_device *dev,
-                    struct d3d12_device_gpu_info *info);
-   HRESULT (*memory_import)(struct d3d12_device *dev, uint32_t h_allocation,
-                            void *h_rt_resource, uint64_t size,
-                            uint64_t va_alignment, uint32_t vk_memory_properties,
-                            bool runtime_residency, void **out_memory,
-                            uint64_t *out_address, bool *out_allocation_owned);
-   void (*memory_free)(struct d3d12_device *dev, void *memory);
-   HRESULT (*memory_map)(struct d3d12_device *dev, void *memory,
-                         void **out_ptr);
-   HRESULT (*memory_unmap)(struct d3d12_device *dev, void *memory);
-   HRESULT (*buffer_create)(struct d3d12_device *dev, void *memory,
-                            uint64_t offset, uint64_t size, void **out_buffer,
-                            uint64_t *out_address);
-   void (*buffer_destroy)(struct d3d12_device *dev, void *buffer);
-   HRESULT (*memory_offer)(struct d3d12_device *dev, void *memory,
-                           bool *out_newly_offered);
-   HRESULT (*memory_reclaim)(struct d3d12_device *dev, void *memory);
-   /* 打开一项：把运行时已经打开的一块分配（别的进程、另一种 API 建的）包成
-    * VkDeviceMemory。实现是 d3d12_memory_panvk.c 的 d3d12_panvk_memory_open，
-    * 参数与返回码同 memory_import，只多一个 no_mmap（为真时不建 CPU 映射），且
-    * 不回答分配管理权：打开的分配始终不归本进程。 */
-   HRESULT (*memory_open)(struct d3d12_device *dev, uint32_t h_allocation,
-                          uint64_t size, uint64_t va_alignment,
-                          uint32_t vk_memory_properties, bool no_mmap,
-                          void **out_memory, uint64_t *out_address);
-   /* 分配日志的属主：把内存对象背后 BO 的属主改成 owner（0 表示不再是哪个资源，
-    * 非 0 是运行时私有内存里那个对象的地址）。实现是 d3d12_memory_panvk.c 的
-    * d3d12_panvk_memory_set_log_owner；PanVK 一侧调
-    * pan_wddm_kmod_bo_set_owner，有变化时由 kmod 打事件 3 与事件 1。 */
-   void (*memory_set_log_owner)(struct d3d12_device *dev, void *memory,
-                                uint64_t owner);
-   /* 按给定地址导入：把这次核心层分配映射到 address（非 0）上，其余参数与返回
-    * 码同 memory_import。与 memory_import 的原型差异只在多出的 address（放在
-    * size 之后），因此不改 memory_import：它还有编译设备、视频与呈现暂存等调用
-    * 方，那些调用不指定地址。
-    *
-    * 实现是 d3d12_memory_panvk.c 的 d3d12_panvk_memory_import_at；PanVK 一侧按
-    * 给定地址取址（panvk_d3d12_internal_memory_import_at 的 fixed_va），取不到
-    * 时返回 VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS，前端折算成 E_INVALIDARG（其余
-    * 返回码与 memory_import 相同）。地址已被占用与跨预留范围都在这里报出。
-    *
-    * 建堆入口只在资源描述的 CreateAtVirtualAddress 非 0 时调本项。表项为空（只
-    * 编前端库的构建）时写原因返回 E_INVALIDARG，不回退到 memory_import：地址是
-    * 抓帧进程里取到的，换一个地址重建出的对象与原对象对不上。 */
-   HRESULT (*memory_import_at)(struct d3d12_device *dev, uint32_t h_allocation,
-                               void *h_rt_resource, uint64_t size,
-                               uint64_t address, uint64_t va_alignment,
-                               uint32_t vk_memory_properties,
-                               bool runtime_residency, void **out_memory,
-                               uint64_t *out_address,
-                               bool *out_allocation_owned);
-   HRESULT (*binding_layouts_create)(struct d3d12_device *dev);
-   void (*binding_layouts_destroy)(struct d3d12_device *dev);
-   HRESULT (*shader_compile)(struct d3d12_device *dev, const void *spirv,
-                             size_t spirv_size, const char *entry_point,
-                             uint32_t push_constant_size, void **out_shader,
-                             struct d3d12_device_shader_info *out_info);
-   void (*shader_destroy)(struct d3d12_device *dev, void *shader);
-   HRESULT (*gfx_shader_compile)(
-      struct d3d12_device *dev, const void *vertex_spirv,
-      size_t vertex_spirv_size, const char *vertex_entry_point,
-      const void *task_spirv, size_t task_spirv_size,
-      const char *task_entry_point, const void *mesh_spirv,
-      size_t mesh_spirv_size, const char *mesh_entry_point,
-      const void *hull_spirv, size_t hull_spirv_size,
-      const char *hull_entry_point, const void *domain_spirv,
-      size_t domain_spirv_size, const char *domain_entry_point,
-      const void *geometry_spirv, size_t geometry_spirv_size,
-      const char *geometry_entry_point, const void *fragment_spirv,
-      size_t fragment_spirv_size, const char *fragment_entry_point,
-      uint32_t push_constant_size, uint32_t topology_type,
-      uint32_t geometry_patch_vertices,
-      const uint32_t *render_target_formats, uint32_t render_target_count,
-      uint32_t sample_count, uint32_t forced_sample_count,
-      bool alpha_to_coverage_enable, bool wireframe,
-      const struct d3d12_so_plan *so,
-      const struct d3d12_gfx_view_instancing *vi,
-      bool depth_bounds, bool depth_write_enable, uint32_t depth_format,
-      const struct panvk_d3d12_gfx_primitive_input *primitive_inputs,
-      uint32_t primitive_input_count,
-      void **out_vertex_shader, void **out_task_shader,
-      void **out_mesh_shader, void **out_hull_shader,
-      void **out_domain_shader, void **out_geometry_shader,
-      void **out_fragment_shader,
-      struct d3d12_device_gfx_shader_info *out_info);
-   void (*gfx_shader_destroy)(struct d3d12_device *dev, void *vertex_shader,
-                              void *task_shader, void *mesh_shader,
-                              void *hull_shader, void *domain_shader,
-                              void *geometry_shader, void *fragment_shader);
-   /* 图形能力（d3d12_gfx_caps.h）：内部逻辑设备启用的、图形管线状态翻译与纹理
-    * 拷贝用到的特性、细分与顶点输入能力。建图形管线状态时与录纹理之间的拷贝时各调一次，
-    * 在建设备之后、拆逻辑设备之前调用。返回假表示逻辑设备不在，out 不动，调用方写原因拒绝。实现是
-    * d3d12_device_panvk.c，经 panvk_d3d12.h 的 panvk_d3d12_internal_gfx_caps。 */
-   bool (*gfx_caps)(struct d3d12_device *dev, struct d3d12_gfx_caps *out);
-   /* 着色器能力（d3d12_shader_caps.h）：内部逻辑设备启用的着色器特性与子组、
-    * 反规格化属性（模块文档 rk3588gpu-win/docs/d3d12/sm6/sm-caps/）。建设备时在六步建成之后调
-    * 一次，填成判定函数的输入并判一次，结果存进设备对象；之后翻译选项经
-    * d3d12_device_shader_caps 读同一份，不再调本项。返回假表示逻辑设备不在或
-    * 取不到能力，out 不动，调用方按 6.0 处理并写一行原因。实现是
-    * d3d12_device_panvk.c，经 panvk_d3d12.h 的
-    * panvk_d3d12_internal_shader_caps。 */
-   bool (*shader_caps)(struct d3d12_device *dev,
-                       struct d3d12_shader_caps *out);
-   /* 适配器的硬件事实（d3d12_caps_rules.h 的 struct d3d12_caps_adapter_hw）：
-    * 打开适配器时读到的 GPU 号与核掩码，pfnGetCaps 回答着色器模型用的同一份。
-    * 建设备时在 shader_caps 之后调一次，按它算出适配器回答的着色器模型，与设备上
-    * 的判定核对。返回 out->valid 是否为真；为假表示适配器没有硬件事实，调用方按
-    * 适配器回答 6.0 核对。实现是 d3d12_device_panvk.c，经 d3d12_adapter.h 的
-    * d3d12_adapter_hw 读设备上的适配器指针；单测的假后端交回可设置的取值（单测的
-    * 适配器句柄是不可解引用的标识值，不能直接读）。 */
-   bool (*adapter_hw)(struct d3d12_device *dev,
-                      struct d3d12_caps_adapter_hw *out);
-   /* 队列一节（模块文档 rk3588gpu-win/docs/d3d12/queues/command-queues/ 与
-    * rk3588gpu-win/docs/d3d12/queues/submission/ 与 rk3588gpu-win/docs/d3d12/queues/timestamps/）：建一条
-    * PanVK GPU 队列、拆一条、把一批命令缓冲交给它，读内部设备的时间戳频率
-    * 与当前计数，以及问 kmod 设备是否已被标成移除。实现是 d3d12_queue_panvk.c
-    * 里的对应函数。
-    *
-    * queue_create 在传输的按队列区段内建队列：先用这条队列的运行时命令队列
-    * 句柄调 pan_wddm_xport_d3d12_queue_begin，建完调 _end（模块文档
-    * rk3588gpu-win/docs/d3d12/backend/transport/）。priority 取 VkQueueGlobalPriorityKHR 的
-    * 取值；建成的队列按不透明指针交回。
-    *
-    * queue_destroy 拆一条队列；skip_wait 为真时不 CPU 等到最后一个提交点（设备
-    * 已移除、前端正在收尾），为假时等，上限 10 秒。queue_submit 把 cmdbufs 一次
-    * 交给队列，经 out_point 交出这次提交的信号点。init_query_pools 是本批要初始化
-    * 的时间戳查询池（query_pool_create 交出的句柄，init_query_pool_count 个，为 0
-    * 时可以为空）：后端在 cmdbufs 之前放一条队列自有的命令缓冲，对每个池整池复位
-    * 并逐下标写一次时间戳，与 cmdbufs 在同一次提交里交出（模块文档
-    * rk3588gpu-win/docs/d3d12/commands/timestamp-queries/）。初始化录制失败时整批不交，返回码
-    * 按下面的规则折算。timestamp_info 读 kmod 设备的频率与当前计数，供队列建成行
-    * 使用；取不到时返回假并写原因，前端仍然建队列，建成行的两项写 0。
-    *
-    * queue_submit 与 queue_destroy 两项的返回码按队列这一节的规则折算：内存不足
-    * 折算成 E_OUTOFMEMORY，VK_ERROR_DEVICE_LOST 折算成 DXGI_ERROR_DEVICE_REMOVED，
-    * VK_TIMEOUT 折算成 DXGI_ERROR_WAIT_TIMEOUT，其余失败折算成 E_FAIL（原因由
-    * PanVK 一侧写出）。只由这两项交回后两个码：提交失败与拆队列时最后一次提交
-    * 不再保证完成都说明设备已移除，前端据此置设备的移除标志（模块文档
-    * rk3588gpu-win/docs/d3d12/integration/device-removed/）。其余入口仍按原来的折算：queue_create
-    * 内存不足折算成 E_OUTOFMEMORY，其余失败折算成 E_FAIL；timestamp_info 返回真假
-    * （见下）。init_query_pools 的初始化录制失败由 queue_submit 一并交回，按
-    * queue_submit 的规则折算。timestamp_info 返回真假：真表示取到
-    * 频率与计数，假表示取不到。device_lost 只读 kmod 设备上的移除标志（不进内核、
-    * 不发 Escape），回答设备是否已被标成移除；不调 vk_device_set_lost。
-    *
-    * 队列建在内部逻辑设备上，而逻辑设备建时不建队列；拆队列必须早于拆逻辑
-    * 设备，PanVK 拆设备时看不到这些队列。 */
-   HRESULT (*queue_create)(struct d3d12_device *dev,
-                           void *h_rt_command_queue, uint32_t priority,
-                           void **out_queue);
-   HRESULT (*queue_destroy)(struct d3d12_device *dev, void *queue,
-                            bool skip_wait);
-   HRESULT (*queue_submit)(struct d3d12_device *dev, void *queue,
-                           void *const *init_query_pools,
-                           uint32_t init_query_pool_count,
-                           void *const *cmdbufs, uint32_t count,
-                           uint64_t *out_point);
-   bool (*timestamp_info)(struct d3d12_device *dev, uint64_t *out_frequency,
-                          uint64_t *out_counter);
-   bool (*device_lost)(struct d3d12_device *dev);
-   /* 带标记的提交（模块文档 rk3588gpu-win/docs/d3d12/integration/etw-markers/）：入参与
-    * queue_submit 相同，另带这次提交的标记数据 markers。markers 为空时与
-    * queue_submit 逐字节相同；返回码与折算规则同 queue_submit。标记数据挂在这次
-    * 提交的最后一个提交包上（PanVK 一侧的分包见提交一节的实现）。 */
-   HRESULT (*queue_submit_markers)(struct d3d12_device *dev, void *queue,
-                                   void *const *init_query_pools,
-                                   uint32_t init_query_pool_count,
-                                   void *const *cmdbufs, uint32_t count,
-                                   const struct pan_wddm_submit_markers *markers,
-                                   uint64_t *out_point);
-   /* 绑定一节（模块文档 rk3588gpu-win/docs/d3d12/binding/heap-tables/）：为着色器可见堆建
-    * 外部描述符集、拆掉、把四套绑进命令缓冲、写入推常量。实现是
-    * d3d12_bind_panvk.c。句柄按不透明指针传递：集合是 VkDescriptorSet，命令
-    * 缓冲是 VkCommandBuffer。本头不引 Vulkan 头。
-    *
-    * set_index 是 0～3。heap_set_create、cmd_bind_heap_sets 与
-    * cmd_push_root 的返回码按本表的规则折算：内存不足 E_OUTOFMEMORY，其余失败
-    * E_FAIL。失败原因由 PanVK 一侧写出。heap_set_destroy 没有返回值。
-    *
-    * stages 取 VkShaderStageFlags 的值，传计算阶段、全部图形阶段，或六个光追阶段
-    * 之或（0x3f00，光追根签名用计算根参数，集合与推常量落到光追绑定点）。
-    * cmd_bind_heap_sets 交四套，第 3 套是根签名的静态采样器集合（模块文档
-    * rk3588gpu-win/docs/d3d12/binding/samplers/），根签名没有静态采样器时为空。cmd_push_root 的 push 以双字计，字节数是 dwords 乘 4。 */
-   HRESULT (*heap_set_create)(struct d3d12_device *dev, uint32_t set_index,
-                              uint64_t gpu_address, void *cpu_address,
-                              uint32_t desc_count, void **out);
-   void (*heap_set_destroy)(struct d3d12_device *dev, void *set);
-   HRESULT (*cmd_bind_heap_sets)(struct d3d12_device *dev, void *cmdbuf,
-                                 uint32_t stages, void *const sets[4]);
-   HRESULT (*cmd_push_root)(struct d3d12_device *dev, void *cmdbuf,
-                            uint32_t stages, const uint32_t *push,
-                            uint32_t dwords);
-   /* 命令一节（模块文档 rk3588gpu-win/docs/d3d12/commands/cmdbuf-hook/）：建、复位与拆一个
-    * PanVK 命令池，从池里取用（含复用句柄）与结束一张命令缓冲，往里录一条全局
-    * 内存屏障、一次缓冲拷贝、一次缓冲更新、一次缓冲填充、一次时间戳（先复位
-    * 这一个查询再写）、一次查询结果复制（按调用方给的步长），开始与结束一次查询、
-    * 绑一个计算着色器，一次直接派发与一次间接派发、一次改状态的间接派发、一次设或
-    * 清谓词，绑四个变换反馈缓冲、开始与结束一次变换反馈，另建与拆一个查询池、在
-    * 主机上复位查询池的一段。实现是 d3d12_cmd_panvk.c 里的对应函数，
-    * 它们只做类型转换与返回码折算，随后调 panvk_d3d12_internal_cmd_pool_create
-    * 等入口（panvk_d3d12.h 的"命令"一节；绑定计算着色器的入口在
-    * panvk_d3d12_cmd_shader.c，理由见 d3d12/meson.build）。
-    *
-    * query_pool_create 收查询类型 kind（D3D12_QUERY_KIND_*）与统计位 statistics：
-    * 时间戳堆传 D3D12_QUERY_KIND_TIMESTAMP 与 0；遮挡堆传
-    * D3D12_QUERY_KIND_OCCLUSION 与 0；两类管线统计堆传
-    * D3D12_QUERY_KIND_PIPELINE_STATISTICS 与非 0 的统计位（前 11 位与 Vulkan 的
-    * 统计位一一对应）；流输出统计堆传
-    * D3D12_QUERY_KIND_TRANSFORM_FEEDBACK_STREAM 与 0。cmd_copy_query_results 的
-    * stride 是一项结果占的字节数（时间戳与遮挡 8，流输出统计 16，管线统计 88，
-    * 管线统计 1 为 112），不是 8 的倍数或小于该查询类型一项结果时后端拒绝并写原因。
-    * query_pool_reset 在主机上复位池的一段
-    * （vkResetQueryPool，要求内部逻辑设备启用 hostQueryReset）。cmd_begin_query
-    * 与 cmd_end_query 录一次查询的开始与结束：precise 置精确位（遮挡查询逐个
-    * 样本计数），reset 为真时先复位这一个槽再开始（管线统计在通道外开始，遮挡的
-    * 段在通道内开始、复位交给命令池的查询池在主机上做）。stream 是流输出统计的
-    * 流号 0～3，其余池必须为 0（不为 0 时后端写原因并拒绝）。
-    *
-    * cmd_bind_xfb_buffers、cmd_begin_xfb 与 cmd_end_xfb 是变换反馈的三项：四个槽
-    * 一次绑（没有绑定的槽传空句柄，后端换成内部设备的 16 字节空缓冲、大小 0）、
-    * 带四个计数缓冲开始与结束。句柄与偏移都按不透明指针与 64 位值传。
-    *
-    * cmd_set_predicate 设上或清掉谓词：buffer 为空即清，否则谓词是 buffer 加
-    * offset 处的 32 位值，cover_meta 为真时拷贝、填充、清除与解析经的 meta 作业
-    * 同样按谓词跳过（覆盖时图形 meta 的 DONT_CARE 提为 LOAD）。offset 按 4 字节
-    * 对齐。谓词值由调用方在设之前解析进这块缓冲，快照因此在 GPU 执行到这条命令
-    * 时取得。
-    *
-    * 池、命令缓冲、查询池、缓冲与着色器句柄按不透明指针传递；命令缓冲就是
-    * VkCommandBuffer 本身，前端只存与传，不解引用。阶段与访问掩码是 64 位值，
-    * 取值等于 VkPipelineStageFlagBits2 与 VkAccessFlagBits2 的对应位
-    * （d3d12_cmd_rules.h 的 D3D12_CMD_STAGE_* 与 D3D12_CMD_ACCESS_*，相等由
-    * d3d12_cmd_panvk.c 的编译期断言核对），按原样交。
-    *
-    * 返回码：成功 S_OK；内存不足（VK_ERROR_OUT_OF_HOST_MEMORY、
-    * VK_ERROR_OUT_OF_DEVICE_MEMORY）折算成 E_OUTOFMEMORY，其余失败折算成 E_FAIL。
-    * 失败原因由 PanVK 一侧写出，本表只回答返回码。cmd_pool_destroy 与
-    * query_pool_destroy 没有返回值。
-    * 本节各项在建设备之后、拆内部逻辑设备之前调用；dev 或 dev->logical_device 为
-    * 空时返回 E_FAIL 并写一行原因（两个销毁项此时什么也不做）。
-    *
-    * 命令池与查询池建在内部逻辑设备上：拆池、取用与结束必须早于拆内部逻辑
-    * 设备，PanVK 拆设备时看不到这些池。 */
-   HRESULT (*cmd_pool_create)(struct d3d12_device *dev, void **out_pool);
-   HRESULT (*cmd_pool_reset)(struct d3d12_device *dev, void *pool);
-   void (*cmd_pool_destroy)(struct d3d12_device *dev, void *pool);
-   HRESULT (*cmdbuf_acquire)(struct d3d12_device *dev, void *pool, void *reuse,
-                             void **out_cmdbuf);
-   HRESULT (*cmdbuf_end)(struct d3d12_device *dev, void *cmdbuf);
-   HRESULT (*cmd_barrier)(struct d3d12_device *dev, void *cmdbuf,
-                          uint64_t src_stages, uint64_t src_access,
-                          uint64_t dst_stages, uint64_t dst_access);
-   HRESULT (*cmd_copy_buffer)(struct d3d12_device *dev, void *cmdbuf,
-                              void *dst_buffer, uint64_t dst_offset,
-                              void *src_buffer, uint64_t src_offset,
-                              uint64_t size);
-   HRESULT (*cmd_update_buffer)(struct d3d12_device *dev, void *cmdbuf,
-                                void *buffer, uint64_t offset, uint64_t size,
-                                const void *data);
-   HRESULT (*cmd_fill_buffer)(struct d3d12_device *dev, void *cmdbuf,
-                              void *buffer, uint64_t offset, uint64_t size,
-                              uint32_t value);
-   HRESULT (*query_pool_create)(struct d3d12_device *dev, uint32_t kind,
-                                uint32_t count, uint32_t statistics,
-                                void **out_pool);
-   void (*query_pool_destroy)(struct d3d12_device *dev, void *pool);
-   HRESULT (*query_pool_reset)(struct d3d12_device *dev, void *pool,
-                               uint32_t first, uint32_t count);
-   HRESULT (*cmd_write_timestamp)(struct d3d12_device *dev, void *cmdbuf,
-                                  void *pool, uint32_t index);
-   HRESULT (*cmd_begin_query)(struct d3d12_device *dev, void *cmdbuf,
-                             void *pool, uint32_t index, bool precise,
-                             bool reset, uint32_t stream);
-   HRESULT (*cmd_end_query)(struct d3d12_device *dev, void *cmdbuf, void *pool,
-                            uint32_t index, uint32_t stream);
-   HRESULT (*cmd_copy_query_results)(struct d3d12_device *dev, void *cmdbuf,
-                                     void *pool, uint32_t first,
-                                     uint32_t count, void *buffer,
-                                     uint64_t offset, uint64_t stride);
-   HRESULT (*cmd_bind_compute_shader)(struct d3d12_device *dev, void *cmdbuf,
-                                      void *shader);
-   HRESULT (*cmd_dispatch)(struct d3d12_device *dev, void *cmdbuf, uint32_t x,
-                           uint32_t y, uint32_t z);
-   HRESULT (*cmd_dispatch_indirect)(struct d3d12_device *dev, void *cmdbuf,
-                                    void *buffer, uint64_t offset);
-   /* 间接执行改状态的派发一项（模块文档 rk3588gpu-win/docs/d3d12/cmd-12x/indirect-state/）：把
-    * 一次改根参数或递增常量的计算命令签名交给 PanVK 一侧"命令"一节的
-    * panvk_d3d12_internal_cmd_dispatch_indirect_state，由它在 CPU 上逐条录一次只含
-    * 一条命令的间接派发。args_buffer 与 args_offset、args_stride 是派发参数（三个
-    * 32 位组数）的来源与步长，buffer 与 offset、stride 是带状态值的那一条命令参数，
-    * 补丁表按它取状态值。desc 与它指向的补丁表只在本次调用期间读取。对齐、步长与
-    * 补丁项的取值由 PanVK 一侧核对并写原因，两个缓冲的区间由前端核对。返回码按本
-    * 节的规则折算。 */
-   HRESULT (*cmd_dispatch_indirect_state)(
-      struct d3d12_device *dev, void *cmdbuf, void *args_buffer,
-      uint64_t args_offset, uint32_t args_stride, void *buffer, uint64_t offset,
-      uint32_t stride, uint32_t max_count,
-      const struct d3d12_istat_desc *desc);
-   /* 间接执行改状态的光线追踪派发一项（模块文档
-    * rk3588gpu-win/docs/d3d12/cmd-12x/indirect-state/ 与 rk3588gpu-win/docs/d3d12/advanced/raytracing/）：把一次
-    * 改根参数或递增常量的光线追踪派发命令签名交给 PanVK 一侧的
-    * panvk_d3d12_internal_cmd_trace_rays_indirect_state，由它在 CPU 上逐条录一次只含
-    * 一条命令的间接光追派发（先按补丁表把本条命令的状态值补进刚打包的推常量块，再调
-    * vkCmdTraceRaysIndirect2KHR）。参数的形状与 cmd_dispatch_indirect_state 相同：
-    * args_buffer 与 args_offset、args_stride 是每条命令的动作参数（一份
-    * D3D12_DISPATCH_RAYS_DESC，104 字节）的来源与步长，有计数缓冲时是命令池里改写过的
-    * 临时缓冲；buffer 与 offset、stride 是带状态值的那一条命令参数（总是参数缓冲、
-    * 命令起点、签名步长）；max_count 是条数上限。补丁表按列表当前的计算根签名换算
-    * （D3D12 的光追用计算根签名），落到光追绑定点在用的同一份推常量块上。desc 与它
-    * 指向的补丁表只在本次调用期间读取。对齐、步长与补丁项的取值由 PanVK 一侧核对并写
-    * 原因，两个缓冲的区间由前端核对。返回码按本节的规则折算。 */
-   HRESULT (*cmd_trace_rays_indirect_state)(
-      struct d3d12_device *dev, void *cmdbuf, void *args_buffer,
-      uint64_t args_offset, uint32_t args_stride, void *buffer, uint64_t offset,
-      uint32_t stride, uint32_t max_count,
-      const struct d3d12_istat_desc *desc);
-   HRESULT (*cmd_set_predicate)(struct d3d12_device *dev, void *cmdbuf,
-                                void *buffer, uint64_t offset,
-                                bool cover_meta);
-   /* 图形管线状态的强制采样数（d3d12_fsc_rules.h 的计划）：绘制之前把这一次绘制
-    * 用的取值记进命令缓冲，PanVK 按它写帧缓冲描述符的 force_samples、采样位置表、
-    * 绘制描述符的 multisample_enable 与 sample_mask。count 只收 0、1、4、8、16；
-    * 一个渲染通道只有一个取值，取值变化要结束通道并重开（由前端负责，见
-    * d3d12_cmd_pass.c）。实现在 d3d12_device_panvk.c 里直接调 PanVK 一侧的
-    * panvk_d3d12_internal_cmd_set_forced_sample_count；单测的假后端记下最后一次
-    * 的取值。 */
-   HRESULT (*cmd_set_forced_sample_count)(struct d3d12_device *dev, void *cmdbuf,
-                                          uint32_t count);
-   /* 变换反馈三项（d3d12_cmd_panvk.c；入口名与参数见 d3d12_device.h 的"命令"一节）：
-    * 四个槽一次绑、带四个计数缓冲开始与结束。句柄为空的槽由后端换成内部设备的
-    * 16 字节空缓冲、大小 0（PanVK 按"不捕获"处理）。四项偏移是缓冲内的字节偏移。 */
-   HRESULT (*cmd_bind_xfb_buffers)(struct d3d12_device *dev, void *cmdbuf,
-                                   void *const buffers[4],
-                                   const uint64_t offsets[4],
-                                   const uint64_t sizes[4]);
-   HRESULT (*cmd_begin_xfb)(struct d3d12_device *dev, void *cmdbuf,
-                            void *const counters[4],
-                            const uint64_t counter_offsets[4]);
-   HRESULT (*cmd_end_xfb)(struct d3d12_device *dev, void *cmdbuf,
-                          void *const counters[4],
-                          const uint64_t counter_offsets[4]);
-   /* 纹理一节（模块文档 rk3588gpu-win/docs/d3d12/textures/image-interop/、
-    * rk3588gpu-win/docs/d3d12/textures/formats/ 与 rk3588gpu-win/docs/d3d12/backend/internal-api/）：不建图像
-    * 回答大小、对齐、布局类别与平面数；在内存对象的偏移上建图像并绑定；销毁图像；
-    * 读一个子资源的布局；回答一个格式的三组特性位与二维最优图像的采样数掩码。
-    * 实现是 d3d12_texture_panvk.c 里的对应函数：它们把建图像参数换成 PanVK 收的
-    * VkImageCreateInfo、把 VkResult 折算成 HRESULT，并把 PanVK 交回的信息复制进
-    * 上面的三个结构。
-    *
-    * params 是 struct d3d12_image_params（d3d12_layout_rules.h）：资源类型、pipe
-    * 格式、宽高、深或层、mip、采样数、用途位、建立标志位、布局类别掩码与可转换
-    * 格式表。只在本项调用期间读取，调用方不得把它存进纹理对象。
-    *
-    * 图像句柄按不透明指针传递（VkImage），与内存对象、缓冲同一约定：前端只存与
-    * 传，不解引用。本节各项在建设备之后、拆逻辑设备之前调用；图像在内存对象之前拆。
-    *
-    * 返回码按本表的规则折算：内存不足（VK_ERROR_OUT_OF_HOST_MEMORY、
-    * VK_ERROR_OUT_OF_DEVICE_MEMORY）折算成 E_OUTOFMEMORY，其余失败折算成
-    * E_FAIL。失败原因由 PanVK 一侧写出；各项自己的参数为空（设备、逻辑设备、
-    * 输出指针、建图像参数）、格式没有 Vulkan 对应项、资源类型不是纹理、pipe
-    * 格式的数值越出 enum pipe_format 时写一行原因。image_destroy 没有返回值。 */
-   HRESULT (*image_query)(struct d3d12_device *dev,
-                          const struct d3d12_image_params *params,
-                          struct d3d12_texture_info *out_info);
-   HRESULT (*image_create)(struct d3d12_device *dev,
-                           const struct d3d12_image_params *params,
-                           void *memory, uint64_t offset, void **out_image,
-                           uint64_t *out_address);
-   void (*image_destroy)(struct d3d12_device *dev, void *image);
-   HRESULT (*image_subresource)(
-      struct d3d12_device *dev, void *image, unsigned plane, unsigned mip_level,
-      unsigned array_layer, struct d3d12_texture_subresource_info *out_info);
-   /* 格式能力一项：经 PanVK 的两个物理设备查询回答一个 pipe 格式的三组特性位与
-    * 二维最优图像的采样数掩码，供格式能力的两个入口换算 D3D12 的位。pipe_format
-    * 取 enum pipe_format 的数值（本头不引格式表）。格式没有 Vulkan 对应项时四组
-    * 量都是 0，不算失败。实现是 d3d12_texture_panvk.c 的
-    * d3d12_panvk_format_features。 */
-   HRESULT (*format_features)(struct d3d12_device *dev, uint32_t pipe_format,
-                              struct d3d12_format_features *out_info);
-   /* 视图两项（模块文档 rk3588gpu-win/docs/d3d12/textures/texture-views/）：为纹理视图建
-    * PanVK 的视图并交出两份 32 字节硬件描述，销毁视图。实现是
-    * d3d12_texture_panvk.c 里的两个函数。
-    *
-    * params 是 struct d3d12_image_view_params：图像句柄（不透明指针，VkImage）、
-    * 视图的 pipe 格式、视图维度、aspect 位、mip 与层的范围、分量映射、视图用途、
-    * 三维存储视图的 z 片范围与最小 LOD。只在本项调用期间读取。视图句柄按不透明
-    * 指针传递（VkImageView），前端只存与传，不解引用。
-    *
-    * 返回码按本表的规则折算：内存不足折算成 E_OUTOFMEMORY，其余失败折算成
-    * E_FAIL。失败原因由 PanVK 一侧写出；本项自己的参数为空、图像为空、视图
-    * 格式的数值越出 enum pipe_format、视图格式没有 Vulkan 对应项、分量映射取值
-    * 越出表时写一行原因。销毁项没有返回值。
-    *
-    * 两项在建设备之后、拆逻辑设备之前调用；视图在图像之前拆。两项不加锁，
-    * 同一图像的视图建、拆由调用方串行化（视图缓存在前端，模块文档
-    * rk3588gpu-win/docs/d3d12/textures/texture-views/ 的"编码"）。 */
-   HRESULT (*image_view_create)(struct d3d12_device *dev,
-                                const struct d3d12_image_view_params *params,
-                                void **out_view,
-                                struct d3d12_image_view_descs *out_descs);
-   void (*image_view_destroy)(struct d3d12_device *dev, void *view);
-   /* 绘制一节与解析一项（模块文档 rk3588gpu-win/docs/d3d12/render-targets/pass-inference/、
-    * rk3588gpu-win/docs/d3d12/draw/draws/、rk3588gpu-win/docs/d3d12/draw/texture-copy/ 与
-    * rk3588gpu-win/docs/d3d12/draw/texture-uav-clear/）：开与结束一次渲染通道、通道内按矩形
-    * 清附件、整张清颜色图像、图像与缓冲之间两个方向的拷贝、图像之间的拷贝、绑
-    * 顶点与索引缓冲、设拓扑与图元重启、设补丁控制点数、设视口与裁剪框、设混合
-    * 系数、设深度范围、设模板参考值（正反两面）、设深度偏移、设只读 DSV 下的
-    * 深度模板写入、
-    * 非索引与带索引绘制、间接绘制、间接执行改状态的绘制、绑图形各段与设图形
-    * 状态、改写顶点属性的格式。实现是 d3d12_draw_panvk.c
-    * 里的对应函数，它们把上面的前端结构换成 PanVK 收的 Vulkan 结构（渲染参
-    * 数换 VkRenderingInfo、清除的附件与矩形换 VkClearAttachment 与 VkClearRect、
-    * 整张清除的取值与范围换
-    * VkClearColorValue 与 VkImageSubresourceRange、视口与裁剪框换 VkViewport 与
-    * VkRect2D、拷贝区域换 VkBufferImageCopy2 与 VkImageCopy2，图形管线状态摘要换
-    * VkGraphicsPipelineCreateInfo），随后调 panvk_d3d12.h"绘制"一节的对应入口。
-    *
-    * 图像、视图与缓冲句柄按不透明指针传递（视图是 VkImageView，顶点与索引
-    * 缓冲是 VkBuffer），与内存一节同一约定：前端只存与传，不解引用；空视图
-    * 与空缓冲是合法的无附件与解除（D3D12 的空槽与解除索引缓冲传空）。
-    * topology 是 Vulkan 拓扑枚举的原值（D3D12 拓扑的换算、表外取值的拒绝与
-    * 条带切断的判定都在前端）；index_type 取上面的
-    * D3D12_DRAW_INDEX_TYPE_*；restart_enable、depth_write_enable 非 0 为开。
-    *
-    * cmd_draw_indirect 把一次间接绘制交给 PanVK 的四个间接绘制入口之一：indexed
-    * 为真用带索引的两个，count_buffer 非空用带计数的两个。buffer 是参数缓冲，
-    * offset 是参数缓冲里的偏移，count_buffer 与 count_offset 是计数缓冲与偏移，
-    * max_count 是条数上限（没有计数缓冲时就是条数），stride 是相邻两条参数之间的
-    * 字节数。两个偏移与步长的对齐、步长不小于一条命令、条数大于 1 要启用
-    * multiDrawIndirect、带计数要启用 drawIndirectCount 由 PanVK 一侧按 Vulkan 的
-    * 合法使用核对并写原因；参数缓冲与计数缓冲的区间由前端核对。
-    *
-    * 返回码按本表的规则折算：内存不足（VK_ERROR_OUT_OF_HOST_MEMORY、
-    * VK_ERROR_OUT_OF_DEVICE_MEMORY）折算成 E_OUTOFMEMORY，其余失败折算成
-    * E_FAIL。失败原因由 PanVK 一侧与换算写出（对象、字段与取值；槽位与个数
-    * 的上限、拓扑与索引大小的取值核对都在各自一侧），本表只回答返回码。
-    *
-    * 拷贝三项的区域按前端换算好的取值原样交：行距与图像高度按纹素与行计，
-    * 图像布局在换算处统一写 VK_IMAGE_LAYOUT_GENERAL，区域不合并、不拆分（把
-    * 一行拆成多段是前端的事），因此一次调用交下来的区域个数就是 PanVK 一侧
-    * 收到的个数。
-    *
-    * 本节各项在建设备之后、拆逻辑设备之前调用；命令缓冲来自命令一节的取用。
-    * 本节入口不加锁，同一命令缓冲的调用由调用方串行化（D3D12 录制中的列表
-    * 由应用外部同步）。 */
-   HRESULT (*cmd_begin_rendering)(struct d3d12_device *dev, void *cmdbuf,
-                                  const struct d3d12_draw_render_params *params);
-   HRESULT (*cmd_end_rendering)(struct d3d12_device *dev, void *cmdbuf);
-   HRESULT (*cmd_clear_attachments)(
-      struct d3d12_device *dev, void *cmdbuf, uint32_t count,
-      const struct d3d12_draw_clear_attachment *attachments,
-      uint32_t rect_count, const struct d3d12_draw_clear_rect *rects);
-   HRESULT (*cmd_copy_image_to_buffer)(
-      struct d3d12_device *dev, void *cmdbuf, void *image, void *buffer,
-      uint32_t region_count,
-      const struct d3d12_draw_image_copy_region *regions);
-   HRESULT (*cmd_copy_buffer_to_image)(
-      struct d3d12_device *dev, void *cmdbuf, void *buffer, void *image,
-      uint32_t region_count,
-      const struct d3d12_draw_image_copy_region *regions);
-   HRESULT (*cmd_copy_image)(struct d3d12_device *dev, void *cmdbuf,
-                             void *src_image, void *dst_image,
-                             uint32_t region_count,
-                             const struct d3d12_draw_image_copy *regions);
-   HRESULT (*cmd_bind_vertex_buffers)(struct d3d12_device *dev, void *cmdbuf,
-                                      uint32_t first, uint32_t count,
-                                      void *const *buffers,
-                                      const uint64_t *offsets,
-                                      const uint64_t *sizes,
-                                      const uint64_t *strides);
-   HRESULT (*cmd_bind_index_buffer)(struct d3d12_device *dev, void *cmdbuf,
-                                    void *buffer, uint64_t offset,
-                                    uint64_t size, uint32_t index_type);
-   HRESULT (*cmd_set_topology)(struct d3d12_device *dev, void *cmdbuf,
-                               uint32_t topology, bool restart_enable);
-   /* 设补丁控制点数（细分管线的绘制每次绘制前另设，panvk_d3d12.h 的第十项动态
-    * 状态）：count 是每补丁的控制点个数，1 到物理设备报告的
-    * maxTessellationPatchSize（PanVK 报 32）之外由 PanVK 一侧写原因拒绝。拓扑
-    * 换算出补丁拓扑与否在前端，细分管线在绘制路径调本项。 */
-   HRESULT (*cmd_set_patch_control_points)(struct d3d12_device *dev,
-                                           void *cmdbuf, uint32_t count);
-   HRESULT (*cmd_set_viewports)(struct d3d12_device *dev, void *cmdbuf,
-                                uint32_t count,
-                                const struct d3d12_draw_viewport *viewports);
-   HRESULT (*cmd_set_scissors)(struct d3d12_device *dev, void *cmdbuf,
-                               uint32_t count,
-                               const struct d3d12_draw_scissor *scissors);
-   HRESULT (*cmd_set_blend_constants)(struct d3d12_device *dev, void *cmdbuf,
-                                      const float blend_constants[4]);
-   /* 设模板参考值：D3D12 的 OMSetStencilRef 交同样的两个值（正反两面同值），
-    * OMSetFrontAndBackStencilRef 交两面的值。两面相等时后端录一条
-    * FRONT_AND_BACK，不等时各录一条。 */
-   HRESULT (*cmd_set_stencil_reference)(struct d3d12_device *dev, void *cmdbuf,
-                                        uint32_t front, uint32_t back);
-   /* 设深度偏移的开关与三个值（D3D12 的 RSSetDepthBias 与绘制路径在换管线状态后
-    * 按管线状态补设一次）。depth_bias_enable 非 0 为开；三个浮点原值交，不钳位。
-    * 钳位非 0 而内部设备没有启用 depthBiasClamp 时后端写一次原因、钳位按 0 设，
-    * 其余两项照设。 */
-   HRESULT (*cmd_set_depth_bias)(struct d3d12_device *dev, void *cmdbuf,
-                                 bool depth_bias_enable,
-                                 float depth_bias_constant,
-                                 float depth_bias_clamp,
-                                 float depth_bias_slope);
-   HRESULT (*cmd_set_depth_stencil_write)(struct d3d12_device *dev,
-                                          void *cmdbuf, bool depth_write_enable,
-                                          uint32_t stencil_write_mask);
-   HRESULT (*cmd_draw)(struct d3d12_device *dev, void *cmdbuf,
-                       uint32_t vertex_count, uint32_t instance_count,
-                       uint32_t first_vertex, uint32_t first_instance);
-   HRESULT (*cmd_draw_indexed)(struct d3d12_device *dev, void *cmdbuf,
-                               uint32_t index_count, uint32_t instance_count,
-                               uint32_t first_index, int32_t vertex_offset,
-                               uint32_t first_instance);
-   /* 录一次网格绘制（pfnDispatchMesh，命令列表表下标 67）。三个参数是三个方向
-    * 的组数；组数的核对（任一维为 0 不发、超过 65535 或之积超过 2^22 拒绝）、
-    * 谓词与视图实例化都在前端（d3d12_cmd_draw.c 的
-    * d3d12_cmd_list_dispatch_mesh），本项原样交给内部设备的
-    * vkCmdDrawMeshTasksEXT。网格管线没有顶点与索引缓冲，不经过输入装配。 */
-   HRESULT (*cmd_draw_mesh)(struct d3d12_device *dev, void *cmdbuf,
-                            uint32_t group_count_x, uint32_t group_count_y,
-                            uint32_t group_count_z);
-   /* 间接网格绘制与带计数的间接网格绘制（ExecuteIndirect 的 DISPATCH_MESH 用，
-    * 前者没有计数缓冲）。参数与 cmd_draw_indirect 同一套：参数缓冲与偏移、计数
-    * 缓冲与偏移、条数上限、步长；一条命令是
-    * VkDrawMeshTasksIndirectCommandEXT 的三个组数（12 字节）。偏移与步长的对齐、
-    * 条数与特性的条件由 PanVK 一侧按 Vulkan 的合法使用核对并写原因，参数缓冲与
-    * 计数缓冲的区间由前端核对。 */
-   HRESULT (*cmd_draw_mesh_indirect)(struct d3d12_device *dev, void *cmdbuf,
-                                     void *buffer, uint64_t offset,
-                                     uint32_t max_count, uint32_t stride);
-   HRESULT (*cmd_draw_mesh_indirect_count)(
-      struct d3d12_device *dev, void *cmdbuf, void *buffer, uint64_t offset,
-      void *count_buffer, uint64_t count_offset, uint32_t max_count,
-      uint32_t stride);
-   /* 绑图形各段：各段着色器是图形着色器一节（后端表 gfx_shader_compile）编出
-    * 的对象，按不透明指针传递（与内存一节同一约定：前端只存与传，不解引用）。
-    * 顶点管线的顶点段非空，放大、网格两段为空，外壳、域、几何与片元段可为空
-    * （没有细分、几何或像素着色器的图形管线状态，外壳与域成对）；网格管线的
-    * 网格段非空，顶点、外壳、域与几何段为空，放大段与片元段可为空（没有放大段
-    * 或没有像素着色器）。顶点段与网格段至少给一个；两种管线混给、只给放大段
-    * 而没有网格段由 PanVK 一侧写原因拒绝。 */
-   HRESULT (*cmd_bind_gfx_shaders)(struct d3d12_device *dev, void *cmdbuf,
-                                   void *vertex_shader, void *task_shader,
-                                   void *mesh_shader, void *hull_shader,
-                                   void *domain_shader, void *geometry_shader,
-                                   void *fragment_shader);
-   /* 设图形状态：把图形管线状态对象的内容摘要（struct d3d12_pipeline_gfx_info，
-    * 图形管线状态一侧翻好的镜像结构与渲染目标、深度、采样的原值）换成
-    * VkGraphicsPipelineCreateInfo 交给 PanVK 一侧折成动态状态。镜像枚举与
-    * Vulkan 的取值相等由 d3d12_draw_panvk.c 的编译期断言核对；DXGI 格式经
-    * 现有格式表换算，换不出 Vulkan 格式时写原因、返回 E_INVALIDARG。摘要只在
-    * 本次调用期间读取（调用方不得传空）。view_mask 是这条管线视图实例化的层掩码
-    * （struct d3d12_gfx_view_instancing 的 view_mask），写进
-    * VkPipelineRenderingCreateInfo.viewMask；0 表示单视图。 */
-   HRESULT (*cmd_set_gfx_state)(struct d3d12_device *dev, void *cmdbuf,
-                                const struct d3d12_pipeline_gfx_info *info,
-                                uint32_t view_mask);
-   /* 整张清一张颜色图像（模块文档 rk3588gpu-win/docs/d3d12/draw/texture-uav-clear/）：纹理
-    * UAV 清除里不带矩形的那一支。实现是 d3d12_draw_panvk.c 的
-    * d3d12_panvk_cmd_clear_color_image：把四个 32 位清除值按位复制进
-    * VkClearColorValue 的 uint32 分量（整数的位串由前端按视图格式截断好，浮点
-    * 与规格化格式在前端就从这四个字解码成浮点，本项不做格式转换），与子资源
-    * 范围一起转给 panvk_d3d12.h"绘制"一节的
-    * panvk_d3d12_internal_cmd_clear_color_image，布局统一写
-    * D3D12_DRAW_IMAGE_LAYOUT_GENERAL。
-    *
-    * 图像是纹理一节建出的对象，按不透明指针传递（VkImage），前端只存与传、不
-    * 解引用；clear_value 与 range 只在本次调用期间读取。图像为空、清除值数组
-    * 为空或范围为空时写一行原因返回 E_INVALIDARG（PanVK 一侧另有取值核对）。
-    * 返回码按本节的规则折算。 */
-   HRESULT (*cmd_clear_color_image)(struct d3d12_device *dev, void *cmdbuf,
-                                    void *image, uint32_t layout,
-                                    const uint32_t clear_value[4],
-                                    const struct d3d12_draw_image_range *range);
-   /* 解析一项（模块文档 rk3588gpu-win/docs/d3d12/render-targets/resolve/）：把一张多采样
-    * 图像的一个区域解析进一张单采样图像。实现是 d3d12_draw_panvk.c 的
-    * d3d12_panvk_cmd_resolve_image：换成 VkResolveImageInfo2（两端布局
-    * GENERAL）并挂 VkResolveImageModeInfoKHR，转给 panvk_d3d12.h"绘制"一节的
-    * panvk_d3d12_internal_cmd_resolve_image。方式、子资源与格式的换算与拒绝在
-    * 前端（d3d12_resolve_rules.h）。region 只在本次调用期间读取，为空时回
-    * E_INVALIDARG。返回码按本节的规则折算。 */
-   HRESULT (*cmd_resolve_image)(struct d3d12_device *dev, void *cmdbuf,
-                                void *src_image, void *dst_image,
-                                const struct d3d12_draw_image_resolve *region);
-   /* 间接绘制一项（模块文档 rk3588gpu-win/docs/d3d12/draw/draws/ 与
-    * rk3588gpu-win/docs/d3d12/commands/dispatch-indirect/）：把一次间接绘制交给 PanVK 一侧"绘制"
-    * 一节的 panvk_d3d12_internal_cmd_draw_indirect，后者按 Vulkan 的合法使用核对
-    * 后调四个 Vulkan 间接绘制入口之一。参数见本节第三段的说明。 */
-   HRESULT (*cmd_draw_indirect)(struct d3d12_device *dev, void *cmdbuf,
-                                bool indexed, void *buffer, uint64_t offset,
-                                void *count_buffer, uint64_t count_offset,
-                                uint32_t max_count, uint32_t stride);
-   /* 间接执行改状态的绘制一项（模块文档 rk3588gpu-win/docs/d3d12/cmd-12x/indirect-state/）：把一次
-    * 改根参数、顶点缓冲、索引缓冲或递增常量的图形命令签名交给 PanVK 一侧"绘制"一节
-    * 的 panvk_d3d12_internal_cmd_draw_indirect_state，由它在 CPU 上逐条录一次只含一条
-    * 命令的间接绘制。indexed 为真时一条动作参数是带索引绘制的 20 字节，否则 16 字节；
-    * action_offset 是动作参数在这一条命令里的字节偏移。desc 与它指向的补丁表只在本次
-    * 调用期间读取。对齐、步长、补丁项与空视图的取值由 PanVK 一侧核对并写原因，两个
-    * 缓冲的区间由前端核对。返回码按本节的规则折算。 */
-   HRESULT (*cmd_draw_indirect_state)(
-      struct d3d12_device *dev, void *cmdbuf, bool indexed, void *buffer,
-      uint64_t offset, uint32_t stride, uint32_t action_offset,
-      uint32_t max_count, void *count_buffer, uint64_t count_offset,
-      const struct d3d12_istat_desc *desc);
-   /* 间接执行改状态的网格派发一项（动作参数是 DISPATCH_MESH 的图形命令签名）：把
-    * 一次改根参数的网格命令签名交给 PanVK 一侧的
-    * panvk_d3d12_internal_cmd_draw_mesh_indirect_state，由它在 CPU 上逐条录一次只含
-    * 一条命令的间接网格绘制（vkCmdDrawMeshTasksIndirectEXT，条数 1）。参数是一条
-    * 12 字节的三个组数，与 cmd_draw_indirect_state 的同一套含义：buffer 与 offset 是
-    * 参数缓冲的起点，stride 是签名步长，action_offset 是动作参数在这一条命令里的
-    * 字节偏移，max_count 是条数上限，count_buffer 与 count_offset 是计数缓冲
-    * （句柄为空表示没有）。补丁表只含根参数项（网格签名不带顶点与索引缓冲项），
-    * desc 与它指向的补丁表只在本次调用期间读取。对齐、补丁项与条数的取值由 PanVK
-    * 一侧核对并写原因，参数缓冲的区间由前端核对。返回码按本节的规则折算。 */
-   HRESULT (*cmd_draw_mesh_indirect_state)(
-      struct d3d12_device *dev, void *cmdbuf, void *buffer, uint64_t offset,
-      uint32_t stride, uint32_t action_offset, uint32_t max_count,
-      void *count_buffer, uint64_t count_offset,
-      const struct d3d12_istat_desc *desc);
-   /* 改写当前命令缓冲动态顶点输入里若干属性的格式与字节偏移（实现是
-    * d3d12_draw_panvk.c 的 d3d12_panvk_cmd_set_vertex_attribute_formats）。
-    * location_mask 的每一位是一个属性位置号（位 0 是位置号 0）；formats 与
-    * offsets 按位置号下标各给出 32 项，其中 formats 是 VkFormat 的原值（本头
-    * 不引 Vulkan 头，按 32 位无符号整数传，转接里换回 VkFormat），offsets 是
-    * 属性在绑定缓冲内的字节偏移。用途：D3D12 的未绑定顶点缓冲槽取数全 0、缺
-    * 失分量不按属性格式补缺省，且原元素的 AlignedByteOffset 可任意大；前端在
-    * 未绑定槽上改绑固定大小的设备级全零缓冲，同时把使用该槽的属性格式换成取
-    * 零格式、属性偏移改成 0，槽重新绑定后恢复管线状态的原格式与原偏移；在设
-    * 过图形状态（cmd_set_gfx_state 带下顶点输入）之后、绘制之前调用。返回码
-    * 按本节的规则折算，原因由 PanVK 一侧写出。 */
-   HRESULT (*cmd_set_vertex_attribute_formats)(struct d3d12_device *dev,
-                                               void *cmdbuf,
-                                               uint32_t location_mask,
-                                               const uint32_t *formats,
-                                               const uint32_t *offsets);
-   /* 设深度范围测试的两个动态界限。浮点原值交，不钳位、不换 NaN；Min > Max
-    * 也照交。无 DSV 时前端交 −FLT_MAX 与 +FLT_MAX，让测试恒通过。 */
-   HRESULT (*cmd_set_depth_bounds)(struct d3d12_device *dev, void *cmdbuf,
-                                   float min_depth_bounds,
-                                   float max_depth_bounds);
-   /* 呈现（模块文档 rk3588gpu-win/docs/d3d12/present/flip-present/）：翻页呈现要的两个句柄，由
-    * 队列的内核上下文查出。实现是 d3d12_queue_panvk.c 的
-    * d3d12_panvk_queue_present_handles，转给 PanVK 一侧队列一节的
-    * panvk_d3d12_internal_queue_present_handles。
-    *
-    * 只读：不改队列、内核的组与硬件队列状态，不建对象。out_rt_context 是队列内核
-    * 上下文的运行时 HANDLE（pfnPresent 的 hContext），out_hw_queue 是组的硬件队列
-    * 句柄、out_has_hw_queue 为假时写 0。队列不是经 D3D 运行时回调建的时候
-    * out_rt_context 为空（单测的假后端与假 kmod 设备就是这种情形）。
-    *
-    * 返回码按本表的规则折算：建出的队列返回 S_OK；队列为空、内核上下文取不到或
-    * PanVK 一侧判参数不合法返回 E_FAIL（原因由 PanVK 一侧写出，本表只回答返回码）。
-    * 三项输出先清零，失败时不写。 */
-   HRESULT (*queue_present_handles)(struct d3d12_device *dev, void *queue,
-                                    void **out_rt_context,
-                                    uint64_t *out_hw_queue,
-                                    bool *out_has_hw_queue);
-   /* Blt 类呈现的拷贝模板登记（模块文档 rk3588gpu-win/docs/d3d12/present/flip-present/ 的
-    * "Blt 呈现"）：把拷贝模板登记给队列的内核上下文（Escape 0xC41），每次调用都
-    * 发一次；是否已登记由前端按队列记。拷贝程序按设备懒建（第一次调用时建进
-    * present_kit，之后复用）。实现是 d3d12_queue_panvk.c 的
-    * d3d12_panvk_present_blt_register，转给 PanVK 一侧"Blt 类呈现的拷贝程序"一节；
-    * 它自己取 present_kit_lock，调用方不持锁。
-    *
-    * 返回码：登记成功返回 S_OK；拷贝程序建不成返回 E_FAIL（原因由共用部分写出）或
-    * E_OUTOFMEMORY，*out_nt 为 0；内核拒绝登记返回 E_FAIL，设备已移除回
-    * DXGI_ERROR_DEVICE_REMOVED，*out_nt 是 NTSTATUS（原因行由前端写）。 */
-   HRESULT (*present_blt_register)(struct d3d12_device *dev, void *queue,
-                                   uint32_t *out_nt);
-   /* 队列的一个提交点（queue_submit 交回的 out_point）是否已经完成，不等待。实现
-    * 是 d3d12_queue_panvk.c 的 d3d12_panvk_queue_point_done，按 0 超时查 PanVK
-    * 队列的完成时间线。Blt 呈现的中转资源按它判旧资源能不能释放。
-    * 返回码：已完成返回 S_OK；还没完成返回 S_FALSE；设备丢失回
-    * DXGI_ERROR_DEVICE_REMOVED；其余失败返回 E_FAIL（原因由 PanVK 一侧写出）。 */
-   HRESULT (*queue_point_done)(struct d3d12_device *dev, void *queue,
-                               uint64_t point);
-   /* 本队列在 GPU 上等另一条队列的一个提交点（保留资源的整份零页绑定跨队列的
-    * 次序，模块文档 rk3588gpu-win/docs/d3d12/tiled/reserved/ 的"其它队列的次序"）。实现是
-    * d3d12_device_panvk.c 的 d3d12_panvk_queue_gpu_wait_queue：
-    *
-    * 1. 在 queue 的内核上下文上发一次 GPU 等待，等 other 的完成时间线到达 point。
-    *    此后进入这个上下文的工作（驱动的提交与运行时发的 Signal、Wait）都排在
-    *    它之后。CPU 不等。
-    * 2. 接着在同一上下文上 GPU 信号 queue 自己的完成时间线到 *inout_point + 1，
-    *    并把 PanVK 队列的下一个信号点推进到它，*inout_point 随之加一。原因：
-    *    queue 此后的页表更新以 queue 的完成时间线为同步点，由分页上下文执行，
-    *    不经过上下文里的 GPU 等待；同步点取信号之后的值，页表更新才排在等待
-    *    之后。
-    *
-    * *inout_point 是 queue 最后一个信号点（前端队列的 last_point）。point 为 0
-    * 或 other 的时间线已到 point 时不发等待与信号、返回 S_OK，*inout_point 不变。
-    * 返回码：成功 S_OK；参数为空、queue 与 other 相同时 E_INVALIDARG；取不到
-    * 完成时间线或内核上下文时 E_FAIL；等待或信号发不出去时设备已移除回
-    * DXGI_ERROR_DEVICE_REMOVED、其余 E_FAIL。失败都写一行原因（两条队列、点与
-    * 返回码）；信号发不出去时等待已经排进上下文，*inout_point 不变。 */
-   HRESULT (*queue_gpu_wait_queue)(struct d3d12_device *dev, void *queue,
-                                   void *other, uint64_t point,
-                                   uint64_t *inout_point);
-   /* 图像的 blit（模块文档 rk3588gpu-win/docs/d3d12/present/dxgi-ddi/ 的 Blt 一节）：把前端
-    * 换算好的区域换成 VkImageBlit2，两端布局统一写 GENERAL，随后转给 PanVK
-    * 一侧"呈现"一节的 blit 入口。实现是 d3d12_present_panvk.c 的
-    * d3d12_panvk_cmd_blit_image。
-    *
-    * 尺寸、格式与旋转的换算与拒绝在前端：尺寸或格式不同的 Blt 走这一项，同
-    * 尺寸同格式的按纹理拷贝（后端表"绘制"一节的 cmd_copy_image）。区域个数与
-    * 次序原样交，不合并、不拆分。filter 是 VkFilter 的原值（0 点采样、1
-    * 线性），表外取值由 PanVK 一侧写原因拒绝。
-    *
-    * 返回码按本表的规则折算：建成与录完返回 S_OK；设备或内部逻辑设备不在、区域
-    * 数组分配失败与 PanVK 一侧判参数不合法返回 E_FAIL 或 E_OUTOFMEMORY（原因由
-    * 分配处与 PanVK 一侧写出，本表只回答返回码）。 */
-   HRESULT (*cmd_blit_image)(struct d3d12_device *dev, void *cmdbuf,
-                             void *src_image, void *dst_image,
-                             uint32_t region_count,
-                             const struct d3d12_present_image_blit *regions,
-                             uint32_t filter);
-   /* 多平面叠加要问的显示适配器（模块文档 rk3588gpu-win/docs/d3d12/present/direct-flip/ 的
-    * "适配器与显示源"）：本驱动的、带显示源的那一台的 LUID 与显示源个数。实现是
-    * d3d12_present_panvk.c 的 d3d12_panvk_display_adapter，转给 kmod 的
-    * pan_wddm_kmod_find_display_adapter（与 D3D 用户态驱动同一个入口）。
-    *
-    * 不用设备的内核对象：枚举与识别都按 LUID 另开句柄，返回前全部关闭。返回码：
-    * 找到返回 S_OK 并写两项输出；没有这样的适配器或枚举失败返回 E_FAIL（原因由 kmod
-    * 写出，本表只回答返回码），两项输出不写。 */
-   HRESULT (*display_adapter)(struct d3d12_device *dev, LUID *out_luid,
-                              unsigned *out_num_sources);
-   /* 读回着色器的摘要两项（，模块文档
-    * rk3588gpu-win/docs/d3d12/cache/shader-cache/）：从缓存反序列化交回的 PanVK 着色器对象取回
-    * 编译摘要，前端不读 PanVK 的结构。回答与 shader_compile、gfx_shader_compile
-    * 交回的摘要同口径：序列化时写进着色器对象的 pan_shader_info 与各变体在反序列
-    * 化时都读回，因此命中时能按原值补回管线状态需要的每一项（计算的工作组、共享
-    * 内存与二进制字节数；图形的两段二进制与共享内存、有没有片元段、写点大小与写
-    * 内存的各位与片元段的五项）。图形一项的 vertex_stores_and_atomics 取内部逻辑
-    * 设备当前的启用特性：反序列化已核过编译环境，命中时与编译那一刻相同。
-    * 返回码：取到 S_OK；设备或逻辑设备不在、着色器为空、阶段不对、out_info 为空
-    * 时 E_FAIL（原因由 PanVK 一侧写出）。实现是 d3d12_shader_panvk.c。 */
-   HRESULT (*shader_cache_info)(struct d3d12_device *dev, void *shader,
-                                struct d3d12_device_shader_info *out_info);
-   /* 图形的读回摘要收七段：顶点与网格恰好给一个，放大只与网格同在，外壳与域同在
-    * 或同缺，几何与片元可空。各对象的阶段必须分别是顶点、任务、网格、外壳、域、
-    * 几何与片元的那一个，不符时写一行原因（入口、第几个对象、期望与实际的阶段）
-    * 并返回 E_FAIL。多段条目命中时七段一次交回；字段的读法与编译入口相同，另补齐
-    * stage_mask（顶点管线为 VK_SHADER_STAGE_ALL_GRAPHICS，网格管线为全图形加任务
-    * 与网格两位的 0xdf）。 */
-   HRESULT (*gfx_shader_cache_info)(
-      struct d3d12_device *dev, void *vertex_shader, void *task_shader,
-      void *mesh_shader, void *hull_shader, void *domain_shader,
-      void *geometry_shader, void *fragment_shader,
-      struct d3d12_device_gfx_shader_info *out_info);
-   /* 管线一节（模块文档 rk3588gpu-win/docs/d3d12/integration/capture-replay/ 与
-    * rk3588gpu-win/docs/d3d12/gfx-pipelines/graphics-pso/）：取一条建成的管线状态各段的可执行
-    * 文件属性、统计与反汇编，交给 pfnRetrieveShaderComment。
-    *
-    * pipeline 指向前端在栈上建的 struct d3d12_shader_comment_pipeline：段名、各段
-    * 的散列与 PanVK 着色器对象（不透明指针，前端只存与传）。后端逐段取这个着色器
-    * 对象的可执行文件统计与内部表示（VK_PIPELINE_EXECUTABLE_STATISTIC_KHR 与
-    * "Assembly" 一项），经 sink 的三个回调把段名、散列、统计项与反汇编文本交回；
-    * sink 的缓冲归前端，后端不分配前端的内存。段表与 sink 只在本次调用期间有效。
-    *
-    * 返回码：全部段都取到 S_OK；设备或内部逻辑设备不在、某一段的着色器对象为空或
-    * 取属性失败 E_FAIL（原因由 PanVK 一侧写出）；内存不足 E_OUTOFMEMORY。实现是
-    * d3d12_device_panvk.c 的 d3d12_panvk_pipeline_describe，转给 PanVK 一侧管线一节
-    * 的 panvk_d3d12_internal_pipeline_describe。 */
-   HRESULT (*pipeline_describe)(struct d3d12_device *dev, void *pipeline,
-                                struct d3d12_shader_comment_sink *sink);
-   /* 视频子表（d3d12_video_backend.h）：堆的分配到 32 位视频地址的映射与解映射。
-    * 视频单元只认 4 GiB 以下的地址；映射按堆缓存（d3d12_heap.c 的
-    * d3d12_heap_video_va32），资源取堆的映射加自己在堆里的偏移
-    * （d3d12_video_res.h 的 d3d12_video_res_va32）。两项的调用条件、返回码与
-    * 追加约定写在该头；实现是 d3d12_video_res_panvk.c，单测的假子表在
-    * tests/d3d12_fake_backend.c。后端没有视频能力（video 为空）时，要 32 位
-    * 地址的入口返回 E_FAIL 并写一行原因。 */
-   const struct d3d12_video_backend *video;
-   /* 共享描述的一项（模块文档 rk3588gpu-win/docs/d3d12/sharing/shared-resources/）：这个形状
-    * 能不能按显式修饰符建。params 的 layout_mask 写
-    * D3D12_IMAGE_LAYOUT_MASK_EXPLICIT_MODIFIER、modifier 写计划选出的那一个、
-    * row_pitch 写 0。返回真表示能用；返回假时 out_reason 指向一句英文原因（静态
-    * 串），本项不写日志。判定全部由 PanVK 一侧回答（panvk_d3d12_image.c 的
-    * panvk_d3d12_internal_image_explicit_usable），前端不另写条件表；本项缺席或
-    * 返回假时创建方按普通布局建、描述块不带资源。实现是 d3d12_texture_panvk.c
-    * 的 d3d12_panvk_image_explicit_usable，单测的假后端在
-    * tests/d3d12_fake_backend.c 按 PanVK 的条件回答。 */
-   bool (*image_explicit_usable)(struct d3d12_device *dev,
-                                 const struct d3d12_image_params *params,
-                                 const char **out_reason);
-   /* 稀疏一节（模块文档 rk3588gpu-win/docs/d3d12/tiled/reserved/ 与
-    * rk3588gpu-win/docs/d3d12/tiled/tile-mappings/）：建与拆稀疏缓冲、建与拆稀疏驻留二维图像、
-    * 取图像的稀疏布局、回答格式的稀疏支持、取物理设备的稀疏特性，以及把一个对象
-    * 的一批块绑定排到给定队列的给定完成点之后（整段重复映射另有入口）。实现是
-    * d3d12_tile_panvk.c 里的对应函数，它们把前端结构换成 panvk_d3d12.h"稀疏"一节
-    * 的结构（句柄经 uintptr_t 换算），把 VkResult 折算成 HRESULT，并把 PanVK 交回
-    * 的量复制进上面的结构。PanVK 一侧的实现在
-    * src/panfrost/vulkan/panvk_d3d12_sparse.c，单测的假后端在
-    * tests/d3d12_fake_backend.c。
-    *
-    * usage 是 VkBufferUsageFlags 的位（前端按 D3D12 的缓冲标志换算）；图像建参数
-    * 用 struct d3d12_image_params，本项按二维、单采样、最优 tiling 与不带修饰符建，
-    * 不合的取值由本项写原因并返回 E_FAIL。sample_count 是 VkSampleCountFlagBits 的
-    * 原值。queue 是这条 D3D12 队列的 PanVK 对象，after_value 是它最后一次提交的
-    * 完成点，0 合法（队列还没有提交过，页表更新排在"到达 0"之后，即立即执行）。
-    * queue 必须非空：本驱动的 kmod 设备建在 D3D12 传输上，页表更新由调用方带
-    * 队列同步点排序，没有设备稀疏上下文，queue 为空时写原因并以 E_INVALIDARG
-    * 拒绝。绑定完成之后
-    * PanVK 把队列的下一个信号点推进到 out_done，下一次提交的信号值从它加一起。
-    * 块大小是 D3D12_SPARSE_TILE_BYTES（64 KiB），与 PanVK 一侧的常量相等（由
-    * d3d12_tile_panvk.c 的编译期断言核对）。
-    *
-    * 返回码按本表的规则折算：内存不足折算成 E_OUTOFMEMORY，其余失败折算成 E_FAIL。
-    * 失败原因由 PanVK 一侧写出；本项自己的参数为空、图像取值不合、绑定两项的
-    * 队列为空、缓冲与图像两个都给或都不给时写一行原因。两个销毁项没有
-    * 返回值。各项在建设备之后、拆逻辑设备之前调用；稀疏对象在绑定它的内存对象之前
-    * 拆，稀疏对象的销毁之前调用方已等到最后一次绑定的完成点。 */
-   HRESULT (*sparse_buffer_create)(struct d3d12_device *dev, uint32_t usage,
-                                   uint64_t size, void **out_buffer,
-                                   struct d3d12_sparse_buffer_info *out_info);
-   void (*sparse_buffer_destroy)(struct d3d12_device *dev, void *buffer);
-   HRESULT (*sparse_image_create)(struct d3d12_device *dev,
-                                  const struct d3d12_image_params *params,
-                                  void **out_image, uint64_t *out_address);
-   void (*sparse_image_destroy)(struct d3d12_device *dev, void *image);
-   HRESULT (*sparse_image_layout)(struct d3d12_device *dev, void *image,
-                                  struct d3d12_sparse_image_layout *out);
-   HRESULT (*sparse_format_props)(struct d3d12_device *dev,
-                                  uint32_t pipe_format, uint32_t sample_count,
-                                  uint32_t usage,
-                                  struct d3d12_sparse_format_props *out);
-   bool (*sparse_features)(struct d3d12_device *dev,
-                           struct d3d12_sparse_features *out);
-   HRESULT (*sparse_bind)(struct d3d12_device *dev, void *queue,
-                          uint64_t after_value,
-                          const struct d3d12_sparse_bind *batch,
-                          uint64_t *out_done);
-   HRESULT (*sparse_bind_repeat)(struct d3d12_device *dev, void *queue,
-                                 uint64_t after_value, void *buffer,
-                                 void *image, void *memory,
-                                 uint64_t memory_offset, uint64_t range,
-                                 uint64_t *out_done);
-   /* 两段着色器的接口（模块文档 rk3588gpu-win/docs/d3d12/cache/shader-cache/ 的"两段的配对"）：
-    * 从一对 PanVK 着色器对象（刚编出的或从缓存读回的）取顶点段硬件变体写的一般
-    * varying 槽与每槽的分量位宽、片元段读的槽与位宽、片元段的 noperspective
-    * 掩码，写进 d3d12_cache_rules.h 的 struct d3d12_cache_stage_interface。建管线
-    * 状态存缓存时由它取顶点段的配对记录，两段都命中时由它取接口交给
-    * d3d12_cache_pair_check。fragment_shader 可为空（管线状态没有片元段），此时
-    * has_pixel 为假、片元一侧全 0。
-    *
-    * 返回码：取到 S_OK；设备或逻辑设备不在、顶点段为空、阶段不对、out 为空时
-    * E_FAIL 并写一行原因（同一原因只写第一次）。实现是 d3d12_shader_panvk.c。 */
-   HRESULT (*gfx_shader_pair_interface)(
-      struct d3d12_device *dev, void *vertex_shader, void *fragment_shader,
-      struct d3d12_cache_stage_interface *out);
-   /* 光线追踪一节（模块文档 rk3588gpu-win/docs/d3d12/advanced/raytracing/）：取构建大小、录
-    * 构建（含内联构建后信息）、录拷贝、录构建后信息、取驱动匹配标识。实现是
-    * d3d12_device_panvk.c 里的对应函数：它们把 T14 的中立结构
-    * （d3d12_rt_rules.h）换成 PanVK 一侧的同形结构（panvk_d3d12.h"光线追踪"
-    * 一节）再转交，PanVK 一侧的实现在 src/panfrost/vulkan/panvk_d3d12_rt.c，
-    * 单测的假后端在 tests/d3d12_fake_backend.c。
-    *
-    * 中立编号与 Vulkan 枚举的取值相同（结构与几何类型、构建与几何标志、顶点
-    * 格式与索引类型、拷贝模式），转接两侧各有编译期断言核对；本头的各项不引
-    * Vulkan 头，加速结构的位置（VkBuffer）按不透明指针传 void *，与内存一节
-    * 同一约定。
-    *
-    * 调用条件：内部逻辑设备启用了 VK_KHR_acceleration_structure 与
-    * VK_KHR_ray_query（物理设备没有报告四个光线追踪扩展时建设备的入口不启用
-    * 它们，各项写原因返回 E_FAIL）。各项在建设备之后、拆逻辑设备之前调用；命令
-    * 缓冲来自命令一节且正在录制。
-    *
-    * 加速结构的目标、源、草稿与构建后信息的源由前端经地址查找表
-    * （d3d12_va_map.h）换出"堆的缓冲 + 偏移"传（loc 的 buffer 是那个堆的后端
-    * 缓冲句柄，offset 是堆内的偏移，size 是堆的大小）；顶点、索引、AABB、实例
-    * 与变换数组的地址仍是 GPU 地址原值。序列化与反序列化的内存一侧交 GPU 地址
-    * 原值（loc 不用）；工具可视化的目的地既交 GPU 地址原值，又把它的一侧位置
-    * 换成"缓冲 + 偏移 + 余下字节数"（那一侧的 size 是余下字节数，不是缓冲的
-    * 总大小）。
-    *
-    * 返回码按本表的规则折算：成功 S_OK；参数不合法或内部逻辑设备没有启用
-    * VK_KHR_acceleration_structure 返回 E_FAIL（原因由 PanVK 一侧写出，本表只回
-    * 答返回码）。录制失败时命令缓冲带错误码，提交时应用取得。
-    * rt_driver_identifier 返回真假（真表示 32 字节已写出）。 */
-   HRESULT (*rt_build_sizes)(struct d3d12_device *dev,
-                             const struct d3d12_rt_build_desc *desc,
-                             struct d3d12_rt_build_sizes *out_sizes);
-   HRESULT (*cmd_rt_build)(struct d3d12_device *dev, void *cmdbuf,
-                           uint32_t info_count,
-                           const struct d3d12_rt_build_args *infos);
-   HRESULT (*cmd_rt_copy)(struct d3d12_device *dev, void *cmdbuf,
-                          const struct d3d12_rt_copy_args *info);
-   HRESULT (*cmd_rt_postbuild_info)(struct d3d12_device *dev, void *cmdbuf,
-                                    const struct d3d12_rt_postbuild_args *info);
-   bool (*rt_driver_identifier)(struct d3d12_device *dev,
-                                unsigned char out[D3D12_RT_IDENTIFIER_BYTES]);
-   /* OMM 数组的三项（D12-ADV-RT 的 T88）：取预建大小（按直方图，PanVK 一侧用
-    * bvh/pan_omm.h 的纯函数）、录构建（按地址，PanVK 一侧调 panvk_omm_record_build）
-    * 与取 OMM 格式的驱动匹配标识（driverUUID 加 OMM 格式的兼容 UUID，与加速结构
-    * 的兼容 UUID 不同）。拷贝、构建后信息与工具可视化复用上面四项：入口只给地址，
-    * 源是加速结构还是 OMM 数组由 GPU 上的头部魔数区分（bvh/copy.comp 与
-    * bvh/decode.comp），前端不判类型。 */
-   HRESULT (*rt_omm_build_sizes)(struct d3d12_device *dev,
-                                 const struct d3d12_rt_omm_build_desc *desc,
-                                 struct d3d12_rt_build_sizes *out_sizes);
-   HRESULT (*cmd_rt_omm_build)(struct d3d12_device *dev, void *cmdbuf,
-                               const struct d3d12_rt_omm_build_args *info);
-   bool (*rt_omm_driver_identifier)(
-      struct d3d12_device *dev, unsigned char out[D3D12_RT_IDENTIFIER_BYTES]);
-   /* 光追管线一节（模块文档 rk3588gpu-win/docs/d3d12/advanced/raytracing/ 的"D3D12 一侧与 PanVK
-    * 一侧的分工"）：建管线或管线库、取组句柄、取组栈大小、销毁。实现是
-    * d3d12_device_panvk.c 里的对应函数：它们把前端的中立结构（本头的
-    * struct d3d12_rt_pipeline_desc）换成 PanVK 一侧的同形结构（panvk_d3d12.h"光追
-    * 管线"一节）再转交，PanVK 一侧的实现在 src/panfrost/vulkan/panvk_d3d12_rt_pipeline.c，
-    * 单测的假后端在 tests/d3d12_fake_backend.c。
-    *
-    * 阶段与组由前端按状态对象的子对象求出（关联只读运行时的函数摘要），每个导出由
-    * 前端经翻译库单独译成一段 SPIR-V；一条状态对象建成一条管线，集合建成管线库并
-    * 由引用它的光追管线经 libraries 链接。标识就是组句柄：它的字节数等于 D3D12 的
-    * 着色器标识（D3D12_RT_IDENTIFIER_BYTES）。
-    *
-    * 调用条件：内部逻辑设备启用了 VK_KHR_ray_tracing_pipeline 与
-    * VK_KHR_pipeline_library（物理设备没有报告两个扩展时建设备的入口不启用它们，
-    * 各项写原因返回 E_FAIL）。建、取两项在建设备之后、拆逻辑设备之前调用；销毁一项
-    * 在引用这条管线的最终管线之后。取组句柄一项的 data 是调用方的内存，data_size
-    * 不小于 group_count × 32。
-    *
-    * 返回码按本表的规则折算：成功 S_OK；参数不合法、扩展没有启用或取值不合时 E_FAIL
-    * （原因由 PanVK 一侧写出，本表只回答返回码）；建与取两项的分配失败回
-    * E_OUTOFMEMORY。取组栈大小一项没有返回码，回答字节数（取不到时为 0）；销毁一项
-    * 没有返回值。 */
-   HRESULT (*rt_pipeline_create)(struct d3d12_device *dev,
-                                 const struct d3d12_rt_pipeline_desc *desc,
-                                 void **out_pipeline);
-   HRESULT (*rt_pipeline_group_handles)(struct d3d12_device *dev,
-                                        void *pipeline, uint32_t first_group,
-                                        uint32_t group_count, void *data,
-                                        uint32_t data_size);
-   uint64_t (*rt_pipeline_group_stack_size)(struct d3d12_device *dev,
-                                            void *pipeline, uint32_t group,
-                                            unsigned group_shader);
-   void (*rt_pipeline_destroy)(struct d3d12_device *dev, void *pipeline);
-   /* 光追命令三项（同一节）：绑光追管线、设栈大小、录一次 TraceRays。它们只记录进
-    * 命令缓冲，绑定点是 PanVK 的光追绑定点（四套集合与推常量经 cmd_bind_heap_sets
-    * 与 cmd_push_root 交下去，阶段位是六个光追阶段之或）。实现是
-    * d3d12_device_panvk.c 里的三个函数，PanVK 一侧在 panvk_d3d12_rt_pipeline.c 的
-    * 光追管线一节，单测的假后端在 tests/d3d12_fake_backend.c。
-    *
-    * 调用条件：逻辑设备已建好；cmdbuf 是这块设备上已开始记录的命令缓冲；绑管线一项
-    * 的 pipeline 是 rt_pipeline_create 建出的最终管线，设栈大小一项的 stack_size 是
-    * 状态对象里的当前值（不小于 1），TraceRays 一项的 desc 非空。三项都在设了管线与
-    * 栈大小之后、结束命令缓冲之前调用。
-    *
-    * 返回码按本表的规则折算：成功 S_OK；参数不合法、扩展没有启用或取值不合时 E_FAIL
-    * （原因由 PanVK 一侧写出，本表只回答返回码）。三项都不做 D3D12 的规范核对：光线
-    * 生成表的 64 字节对齐、步长是 32 的倍数且不超过 4096、三维之积的上限、以及没有设
-    * 光追管线时不录，这四项由前端在调本表之前判。 */
-   HRESULT (*cmd_bind_rt_pipeline)(struct d3d12_device *dev, void *cmdbuf,
-                                   void *pipeline);
-   HRESULT (*cmd_set_rt_stack_size)(struct d3d12_device *dev, void *cmdbuf,
-                                    uint32_t stack_size);
-   HRESULT (*cmd_trace_rays)(struct d3d12_device *dev, void *cmdbuf,
-                             const struct d3d12_rt_trace_rays *desc);
-   /* 间接光追派发一项（同一节）：在 buffer 里 offset 处放着一份
-    * VkTraceRaysIndirectCommand2KHR（四块着色器表的地址、大小、步长与三个维度，
-    * 与 D3D12 的 D3D12_DISPATCH_RAYS_DESC 逐字段同位，104 字节），由 PanVK 一侧按
-    * 缓冲的设备地址加偏移调 vkCmdTraceRaysIndirect2KHR。实现是 d3d12_device_panvk.c
-    * 的 d3d12_panvk_cmd_trace_rays_indirect2，PanVK 一侧是
-    * panvk_d3d12_rt_pipeline.c 的 panvk_d3d12_internal_cmd_trace_rays_indirect2，
-    * 单测的假后端在 tests/d3d12_fake_backend.c。
-    *
-    * 调用条件：逻辑设备已建好；cmdbuf 是这块设备上已开始记录的命令缓冲；已经绑过
-    * 一条最终管线并设过栈大小；buffer 是这块设备上的缓冲，offset 是缓冲内的字节偏移
-    * （Vulkan 要求按 4 字节对齐，前端已核过）；buffer 与 offset 之后至少还有 104
-    * 字节。返回码按本表的规则折算：成功 S_OK；参数为空、扩展或特性没有启用时
-    * E_FAIL（原因由 PanVK 一侧写出）。本表不做 D3D12 的规范核对：三个维度为 0 时
-    * 不派发由 PanVK 一侧的换算着色器按"组数为 0"处理，没有绑光追管线由前端判。 */
-   HRESULT (*cmd_trace_rays_indirect2)(struct d3d12_device *dev, void *cmdbuf,
-                                       void *buffer, uint64_t offset);
+/* 逻辑设备两个 GPU 地址堆的统计（后端表的 address_stats 一项交回，模块文档
+ * rk3588gpu-win/docs/d3d12/memory/gpu-va/）。字段与 PanVK 一侧的
+ * struct panvk_d3d12_address_stats 逐项相同，前端不含 PanVK 的头，另写一份：
+ * - 首窗（驱动内部对象与驱动自建的堆）：as_start、as_size 是区间，as_used 是已用量
+ *   （含挪进预留池的预留范围），as_peak 是峰值，as_largest_free 是最大空洞；
+ * - 数据堆（应用堆与 Vulkan 的 vkAllocateMemory）：data_windows 是已开的数据窗数，
+ *   data_window_max 是单设备上限，data_size 是灌进数据堆的总字节数，data_used 是
+ *   已用量（含按地址开窗后挪进预留池的段），data_peak 是峰值，data_largest_free 是
+ *   最大空洞；
+ * - data_window_size：还能扩数据窗时是一个数据窗能放下的字节数（约 4 GiB），否则
+ *   为 0（退路单窗、没有预留入口）。前端据它判应用堆放不放得下，并决定预留范围与
+ *   给定地址按数据窗口径还是首窗口径处理。
+ * 两个最大空洞只在调用方要求时算，否则为 0。 */
+struct d3d12_address_stats {
+   uint64_t as_start;
+   uint64_t as_size;
+   uint64_t as_used;
+   uint64_t as_peak;
+   uint64_t as_largest_free;
+   uint32_t data_windows;
+   uint32_t data_window_max;
+   uint64_t data_size;
+   uint64_t data_used;
+   uint64_t data_peak;
+   uint64_t data_largest_free;
+   uint64_t data_window_size;
 };
+
+/* 导入失败的原因（struct d3d12_memory_import_info 的 fail），与 PanVK 一侧的
+ * enum panvk_d3d12_import_fail 逐项对应。 */
+enum d3d12_memory_import_fail {
+   D3D12_MEMORY_IMPORT_OK = 0,
+   D3D12_MEMORY_IMPORT_FAIL_PARAMS,
+   D3D12_MEMORY_IMPORT_FAIL_MEMORY_TYPE,
+   D3D12_MEMORY_IMPORT_FAIL_HOST_MEMORY,
+   D3D12_MEMORY_IMPORT_FAIL_VA_HEAP,
+   D3D12_MEMORY_IMPORT_FAIL_VA_AT,
+   D3D12_MEMORY_IMPORT_FAIL_BO_IMPORT,
+   D3D12_MEMORY_IMPORT_FAIL_BO_SIZE,
+   D3D12_MEMORY_IMPORT_FAIL_VM_BIND,
+};
+
+/* 地址取自哪本账（struct d3d12_memory_import_info 的 heap），与 PanVK 一侧的
+ * enum panvk_d3d12_va_heap 逐项对应。 */
+enum d3d12_memory_va_heap {
+   D3D12_MEMORY_VA_HEAP_NONE = 0,
+   D3D12_MEMORY_VA_HEAP_FIRST,
+   D3D12_MEMORY_VA_HEAP_DATA,
+   D3D12_MEMORY_VA_HEAP_POOL,
+};
+
+/* 后端表 memory_import_ex 一项的结果说明：fail 是 enum d3d12_memory_import_fail，
+ * heap 是 enum d3d12_memory_va_heap。成功时 heap 是地址的来源；失败时 heap 是本该
+ * 取址的那本账（应用堆自选地址失败时为 DATA，表示数据堆与首窗都试过），stats 是
+ * 失败时刻两个地址堆的统计（含最大空洞），bo_size 与 va_size 在 BO_SIZE 失败时是
+ * BO 的大小与取址长度。 */
+struct d3d12_memory_import_info {
+   uint32_t fail;
+   uint32_t heap;
+   uint64_t bo_size;
+   uint64_t va_size;
+   struct d3d12_address_stats stats;
+};
+
+/* 设备后端表 struct d3d12_device_backend（主表）的定义在 d3d12_device_backend.h：它是
+ * 本头的分节头，只经本头在这里包含，本头之前的参数结构与前置声明它都用得上。按域的
+ * 五个子表另见 d3d12_cmd_backend.h、d3d12_shader_backend.h、d3d12_rt_backend.h、
+ * d3d12_sparse_backend.h、d3d12_present_backend.h（各自包含本头，本头不含它们）。 */
+#include "d3d12_device_backend.h"
 
 /* 设备级全零顶点缓冲的字节数（与 PanVK 一侧的 PANVK_D3D12_ZERO_VERTEX_BUFFER_SIZE
  * 相等，由 d3d12_device_panvk.c 的编译期断言核对）。未绑定槽与零绑定按偏移 0、
@@ -2057,6 +870,24 @@ struct d3d12_reserved_init_record {
    void *queue;
    uint64_t point;
    uint64_t serial;
+};
+
+/* rk3588gpu-win（UMC-KMOD.T564）：提交点提供者与命令池点表用的稳定队列槽。
+ * 键是槽的地址（&dev->retire_slots[i]），随设备存活、不随单条队列销毁而失效：
+ * 队列拆除前先把槽标 GONE 并清掉后端队列/完成时间线句柄（此后判点按已完成，
+ * 不再解引用已释放的 PanVK 队列与信号量），槽可在下次建队时复用。state 与两个
+ * 句柄由 queue_list_lock 保护（判点取共享、建拆队列取独占）；槽数与非视频队列
+ * 快照上限一致。 */
+#define D3D12_RETIRE_SLOT_COUNT 64u
+enum d3d12_retire_slot_state {
+   D3D12_RETIRE_SLOT_FREE = 0,
+   D3D12_RETIRE_SLOT_ACTIVE = 1,
+   D3D12_RETIRE_SLOT_GONE = 2,
+};
+struct d3d12_retire_slot {
+   LONG state;
+   void *backend_queue;
+   void *completion;
 };
 
 /* 设备对象：就地构造在 hDrvDevice.pDrvPrivate 指向的私有内存里，大小由
@@ -2141,6 +972,11 @@ struct d3d12_device {
    volatile LONG log_cpu_dheap_created;
    volatile LONG log_cpu_dheap_destroyed;
    volatile LONG log_dheap_not_offered;
+   /* 两个 GPU 地址堆的跨档行（模块文档 rk3588gpu-win/docs/d3d12/memory/gpu-va/ 的
+    * "跨档行"）已写过哪些档：第 0～3 位是首窗的 50/75/90/95%，第 4～7 位是数据堆
+    * 的同四档。建堆导入之后按后端的 address_stats 算出已到的档，新跨过的位用
+    * InterlockedOr 占住，占到的那次写一行，每位每台设备只写一行。随设备对象清零。 */
+   volatile LONG va_levels_logged;
    /* 运行时的着色器缓存（模块文档 rk3588gpu-win/docs/d3d12/cache/shader-cache/）：运行时经扩
     * 展特性表的 pfnEnableExtendedFeature 启用 D3D12DDI_FEATURE_0021_SHADERCACHING
     * （特性号 4）、经 pfnSetExtendedFeatureCallbacks 交来表类型 10 的回调表。这两
@@ -2262,11 +1098,17 @@ struct d3d12_device {
    volatile LONG reserved_tier_cache;
    /* 已建成的 3D、计算与复制队列（不含视频上下文组的队列）的链表，由
     * d3d12_queue.c 在建成时挂上、拆队列时摘下。拆堆时要借一条队列改页表
-    * （d3d12_queue_borrow_any），从这里取。queue_list_lock 保护链表；借用期间持
-    * 共享锁，拆队列的摘链因此等到借用结束。锁次序：queue_list_lock → 队列的提交锁
-    * → reserved_lock，没有反序的路径。零值即空链表与 SRWLOCK_INIT。 */
+    * （d3d12_queue_borrow_any），从这里取。queue_list_lock 保护链表与提交点槽；
+    * 借用改为在锁内给队列记借用计数（queue_list_cv 用于拆队列等借用结束），
+    * 借用期间不持链表锁，因此提交内对链表/槽的共享取锁不会再嵌套在借用持有下。
+    * 锁次序：队列的提交锁 → queue_list_lock（判点/快照的共享读）；独占者（摘链、
+    * 标槽、借用增减）都是叶子。零值即空链表与 SRWLOCK_INIT。 */
    SRWLOCK queue_list_lock;
+   CONDITION_VARIABLE queue_list_cv;
    struct d3d12_queue *queue_list_head;
+   /* 提交点稳定槽（见上面的 struct d3d12_retire_slot）：键是指向这里某一项的
+    * 指针，由 d3d12_queue.c 建队列时占槽，拆队列时标 GONE。 */
+   struct d3d12_retire_slot retire_slots[D3D12_RETIRE_SLOT_COUNT];
    /* 着色器可见描述符堆的 GPU 句柄序号（模块文档
     * rk3588gpu-win/docs/d3d12/binding/descriptor-heaps/ 的"GPU 句柄"）：句柄的高 32 位是这个
     * 序号，低 32 位是下标乘 64。序号从 1 起，0 留给 CPU 侧堆（没有 GPU 句柄）。
@@ -2385,11 +1227,20 @@ d3d12_device_shader_caps(struct d3d12_device *dev);
 void
 d3d12_device_set_backend_for_test(const struct d3d12_device_backend *backend);
 
+/* 本设备挂的是不是真的 PanVK 设备后端（d3d12_device_backend_panvk）。提交点
+ * 判读用它区分生产设备（槽里的完成时间线句柄直读 monitored fence）与单测的假
+ * 后端（回退到假后端的 queue_point_done 替身）；也用于只在真后端上注册 PanVK
+ * 提交点提供者。 */
+bool
+d3d12_device_backend_is_panvk(const struct d3d12_device *dev);
+
 /* 设备的内核设备：建设备期间挂在上面 struct d3d12_device 的 kmod_device 一项，
- * 交进内部物理设备之后归物理设备，由 d3d12_device_panvk.c 从这里读回（前端不解
- * 引用物理设备，那是 PanVK 一侧的结构）。呈现时长的查询一类要发渲染类 Escape 的
- * 前端入口用它作 kmod 入口的设备参数。还没建出来、已随设备销毁、或单测把设备对象
- * 清零时返回 NULL。 */
+ * 交进内部物理设备之后归物理设备，由本入口从那里读回（实现在
+ * d3d12_present_panvk.c；前端不解引用物理设备，那是 PanVK 一侧的结构）。呈现时长的
+ * 查询一类要发渲染类 Escape 的前端入口，以及视频的映射、上下文组、编码执行与 IEP2
+ * 几份文件，都用它作 kmod 入口的设备参数。还没建出来、已随设备销毁、或单测把设备
+ * 对象清零时返回 NULL。前端库（libd3d12umd_fe）的文件经后端表的 kmod_device_get
+ * 取，不直调本函数；直调只在同属 PanVK 一侧库的视频文件里。 */
 struct pan_kmod_dev *
 d3d12_panvk_kmod_device(struct d3d12_device *dev);
 

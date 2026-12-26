@@ -48,14 +48,17 @@
 #include "d3d12_cmd_pool.h"
 
 #include <malloc.h>
+#include <stdio.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_heap_rules.h"
 #include "d3d12_log.h"
+#include "d3d12_queue.h"
 #include "d3d12_video_list.h"
 
 /* 临时缓冲的块大小：每块 64 KiB。 */
@@ -119,6 +122,14 @@ struct d3d12_cmd_cpu_block {
    uint64_t used;
 };
 
+/* 每池可记的后端队列条数：一台设备的 3D、计算、复制与视频队列合计在十几条
+ * 以内；点写完满时先摘掉已完成的项，仍满则写一行原因并放弃这一条（不占更多
+ * 私有内存，对象须装进单测给的 512 字节）。 */
+#define D3D12_CMD_POOL_POINT_SLOTS 16u
+
+/* 拆池等最后提交点的时限，与保留资源拆队列等的时限同值（10 秒）。 */
+#define D3D12_CMD_POOL_WAIT_MS 10000u
+
 /* 池对象：字段对模块外不透明。recording_list 是正在录制的 3D 列表，
  * video_recording 是正在录制的视频列表（两者互斥）：池销毁时分别经
  * d3d12_cmd_list_pool_destroyed 与 d3d12_video_list_pool_destroyed 通知它。
@@ -156,6 +167,34 @@ struct d3d12_cmd_pool {
    uint64_t cpu_bytes;
    int cpu_fail_for_test; /* 单测注入：非 0 时下一次分配返回 NULL */
    struct d3d12_cmd_query_set query_sets[D3D12_CMD_QUERY_SET_COUNT];
+   /* 提交完成点（ISS-UMC-KMOD-T564）：队列在后端提交成功后按后端队列记下本池的
+    * 最后提交点；池复位、取用与销毁据此判断 GPU 是否还可能读池里的命令缓冲。
+    * points 每项记一个后端队列与该池在它上面最后一次提交的点（0 表示空项），
+    * 由进程内 cmd_pool_registry_lock 保护；registry_next 把建出的池串成链表，
+    * 拆队列时据此清掉指向该队列的点。pending_reset 表示一次被完成点闸推迟的
+    * 池复位：pending_used_head 是当时待回收的"已用"链表，点完成后补做后端复位
+    * 并把两条"已用"链表一并移入"空闲"。（字段放在对象末尾，保持对象在单测
+    * 给的 512 字节私有内存之内。） */
+   struct d3d12_cmd_pool_point {
+      void *queue;        /* 队列键（真设备的稳定提交点槽地址，不随后端队列释放悬空；
+                           * 单测假后端是假队列指针），也是日志里的队列 */
+      uint64_t point;     /* 最后一次交出的提交点；0 表示空项 */
+   } points[D3D12_CMD_POOL_POINT_SLOTS];
+   struct d3d12_cmd_pool_cmdbuf *pending_used_head;
+   struct d3d12_cmd_pool *registry_next;
+   bool pending_reset;
+   /* 提交点表满且摘不出已完成项（同一池被超过 D3D12_CMD_POOL_POINT_SLOTS 个不同
+    * 后端队列提交，D3D12 下达不到）：被丢下的新点无法单独记录，这个池从此按"有未
+    * 证明完成的提交"处理——复位与销毁一律走未完成路径，绝不提前释放（不丢点、
+    * 不误判安全）。 */
+   bool points_overflow;
+   /* 复位世代号与已 Close 未提交列表计数（ISS-UMC-KMOD-T564 的 B2）：reset_gen
+    * 建出时与每次 pfnResetCommandPool 被受理时取进程内单调计数的新值（不复用，
+    * 防池销毁后私有内存被复用与旧列表相撞）；closed_unsubmitted 只用于复位/销毁
+    * 的计数原因行。两者由 cmd_pool_registry_lock 保护读写（提交/关闭/复位可能
+    * 在不同线程）。字段放末尾，保持对象在 512 字节私有内存之内。 */
+   uint32_t reset_gen;
+   uint32_t closed_unsubmitted;
 };
 
 /* 录制器对象：只记 QueueFlags 的原值与目标池，不持有后端对象。target 非空时
@@ -171,6 +210,29 @@ struct d3d12_cmd_recorder {
 /* 录制器链表（池的 recorders 与录制器的 target、next_on_target）的锁，进程内
  * 一把。锁内只改链表与这两个字段，不写日志、不调其它模块。 */
 static SRWLOCK cmd_recorder_link_lock = SRWLOCK_INIT;
+
+/* 建出的池的进程内链表与每池提交点的锁（见 struct d3d12_cmd_pool 末尾）。
+ * 锁内只改链表与 points/pending 标志；查完成点的后端调用也在锁内做（拆队列时
+ * 清指向已释放队列的点与此互斥，调用方不会碰到已释放的后端队列）。 */
+static SRWLOCK cmd_pool_registry_lock = SRWLOCK_INIT;
+static struct d3d12_cmd_pool *cmd_pool_registry_head;
+
+/* 池复位世代号的进程内单调来源（只增、跳过 0）：池建出与每次 pfnResetCommandPool
+ * 被受理时取一个值，池销毁之后不复用。须持 cmd_pool_registry_lock 调用。 */
+static LONG cmd_pool_generation_seq;
+
+static uint32_t
+cmd_pool_next_generation_locked(void)
+{
+   LONG v = InterlockedIncrement(&cmd_pool_generation_seq);
+
+   if ((uint32_t)v == 0u)
+      v = InterlockedIncrement(&cmd_pool_generation_seq);
+   return (uint32_t)v;
+}
+
+/* 拆池等提交点的时限：缺省 D3D12_CMD_POOL_WAIT_MS，单测可注入更短的时限。 */
+static unsigned cmd_pool_wait_limit_ms = D3D12_CMD_POOL_WAIT_MS;
 
 /* 录制器从目标池的 recorders 链表上摘下，目标清空。目标池此时一定还在：池
  * 销毁时先清掉全部以它为目标的录制器。须持 cmd_recorder_link_lock。 */
@@ -212,6 +274,32 @@ d3d12_cmd_query_pools_reset(struct d3d12_cmd_pool *pool);
 
 static void
 d3d12_cmd_query_pools_teardown(struct d3d12_cmd_pool *pool);
+
+/* 提交完成点闸的助手（定义在文件后半）：建拆/复位要用的先在这里声明。 */
+static void
+cmd_pool_registry_link(struct d3d12_cmd_pool *pool);
+
+static void
+cmd_pool_registry_unlink(struct d3d12_cmd_pool *pool);
+
+static HRESULT
+cmd_pool_points_status(struct d3d12_cmd_pool *pool, void **out_queue,
+                       uint64_t *out_point);
+
+static void
+cmd_pool_log_reset_gate(struct d3d12_cmd_pool *pool, void *queue, uint64_t point,
+                        HRESULT hr);
+
+static void
+cmd_pool_log_closed_unsubmitted(const char *entry, struct d3d12_cmd_pool *pool,
+                                uint32_t closed);
+
+static HRESULT
+cmd_pool_finish_reset(struct d3d12_cmd_pool *pool, const char *entry);
+
+static bool
+cmd_pool_wait_points(struct d3d12_cmd_pool *pool, struct d3d12_device *dev,
+                     const char *entry);
 
 SIZE_T
 d3d12_cmd_pool_private_size(void)
@@ -275,7 +363,7 @@ d3d12_cmd_pool_create(D3D12DDI_HDEVICE hDevice,
       return err.hr;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_pool_create == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_pool_create == NULL) {
       D3D12_LOG_ONCE("no command pool backend",
                      "pfnCreateCommandPool: this build has no command backend, "
                      "command pool %p is not created, return E_FAIL "
@@ -283,7 +371,7 @@ d3d12_cmd_pool_create(D3D12DDI_HDEVICE hDevice,
       return E_FAIL;
    }
 
-   hr = dev->backend->cmd_pool_create(dev, &backend_pool);
+   hr = dev->backend->cmd->cmd_pool_create(dev, &backend_pool);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend command pool create failed",
                      "pfnCreateCommandPool: command pool %p not created: "
@@ -291,14 +379,19 @@ d3d12_cmd_pool_create(D3D12DDI_HDEVICE hDevice,
                      (void *)pool, (unsigned long)hr);
       /* 失败收尾也调一次后端拆池：后端对空池什么也不做，建与拆的调用因此
        * 总是成对（allocators/design.md"生命周期"）。 */
-      if (dev->backend->cmd_pool_destroy != NULL)
-         dev->backend->cmd_pool_destroy(dev, backend_pool);
+      if (dev->backend->cmd->cmd_pool_destroy != NULL)
+         dev->backend->cmd->cmd_pool_destroy(dev, backend_pool);
       return hr;
    }
 
    pool->magic = D3D12_CMD_POOL_MAGIC;
    pool->dev = dev;
    pool->backend_pool = backend_pool;
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   InterlockedExchange((volatile LONG *)&pool->reset_gen,
+                       (LONG)cmd_pool_next_generation_locked());
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+   cmd_pool_registry_link(pool);
 
    d3d12_log_first("pfnCreateCommandPool", "created",
                    "pfnCreateCommandPool: command pool %p "
@@ -336,6 +429,72 @@ d3d12_cmd_pool_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPoo
       return;
    }
 
+   /* 池里还有已 Close 未提交的列表：销毁合法（列表随池作废，之后提交由世代校验
+    * 拒绝），写一行计数原因（关键行一次，之后详细行），不阻断销毁。 */
+   {
+      uint32_t closed = d3d12_cmd_pool_closed_unsubmitted(pool);
+
+      if (closed != 0u)
+         cmd_pool_log_closed_unsubmitted("pfnDestroyCommandPool", pool, closed);
+   }
+
+   /* 先等本池最后一个提交点：命令缓冲与它的 BO 仍可能在 GPU 上读（ISS-
+    * UMK-KMOD-T564 的根因是池复位/销毁在完成点之前 unmap）。设备已移除时 GPU
+    * 不再执行，跳过等待直接拆。等不到（查询失败或超时）按拆队列的惯例留下不
+    * 拆：仍通知列表与录制器丢掉池指针（私有内存随后由运行时释放），但不调后端
+    * 拆池、不拆临时缓冲/CPU 区/查询池，写一行原因后返回。 */
+   if (pool->pending_reset && pool->used_head == NULL) {
+      void *q = NULL;
+      uint64_t p = 0u;
+
+      if (cmd_pool_points_status(pool, &q, &p) == S_OK)
+         (void)cmd_pool_finish_reset(pool, "pfnDestroyCommandPool");
+   }
+   if (!d3d12_device_is_removed(dev) &&
+       !cmd_pool_wait_points(pool, dev, "pfnDestroyCommandPool")) {
+      if (pool->recording_list != NULL) {
+         struct d3d12_cmd_list *list = pool->recording_list;
+
+         pool->recording_list = NULL;
+         d3d12_cmd_list_pool_destroyed(list, pool);
+      }
+      if (pool->video_recording != NULL) {
+         void *list = pool->video_recording;
+
+         pool->video_recording = NULL;
+         d3d12_video_list_pool_destroyed(list, pool);
+      }
+      AcquireSRWLockExclusive(&cmd_recorder_link_lock);
+      while (pool->recorders != NULL) {
+         struct d3d12_cmd_recorder *recorder = pool->recorders;
+
+         pool->recorders = recorder->next_on_target;
+         recorder->target = NULL;
+         recorder->next_on_target = NULL;
+         cleared++;
+      }
+      ReleaseSRWLockExclusive(&cmd_recorder_link_lock);
+      if (cleared != 0)
+         d3d12_log_verbose("pfnDestroyCommandPool: command pool %p: %u command "
+                           "recorder(s) lose their target", (void *)pool,
+                           cleared);
+      cmd_pool_registry_unlink(pool);
+      pool->magic = 0;
+      pool->backend_pool = NULL;
+      pool->free_head = NULL;
+      pool->used_head = NULL;
+      pool->pending_used_head = NULL;
+      pool->recording_list = NULL;
+      pool->video_recording = NULL;
+      pool->scratch_blocks = NULL;
+      pool->scratch_current = NULL;
+      pool->scratch_bytes = 0;
+      pool->cpu_blocks = NULL;
+      pool->cpu_current = NULL;
+      pool->cpu_bytes = 0;
+      return;
+   }
+
    /* 有列表正在录制时照样销毁：命令缓冲由后端随池一并收回（design.md"命令
     * 缓冲的归属"）。先通知这张列表丢掉池与命令缓冲的指针，再清掉以本池为
     * 目标的录制器的目标：池的私有内存在本入口返回之后由运行时释放，之后列表
@@ -367,8 +526,10 @@ d3d12_cmd_pool_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPoo
                         "recorder(s) lose their target", (void *)pool,
                         cleared);
 
-   if (dev->backend != NULL && dev->backend->cmd_pool_destroy != NULL)
-      dev->backend->cmd_pool_destroy(dev, pool->backend_pool);
+   cmd_pool_registry_unlink(pool);
+
+   if (dev->backend != NULL && dev->backend->cmd->cmd_pool_destroy != NULL)
+      dev->backend->cmd->cmd_pool_destroy(dev, pool->backend_pool);
 
    /* 临时缓冲的块不依赖 PanVK 命令池，随池一并拆掉：先拆缓冲、再拆堆、最后释放
     * 结点。 */
@@ -396,11 +557,17 @@ d3d12_cmd_pool_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPoo
       next = node->next;
       HeapFree(GetProcessHeap(), 0, node);
    }
+   for (node = pool->pending_used_head; node != NULL; node = next) {
+      next = node->next;
+      HeapFree(GetProcessHeap(), 0, node);
+   }
 
    pool->magic = 0;
    pool->backend_pool = NULL;
    pool->free_head = NULL;
    pool->used_head = NULL;
+   pool->pending_used_head = NULL;
+   pool->pending_reset = false;
    pool->recording_list = NULL;
    pool->video_recording = NULL;
    pool->scratch_blocks = NULL;
@@ -416,8 +583,8 @@ d3d12_cmd_pool_reset(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPool)
 {
    struct d3d12_device *dev = (struct d3d12_device *)hDevice.pDrvPrivate;
    struct d3d12_cmd_pool *pool;
-   struct d3d12_cmd_pool_cmdbuf *node;
-   uint32_t recycled;
+   void *queue = NULL;
+   uint64_t point = 0u;
    HRESULT hr;
 
    if (dev == NULL) {
@@ -453,52 +620,52 @@ d3d12_cmd_pool_reset(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPool)
       return;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_pool_reset == NULL) {
-      D3D12_LOG_ONCE("no command pool backend",
-                     "pfnResetCommandPool: this build has no command backend, "
-                     "command pool %p is not reset", (void *)pool);
+   /* 复位被受理（含下面被点闸推迟的情形）：池的逻辑世代前进，此前录制的列表
+    * 此后提交按违约整批拒绝（B2）；已 Close 未提交的计数清零（旧列表随复位
+    * 作废）。池里有已 Close 未提交的列表不阻断合法复位，只写一行计数原因。 */
+   {
+      uint32_t closed;
+
+      AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+      closed = (uint32_t)InterlockedExchange(
+         (volatile LONG *)&pool->closed_unsubmitted, 0);
+      InterlockedExchange((volatile LONG *)&pool->reset_gen,
+                          (LONG)cmd_pool_next_generation_locked());
+      ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+      if (closed != 0u)
+         cmd_pool_log_closed_unsubmitted("pfnResetCommandPool", pool, closed);
+   }
+
+   /* 提交完成点闸（ISS-UMC-KMOD-T564）：本池最后一个提交点还没完成时不调后端
+    * cmd_pool_reset，也不把"已用"移入"空闲"或复位临时缓冲/CPU 区/查询池——这些
+    * 动作会把仍被 GPU 读的命令缓冲与 BO 交给下一张命令缓冲重写或直接 unmap。
+    * 把待回收的"已用"链表挂到 pending_used_head（已有待回收的接在其后），记下
+    * 待补做的复位；清掉录制登记，写一行 E 级原因（池、点、队列）。 */
+   hr = cmd_pool_points_status(pool, &queue, &point);
+   if (hr != S_OK) {
+      if (pool->used_head != NULL) {
+         struct d3d12_cmd_pool_cmdbuf *tail = pool->used_head;
+
+         while (tail->next != NULL)
+            tail = tail->next;
+         tail->next = pool->pending_used_head;
+         pool->pending_used_head = pool->used_head;
+         pool->used_head = NULL;
+      }
+      pool->pending_reset = true;
+      /* 复位已受理：录制登记清掉，应用此后从池里取用的新命令缓冲走 available
+       * 的空闲链表或新建（不经待回收的已用缓冲）。 */
+      pool->recording_list = NULL;
+      pool->video_recording = NULL;
+      cmd_pool_log_reset_gate(pool, queue, point, hr);
       return;
    }
 
-   hr = dev->backend->cmd_pool_reset(dev, pool->backend_pool);
-   if (FAILED(hr)) {
-      D3D12_LOG_ONCE("backend command pool reset failed",
-                     "pfnResetCommandPool: command pool %p is not reset: "
-                     "backend cmd_pool_reset returned HRESULT 0x%08lx",
-                     (void *)pool, (unsigned long)hr);
+   /* 点已完成（含没有记录）：正常复位。若此前有一次待补做的复位，它的待回收
+    * 链表与本次的已用链表在这里一并移入空闲（一次后端复位就够）。 */
+   hr = cmd_pool_finish_reset(pool, "pfnResetCommandPool");
+   if (FAILED(hr))
       return;
-   }
-
-   /* "已用"链表整体移入"空闲"链表：旧命令缓冲的句柄留在结点上，下次取用时
-    * 作为复用句柄交给后端。 */
-   recycled = 0;
-   node = pool->used_head;
-   while (node != NULL) {
-      struct d3d12_cmd_pool_cmdbuf *next = node->next;
-
-      node->next = pool->free_head;
-      pool->free_head = node;
-      recycled++;
-      node = next;
-   }
-   pool->used_head = NULL;
-   pool->resets++;
-
-   /* 临时缓冲的每块回到起点：复位之后 GPU 已完成之前的命令，块里的参数不再
-    * 需要（design.md"临时缓冲"）。 */
-   d3d12_cmd_scratch_reset(pool);
-
-   /* CPU 内存区同样回到起点：64 KiB 的块保留，单独的大块释放（视频命令列表的
-    * 记录与参数块只在池复位之前有效）。 */
-   d3d12_cmd_cpu_reset(pool);
-
-   /* 两组查询池各自整池复位：复位之后 GPU 已完成之前的命令，各段的结果也都汇集
-    * 完（命令列表关闭时汇集），槽可以重新用。 */
-   d3d12_cmd_query_pools_reset(pool);
-
-   d3d12_log_verbose("pfnResetCommandPool: command pool %p reset: %lu command "
-                     "buffer(s) recycled",
-                     (void *)pool, (unsigned long)recycled);
 }
 
 SIZE_T
@@ -678,6 +845,543 @@ d3d12_cmd_recorder_set_command_pool_as_target(
                      (void *)pool);
 }
 
+/* ---- 提交完成点闸（ISS-UMC-KMOD-T564） ------------------------------------ */
+
+/* 把建出的池挂上进程内链表。调用方刚写好魔数与设备、尚未返回成功。 */
+static void
+cmd_pool_registry_link(struct d3d12_cmd_pool *pool)
+{
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   pool->registry_next = cmd_pool_registry_head;
+   cmd_pool_registry_head = pool;
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+}
+
+/* 从进程内链表摘下并清空提交点。池销毁（含超时留下不拆）与找池时都按它走；
+ * 摘掉之后别的线程再经列表里的旧池指针来记点只会找不到、不碰内存。 */
+static void
+cmd_pool_registry_unlink(struct d3d12_cmd_pool *pool)
+{
+   struct d3d12_cmd_pool **link;
+   uint32_t i;
+
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (link = &cmd_pool_registry_head; *link != NULL;
+        link = &(*link)->registry_next) {
+      if (*link == pool) {
+         *link = pool->registry_next;
+         break;
+      }
+   }
+   pool->registry_next = NULL;
+   for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+      pool->points[i].queue = NULL;
+      pool->points[i].point = 0u;
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+}
+
+/* 查本池记录的全部提交点（调用方持 cmd_pool_registry_lock）：全部完成（或没有
+ * 记录）返回 S_OK 并摘掉已完成的项；有点未完成返回 S_FALSE；后端查询失败返回
+ * 失败码。未完成的（或失败的那个）队列与点在 *out_queue、*out_point 交出，供
+ * 原因行使用。设备已没有点查询入口时按未完成处理（不能证明 GPU 已读完）。 */
+/* 查本池全部提交点：点表的键是真设备的稳定提交点槽（不随后端队列释放悬空，
+ * 判点直读完成时间线、纯 CPU 不进内核；单测假键走假后端替身）。锁内复制点表 →
+ * 锁外逐条经 d3d12_queue_point_done_key 查 → 锁内把已完成的项清掉，不在全局
+ * 注册表锁内做阻塞等待。并发新记的点不在本次副本里，下一次查询会看到（只保守
+ * 不漏）。设备已没有点查询入口时按未完成处理（不能证明 GPU 已读完）；点表溢出
+ * 的池保守按未完成上报，直到池摘出注册表（销毁）。未完成或查询失败的队列与点
+ * 在 *out_queue、*out_point 交出，供原因行使用。 */
+static HRESULT
+cmd_pool_points_status(struct d3d12_cmd_pool *pool, void **out_queue,
+                       uint64_t *out_point)
+{
+   struct {
+      void *queue;
+      uint64_t point;
+   } snap[D3D12_CMD_POOL_POINT_SLOTS];
+   bool completed[D3D12_CMD_POOL_POINT_SLOTS];
+   struct d3d12_device *dev = pool->dev;
+   HRESULT result = S_OK;
+   void *q = NULL;
+   uint64_t p = 0u;
+   uint32_t n = 0, i;
+   bool overflow;
+
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   overflow = pool->points_overflow;
+   for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+      if (pool->points[i].point == 0u)
+         continue;
+      snap[n].queue = pool->points[i].queue;
+      snap[n].point = pool->points[i].point;
+      completed[n] = false;
+      n++;
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+
+   for (i = 0; i < n; i++) {
+      HRESULT hr;
+
+      if (dev == NULL || dev->backend == NULL ||
+          dev->backend->queue_point_done == NULL)
+         hr = S_FALSE;
+      else
+         hr = d3d12_queue_point_done_key(dev, snap[i].queue, snap[i].point);
+      if (hr == S_OK) {
+         completed[i] = true;
+         continue;
+      }
+      if (hr == S_FALSE) {
+         /* 点表溢出（result 已置 S_FALSE 但没有队列与点）时也补上第一个未完成
+          * 的项，原因行据此写出真实的队列与点。 */
+         if (result == S_OK)
+            result = S_FALSE;
+         if (q == NULL) {
+            q = snap[i].queue;
+            p = snap[i].point;
+         }
+      } else {
+         /* 查询失败优先于未完成上报：调用方按"不能证明完成"处理，原因行里带
+          * 失败的返回码。 */
+         if (result == S_OK || result == S_FALSE) {
+            result = hr;
+            q = snap[i].queue;
+            p = snap[i].point;
+         }
+      }
+   }
+
+   if (overflow && result == S_OK)
+      result = S_FALSE;
+
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (i = 0; i < n; i++) {
+      uint32_t k;
+
+      if (!completed[i])
+         continue;
+      for (k = 0; k < D3D12_CMD_POOL_POINT_SLOTS; k++) {
+         if (pool->points[k].queue == snap[i].queue &&
+             pool->points[k].point == snap[i].point) {
+            pool->points[k].queue = NULL;
+            pool->points[k].point = 0u;
+            break;
+         }
+      }
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+
+   if (out_queue != NULL)
+      *out_queue = q;
+   if (out_point != NULL)
+      *out_point = p;
+   return result;
+}
+
+/* 池复位/销毁时池里有已 Close 未提交的列表的计数原因行：第一次写关键行，之后
+ * 只在详细开关下写；汇总行照常计次。不是 E 级：合法复位/销毁不阻断，旧列表之后
+ * 若被提交由提交入口的世代校验整批拒绝。 */
+static void
+cmd_pool_log_closed_unsubmitted(const char *entry, struct d3d12_cmd_pool *pool,
+                                uint32_t closed)
+{
+   char key[96];
+
+   snprintf(key, sizeof(key), "pool %p closed unsubmitted", (void *)pool);
+   d3d12_log_first(entry, key,
+                   "%s: command pool %p: %u closed command list(s) were not "
+                   "submitted; the pool %s discards them and any later "
+                   "submission of such a list is rejected",
+                   entry, (void *)pool, closed,
+                   strcmp(entry, "pfnDestroyCommandPool") == 0 ? "destroy"
+                                                              : "reset");
+}
+
+/* 复位点的 E 级原因行：同一池、同一队列、同一点只写第一次（之后只计数；
+ * 详细开关打开时写详细行）。键里带池、队列与点，不同的点各自留下第一行。 */
+static void
+cmd_pool_log_reset_gate(struct d3d12_cmd_pool *pool, void *queue, uint64_t point,
+                        HRESULT hr)
+{
+   char key[128];
+
+   if (SUCCEEDED(hr)) {
+      snprintf(key, sizeof(key), "pool %p queue %p point %llu pending",
+               (void *)pool, queue, (unsigned long long)point);
+      if (d3d12_log_count("pfnResetCommandPool", key) > 1)
+         return;
+      d3d12_log_error("pfnResetCommandPool: command pool %p: the last "
+                      "submission point %llu of queue %p is not complete, the "
+                      "pool is not reset now: the reset is pending until that "
+                      "point completes, the used command buffer(s) are kept",
+                      (void *)pool, (unsigned long long)point, queue);
+   } else {
+      snprintf(key, sizeof(key), "pool %p queue %p point %llu hr 0x%08lx",
+               (void *)pool, queue, (unsigned long long)point,
+               (unsigned long)hr);
+      if (d3d12_log_count("pfnResetCommandPool", key) > 1)
+         return;
+      d3d12_log_error("pfnResetCommandPool: command pool %p: reading the last "
+                      "submission point %llu of queue %p failed (HRESULT "
+                      "0x%08lx), the pool is not reset now: the reset is "
+                      "pending, the used command buffer(s) are kept",
+                      (void *)pool, (unsigned long long)point, queue,
+                      (unsigned long)hr);
+   }
+}
+
+/* 做一次后端池复位与池内收尾：经后端 cmd_pool_reset（flags 0）复位 PanVK
+ * 命令池，把"已用"和推迟复位待回收的两条链表一并移入"空闲"，再复位临时缓冲、
+ * CPU 内存区与两组查询池，累计复位次数加一，清掉 pending_reset。后端复位失败
+ * 或后端缺失时写一行原因、什么都不动、返回失败（pending_reset 保持原状）。 */
+static HRESULT
+cmd_pool_finish_reset(struct d3d12_cmd_pool *pool, const char *entry)
+{
+   struct d3d12_device *dev = pool->dev;
+   struct d3d12_cmd_pool_cmdbuf *node;
+   uint32_t recycled = 0;
+   HRESULT hr;
+
+   if (dev == NULL || dev->backend == NULL ||
+       dev->backend->cmd->cmd_pool_reset == NULL) {
+      D3D12_LOG_ONCE("no command pool backend",
+                     "%s: this build has no command backend, command pool %p "
+                     "is not reset", entry, (void *)pool);
+      return E_FAIL;
+   }
+   hr = dev->backend->cmd->cmd_pool_reset(dev, pool->backend_pool);
+   if (FAILED(hr)) {
+      D3D12_LOG_ONCE("backend command pool reset failed",
+                     "%s: command pool %p is not reset: backend cmd_pool_reset "
+                     "returned HRESULT 0x%08lx", entry, (void *)pool,
+                     (unsigned long)hr);
+      return hr;
+   }
+
+   node = pool->used_head;
+   while (node != NULL) {
+      struct d3d12_cmd_pool_cmdbuf *next = node->next;
+
+      node->next = pool->free_head;
+      pool->free_head = node;
+      recycled++;
+      node = next;
+   }
+   pool->used_head = NULL;
+   node = pool->pending_used_head;
+   while (node != NULL) {
+      struct d3d12_cmd_pool_cmdbuf *next = node->next;
+
+      node->next = pool->free_head;
+      pool->free_head = node;
+      recycled++;
+      node = next;
+   }
+   pool->pending_used_head = NULL;
+   pool->pending_reset = false;
+   pool->resets++;
+
+   /* 临时缓冲、CPU 内存区与两组查询池同样在点完成后才回到起点（推迟复位期间
+    * 它们在主机上保持原状，新的录制继续从当前位置往后分配）。 */
+   d3d12_cmd_scratch_reset(pool);
+   d3d12_cmd_cpu_reset(pool);
+   d3d12_cmd_query_pools_reset(pool);
+
+   d3d12_log_verbose("%s: command pool %p reset: %lu command buffer(s) "
+                     "recycled", entry, (void *)pool,
+                     (unsigned long)recycled);
+   return S_OK;
+}
+
+/* 推迟复位的补做：点已完成、池里还没有复位之后新取用的命令缓冲（used_head 为
+ * 空）时，补做后端复位并把待回收链表移入"空闲"。有 newer 命令缓冲时不补做：
+ * 后端 cmd_pool_reset 会连同它们一起复位，而它们可能已录制好等提交；留下
+ * pending_reset，下一次池复位或池销毁再收。返回真表示补做成功。 */
+static bool
+cmd_pool_complete_pending(struct d3d12_cmd_pool *pool, const char *entry)
+{
+   void *q = NULL;
+   uint64_t p = 0u;
+   HRESULT hr;
+
+   if (!pool->pending_reset)
+      return false;
+   hr = cmd_pool_points_status(pool, &q, &p);
+   if (hr != S_OK || pool->used_head != NULL)
+      return false;
+   return SUCCEEDED(cmd_pool_finish_reset(pool, entry));
+}
+
+/* 等本池全部提交点完成：时限内逐毫秒查一次（后端只提供点是否完成的查询）。
+ * 没有记录时一次后端调用也不做（正常路径零额外开销）。全部完成返回真；查询
+ * 失败或超过时限写一行 E 级原因行并返回假（调用方按"留下不拆"处理）。 */
+static bool
+cmd_pool_wait_points(struct d3d12_cmd_pool *pool, struct d3d12_device *dev,
+                     const char *entry)
+{
+   unsigned long waited = 0;
+   unsigned limit = cmd_pool_wait_limit_ms;
+   void *q = NULL;
+   uint64_t p = 0u;
+   HRESULT hr;
+   char key[128];
+
+   for (;;) {
+      hr = cmd_pool_points_status(pool, &q, &p);
+      if (hr == S_OK)
+         return true;
+      if (hr != S_FALSE) {
+         snprintf(key, sizeof(key), "pool %p queue %p point %llu hr 0x%08lx",
+                  (void *)pool, q, (unsigned long long)p,
+                  (unsigned long)hr);
+         if (d3d12_log_count(entry, key) <= 1)
+            d3d12_log_error("%s: command pool %p: reading the last submission "
+                            "point %llu of queue %p failed (HRESULT 0x%08lx), "
+                            "the pool is not dismantled: the GPU may still "
+                            "read its command buffers", entry, (void *)pool,
+                            (unsigned long long)p, q, (unsigned long)hr);
+         return false;
+      }
+      if (waited >= limit) {
+         snprintf(key, sizeof(key), "pool %p queue %p point %llu timeout",
+                  (void *)pool, q, (unsigned long long)p);
+         if (d3d12_log_count(entry, key) <= 1)
+            d3d12_log_error("%s: command pool %p: the last submission point "
+                            "%llu of queue %p is not complete after %u ms, "
+                            "the pool is not dismantled: the GPU may still "
+                            "read its command buffers", entry, (void *)pool,
+                            (unsigned long long)p, q, limit);
+         return false;
+      }
+      Sleep(1);
+      waited++;
+   }
+}
+
+void
+d3d12_cmd_pool_note_submit(struct d3d12_cmd_pool *pool, void *queue,
+                           uint64_t point)
+{
+   struct d3d12_cmd_pool *p;
+   uint32_t i;
+   int slot = -1;
+   bool overflow = false;
+
+   if (pool == NULL || queue == NULL || point == 0u)
+      return;
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (p = cmd_pool_registry_head; p != NULL; p = p->registry_next) {
+      if (p == pool)
+         break;
+   }
+   /* 找不到（池已销毁、私有内存被复用的旧列表指针）：不碰那块内存。 */
+   if (p == NULL) {
+      ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+      return;
+   }
+   for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+      if (pool->points[i].point != 0u && pool->points[i].queue == queue) {
+         if (point > pool->points[i].point)
+            pool->points[i].point = point;
+         ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+         return;
+      }
+      if (pool->points[i].point == 0u && slot < 0)
+         slot = (int)i;
+   }
+   if (slot < 0) {
+      /* 满了：不在全局注册表锁内调后端查点（queue_point_done 会走 check_status
+       * 可能进内核）；直接置溢出标志。不丢点：这个池从此按"有未证明完成的提交"
+       * 处理，复位/销毁走未完成路径（见 cmd_pool_points_status），不提前释放。 */
+      pool->points_overflow = true;
+      overflow = true;
+   } else {
+      pool->points[slot].queue = queue;
+      pool->points[slot].point = point;
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+   if (overflow) {
+      D3D12_LOG_ONCE("submission point slots full",
+                     "d3d12_cmd_pool_note_submit: command pool %p: no free "
+                     "submission point slot for queue %p point %llu, the point "
+                     "is not recorded; the pool is now treated as having an "
+                     "unproven submission (resets stay pending, destroys wait)",
+                     (void *)pool, queue, (unsigned long long)point);
+   }
+}
+
+void
+d3d12_cmd_pool_forget_queue(struct d3d12_device *dev, void *queue_key,
+                            bool skip_wait, const char *entry)
+{
+   struct d3d12_cmd_pool *pool;
+   uint64_t max_point = 0u;
+   uint32_t count = 0u;
+   unsigned long waited = 0;
+   HRESULT done = S_OK;
+
+   if (dev == NULL || queue_key == NULL)
+      return;
+   if (entry == NULL)
+      entry = "pfnDestroyCommandQueue";
+
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (pool = cmd_pool_registry_head; pool != NULL; pool = pool->registry_next) {
+      uint32_t i;
+
+      if (pool->dev != dev)
+         continue;
+      for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+         if (pool->points[i].point == 0u ||
+             pool->points[i].queue != queue_key)
+            continue;
+         count++;
+         if (pool->points[i].point > max_point)
+            max_point = pool->points[i].point;
+      }
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+   if (count == 0u)
+      return;
+
+   /* 队列还没交给后端拆：先在锁外等它上面最大的池提交点完成（skip_wait 为真
+    * 即设备已移除时不等），再在锁内清掉记录；清掉之后池的复位与销毁看到的都是
+    * 已完成，不会再访问这条即将释放的队列。判点走稳定队列键（真设备直读完成
+    * 时间线，不进内核；队列拆掉后该键也只是 GONE 后按已完成）。 */
+   if (!skip_wait && max_point != 0u && dev->backend != NULL &&
+       dev->backend->queue_point_done != NULL) {
+      for (;;) {
+         done = d3d12_queue_point_done_key(dev, queue_key, max_point);
+         if (done != S_FALSE || waited >= D3D12_CMD_POOL_WAIT_MS)
+            break;
+         Sleep(1);
+         waited++;
+      }
+      if (done != S_OK) {
+         d3d12_log_once(entry, "command pool point wait",
+                        "%s: queue %p: command pool completion point %llu is "
+                        "%s (HRESULT 0x%08lx); the records that name this queue "
+                        "are cleared anyway, because the queue is released "
+                        "next", entry, queue_key,
+                        (unsigned long long)max_point,
+                        done == S_FALSE ? "not completed in time"
+                                        : "not readable",
+                        (unsigned long)done);
+      }
+   }
+
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (pool = cmd_pool_registry_head; pool != NULL; pool = pool->registry_next) {
+      uint32_t i;
+
+      if (pool->dev != dev)
+         continue;
+      for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+         if (pool->points[i].point == 0u ||
+             pool->points[i].queue != queue_key)
+            continue;
+         pool->points[i].queue = NULL;
+         pool->points[i].point = 0u;
+      }
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+   d3d12_log("%s: queue %p: %u command pool completion point record(s) up to "
+             "point %llu cleared before the queue is released", entry,
+             queue_key, count, (unsigned long long)max_point);
+}
+
+/* ---- 复位世代号与已 Close 未提交计数（ISS-UMC-KMOD-T564 的 B2） ----------- */
+
+uint32_t
+d3d12_cmd_pool_reset_generation(const struct d3d12_cmd_pool *pool)
+{
+   if (pool == NULL || pool->magic != D3D12_CMD_POOL_MAGIC)
+      return 0u;
+   return (uint32_t)InterlockedCompareExchange(
+      (volatile LONG *)&((struct d3d12_cmd_pool *)pool)->reset_gen, 0, 0);
+}
+
+bool
+d3d12_cmd_pool_generation_current(const struct d3d12_cmd_pool *pool,
+                                  uint32_t recorded_gen)
+{
+   struct d3d12_cmd_pool *p;
+   bool ok = false;
+
+   if (pool == NULL)
+      return false;
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (p = cmd_pool_registry_head; p != NULL; p = p->registry_next) {
+      if (p == pool)
+         break;
+   }
+   /* 注册表里找到的 p 一定存活：只读 p 的世代，不解引用调用方给的裸指针
+    * （已 Close 列表所属池销毁之后 submit.pool 悬空）。找不到即池已销毁。 */
+   if (p != NULL)
+      ok = (uint32_t)InterlockedCompareExchange(
+              (volatile LONG *)&p->reset_gen, 0, 0) == recorded_gen;
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+   return ok;
+}
+
+void
+d3d12_cmd_pool_closed_add(struct d3d12_cmd_pool *pool)
+{
+   struct d3d12_cmd_pool *p;
+
+   if (pool == NULL)
+      return;
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (p = cmd_pool_registry_head; p != NULL; p = p->registry_next) {
+      if (p == pool)
+         break;
+   }
+   if (p != NULL)
+      InterlockedIncrement((volatile LONG *)&p->closed_unsubmitted);
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+}
+
+void
+d3d12_cmd_pool_closed_drop(struct d3d12_cmd_pool *pool, uint32_t recorded_gen)
+{
+   struct d3d12_cmd_pool *p;
+
+   if (pool == NULL)
+      return;
+   AcquireSRWLockExclusive(&cmd_pool_registry_lock);
+   for (p = cmd_pool_registry_head; p != NULL; p = p->registry_next) {
+      if (p == pool)
+         break;
+   }
+   /* 池已销毁（不在注册表）或期间复位过（世代不符，旧计数已随复位清零）：只清
+    * 列表自己的标志，不碰池的计数。 */
+   if (p != NULL &&
+       (uint32_t)InterlockedCompareExchange((volatile LONG *)&p->reset_gen, 0,
+                                            0) == recorded_gen) {
+      if ((uint32_t)InterlockedCompareExchange(
+             (volatile LONG *)&p->closed_unsubmitted, 0, 0) != 0u)
+         InterlockedDecrement((volatile LONG *)&p->closed_unsubmitted);
+   }
+   ReleaseSRWLockExclusive(&cmd_pool_registry_lock);
+}
+
+uint32_t
+d3d12_cmd_pool_closed_unsubmitted(const struct d3d12_cmd_pool *pool)
+{
+   if (pool == NULL || pool->magic != D3D12_CMD_POOL_MAGIC)
+      return 0u;
+   return (uint32_t)InterlockedCompareExchange(
+      (volatile LONG *)&((struct d3d12_cmd_pool *)pool)->closed_unsubmitted, 0,
+      0);
+}
+
+void
+d3d12_cmd_pool_set_wait_ms_for_test(unsigned ms)
+{
+   cmd_pool_wait_limit_ms = ms != 0u ? ms : D3D12_CMD_POOL_WAIT_MS;
+}
+
 /* ---- 命令列表一方用的入口 ------------------------------------------------- */
 
 struct d3d12_cmd_pool *
@@ -751,6 +1455,13 @@ cmd_pool_acquire_owner(struct d3d12_cmd_pool *pool, void *owner, int video,
       return E_INVALIDARG;
    }
 
+   /* 先看有没有被完成点闸推迟的池复位：点已完成且复位之后没有新的命令缓冲时
+    * 补做后端复位并把待回收的链表移入空闲；未完成时不从 pending_used_head 取
+    * （空闲链表为空就新建命令缓冲，走 reuse=NULL 的新分配路径），这样仍可能被
+    * GPU 读的旧命令缓冲不会交给下一张列表重写。 */
+   if (pool->pending_reset)
+      (void)cmd_pool_complete_pending(pool, "d3d12_cmd_pool_acquire");
+
    /* 先取空闲的：结点连同句柄一起摘下来，成功路径上进"已用"链表，失败路径上
     * 放回空闲链表。空闲链表为空时先取结点再调后端：后端交回新命令缓冲之后
     * 不应再因主机内存不足收不了场。 */
@@ -772,7 +1483,7 @@ cmd_pool_acquire_owner(struct d3d12_cmd_pool *pool, void *owner, int video,
    }
 
    if (pool->dev->backend == NULL ||
-       pool->dev->backend->cmdbuf_acquire == NULL) {
+       pool->dev->backend->cmd->cmdbuf_acquire == NULL) {
       D3D12_LOG_ONCE("no command pool backend",
                      "d3d12_cmd_pool_acquire: this build has no command "
                      "backend, command pool %p does not serve a command "
@@ -786,7 +1497,7 @@ cmd_pool_acquire_owner(struct d3d12_cmd_pool *pool, void *owner, int video,
       return E_FAIL;
    }
 
-   hr = pool->dev->backend->cmdbuf_acquire(pool->dev, pool->backend_pool,
+   hr = pool->dev->backend->cmd->cmdbuf_acquire(pool->dev, pool->backend_pool,
                                            reuse, out_cmdbuf);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend command buffer acquire failed",
@@ -861,7 +1572,7 @@ d3d12_cmd_pool_recording_end(struct d3d12_cmd_pool *pool, void *cmdbuf)
    pool->recording_list = NULL;
    pool->video_recording = NULL;
 
-   if (pool->dev->backend == NULL || pool->dev->backend->cmdbuf_end == NULL) {
+   if (pool->dev->backend == NULL || pool->dev->backend->cmd->cmdbuf_end == NULL) {
       D3D12_LOG_ONCE("no command pool backend",
                      "d3d12_cmd_pool_recording_end: this build has no command "
                      "backend, command buffer %p is not ended, return E_FAIL "
@@ -869,7 +1580,7 @@ d3d12_cmd_pool_recording_end(struct d3d12_cmd_pool *pool, void *cmdbuf)
       return E_FAIL;
    }
 
-   hr = pool->dev->backend->cmdbuf_end(pool->dev, cmdbuf);
+   hr = pool->dev->backend->cmd->cmdbuf_end(pool->dev, cmdbuf);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend command buffer end failed",
                      "d3d12_cmd_pool_recording_end: command buffer %p: "
@@ -1877,6 +2588,33 @@ d3d12_cmd_pool_used_count(const struct d3d12_cmd_pool *pool)
       return 0;
    for (node = pool->used_head; node != NULL; node = node->next)
       count++;
+   /* 被完成点闸推迟复位、还没回收的命令缓冲仍算"已用"（还没进空闲链表）。 */
+   for (node = pool->pending_used_head; node != NULL; node = node->next)
+      count++;
+   return count;
+}
+
+bool
+d3d12_cmd_pool_reset_pending(const struct d3d12_cmd_pool *pool)
+{
+   if (!d3d12_cmd_pool_is_created(pool))
+      return false;
+   return pool->pending_reset;
+}
+
+uint32_t
+d3d12_cmd_pool_point_count(const struct d3d12_cmd_pool *pool)
+{
+   uint32_t i, count = 0;
+
+   if (!d3d12_cmd_pool_is_created(pool))
+      return 0;
+   AcquireSRWLockShared(&cmd_pool_registry_lock);
+   for (i = 0; i < D3D12_CMD_POOL_POINT_SLOTS; i++) {
+      if (pool->points[i].point != 0u)
+         count++;
+   }
+   ReleaseSRWLockShared(&cmd_pool_registry_lock);
    return count;
 }
 

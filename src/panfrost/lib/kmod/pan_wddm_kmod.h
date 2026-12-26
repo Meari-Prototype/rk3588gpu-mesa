@@ -35,6 +35,13 @@
 #include "pan_wddm_fence.h"
 /* 提交时的标记数据（前端、PanVK 与 kmod 共用的纯 C 头） */
 #include "pan_wddm_markers.h"
+/* rk3588gpu-win：D3D 用户态驱动前端直接调用的几个入口（找显示适配器、呈现时长、
+ * 修剪驻留、共享私有数据核对、硬件队列呈现）在窄头；定义方经本头取到同一份原型 */
+#include "pan_wddm_kmod_frontend.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 extern const struct pan_kmod_ops pan_wddm_kmod_ops;
 
@@ -164,6 +171,23 @@ pan_wddm_kmod_supported_bo_flags(uint64_t kmd_caps)
  *                  frag_start_delay 证明片元作业晚开始就不出页错误，这一项判
  *                  "片元流等到信号时分块结果还没写到片元作业看得见的地方"。改变的
  *                  只是这一次信号的作用域，等待与次序不变。
+ *   heap_max<N>    分块堆的块上限由 PANVK_CSF_TILER_MAX_CHUNKS（64）改为 N（十进制，
+ *                  8..127），数值项、不占标志位（pan_wddm_coherency_diag_heap_max）。
+ *                  ISS-VK-CMD-GFX-T560 的一次性探针：取 16 让每帧多走几次增量渲染、
+ *                  放大出错率；取 127 让负载不走增量渲染。上限 127 不超出内核每进程
+ *                  256 MiB 的内核对象预留区（2 MiB 一块）。越界或不是数字时不生效，
+ *                  由调用方写一行警告；heap_max<数字> 不算未知名字。
+ *   oom_order_old、oom_order_a
+ *                  PanVK 的 tiler OOM 异常处理程序（csf/panvk_vX_exception_handler.c
+ *                  的 cs_emit_tiler_oom_handler）交接时的次序，ISS-VK-CMD-GFX-T560 的
+ *                  板上对照。缺省（两项都不写）是修复后的次序 b：每个平铺器描述符
+ *                  先把多边形列表与两个完成块指针写 0、等存储写完、失效其它缓存并
+ *                  等它做完，最后才 FINISH_FRAGMENT 交还块。oom_order_old 取修复之前的
+ *                  次序（先 FINISH_FRAGMENT 再写 0，循环后失效其它缓存，中间不等
+ *                  存储），逐条不变；oom_order_a 在 old 的基础上只在循环后那次失效
+ *                  之前等存储写完，同上游 panvk eaf68f744b。两项都写时按 old
+ *                  （pan_wddm_coherency_diag_oom_order）。处理程序在建逻辑设备时
+ *                  生成，选中的次序写在 "wddm: coherency diag:" 一行的末尾。
  * 不认 parse_debug_string 的 "all"：同时打开几项就分不清是哪一项起的作用。
  * 未设或为空时各项都关，代码路径与没有这个开关时相同。进程级：kmod 在第一次建设备
  * 时读一次，之后改环境变量不生效。
@@ -183,6 +207,41 @@ pan_wddm_kmod_supported_bo_flags(uint64_t kmd_caps)
 #define PAN_WDDM_COHERENCY_DIAG_FRAG_PLIST_SNAP (1u << 11)
 #define PAN_WDDM_COHERENCY_DIAG_FRAG_START_DELAY (1u << 12)
 #define PAN_WDDM_COHERENCY_DIAG_VT_SYNC_SYSTEM (1u << 13)
+#define PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_OLD  (1u << 14)
+#define PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_A    (1u << 15)
+
+/* oom_order_old、oom_order_a 选出的 tiler OOM 处理程序交接次序。取值与 PanVK 的
+ * enum panvk_tiler_oom_order 相同（panvk_vX_exception_handler.c 用编译期断言核对），
+ * 本头不含 PanVK 的头，所以另写一份 */
+#define PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B   0u
+#define PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A   1u
+#define PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD 2u
+
+/* 标志字选出的交接次序（纯函数）：都没写回 b（缺省），只写 oom_order_a 回 a，写了
+ * oom_order_old 回 old（不论另一项） */
+static inline unsigned
+pan_wddm_coherency_diag_oom_order(uint32_t flags)
+{
+   if (flags & PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_OLD)
+      return PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD;
+   if (flags & PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_A)
+      return PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A;
+   return PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B;
+}
+
+/* 交接次序的名字："b"、"a"、"old"（日志用） */
+static inline const char *
+pan_wddm_coherency_diag_oom_order_name(unsigned order)
+{
+   switch (order) {
+   case PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A:
+      return "a";
+   case PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD:
+      return "old";
+   default:
+      return "b";
+   }
+}
 
 /* heap_chunks8 打开时分块堆的初始块数 */
 #define PAN_WDDM_COHERENCY_DIAG_HEAP_CHUNKS 8u
@@ -229,6 +288,8 @@ pan_wddm_coherency_diag_names(unsigned *count)
       { "frag_plist_snap", PAN_WDDM_COHERENCY_DIAG_FRAG_PLIST_SNAP, false },
       { "frag_start_delay", PAN_WDDM_COHERENCY_DIAG_FRAG_START_DELAY, false },
       { "vt_sync_system", PAN_WDDM_COHERENCY_DIAG_VT_SYNC_SYSTEM, false },
+      { "oom_order_old", PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_OLD, false },
+      { "oom_order_a", PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_A, false },
    };
 
    *count = sizeof(names) / sizeof(names[0]);
@@ -251,6 +312,75 @@ pan_wddm_coherency_diag_log_only(uint32_t flags)
    }
 
    return flags != 0 && (flags & ~log_only_mask) == 0;
+}
+
+/* heap_max<N>：块上限的取值范围与名字前缀 */
+#define PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_PREFIX "heap_max"
+#define PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MIN    8u
+#define PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MAX    127u
+
+/* 一个名字（s 起 n 个字节，不以 0 结尾）是不是 heap_max 打头：不是回 false。是时
+ * *digits 回前缀之后是不是一串十进制数字（至少一位），*value 回它的值（超过 999 时
+ * 按 1000，已在范围之外） */
+static inline bool
+pan_wddm_coherency_diag_heap_max_name(const char *s, size_t n, bool *digits,
+                                      unsigned *value)
+{
+   const size_t plen = sizeof(PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_PREFIX) - 1;
+   unsigned v = 0;
+
+   *digits = false;
+   *value = 0;
+   if (n < plen || strncmp(s, PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_PREFIX, plen) != 0)
+      return false;
+   if (n == plen)
+      return true;
+   for (size_t i = plen; i < n; i++) {
+      if (s[i] < '0' || s[i] > '9')
+         return true;
+      v = v * 10u + (unsigned)(s[i] - '0');
+      if (v > 999u)
+         v = 1000u;
+   }
+   *digits = true;
+   *value = v;
+   return true;
+}
+
+/*
+ * heap_max<N> 给出的分块堆块上限（纯函数）：开关串里有 heap_max<十进制>、N 在
+ * PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MIN..MAX 时回 N（写了几个取最后一个合法的）；
+ * 没写回 0。N 越界、前缀之后不是数字或为空时那一项不生效，*bad 置真（bad 可为
+ * NULL），由调用方写警告。NULL 与空串回 0。
+ */
+static inline unsigned
+pan_wddm_coherency_diag_heap_max(const char *s, bool *bad)
+{
+   unsigned result = 0;
+
+   if (bad != NULL)
+      *bad = false;
+   if (s == NULL)
+      return 0;
+   while (*s) {
+      const size_t n = strcspn(s, ", \n");
+      bool digits;
+      unsigned v;
+
+      if (n == 0) {
+         s++;
+         continue;
+      }
+      if (pan_wddm_coherency_diag_heap_max_name(s, n, &digits, &v)) {
+         if (digits && v >= PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MIN &&
+             v <= PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MAX)
+            result = v;
+         else if (bad != NULL)
+            *bad = true;
+      }
+      s += n;
+   }
+   return result;
 }
 
 /* 解析结果。first_unknown 指进输入串，长度为 first_unknown_len，不以 0 结尾 */
@@ -292,6 +422,14 @@ pan_wddm_coherency_diag_parse(const char *s)
          }
       }
       if (!known) {
+         bool digits;
+         unsigned v;
+
+         /* heap_max<数字> 是数值项（越界由 pan_wddm_coherency_diag_heap_max 报），
+          * 不置位、不算未知 */
+         known = pan_wddm_coherency_diag_heap_max_name(s, n, &digits, &v) && digits;
+      }
+      if (!known) {
          if (r.unknown_count++ == 0) {
             r.first_unknown = s;
             r.first_unknown_len = (uint32_t)n;
@@ -306,7 +444,8 @@ pan_wddm_coherency_diag_parse(const char *s)
 /*
  * 本进程打开的判别实验标志（PAN_WDDM_COHERENCY_DIAG_*）。NULL 与非 wddm 后端的
  * dev 回 0。只读，不进内核。PanVK 建命令缓冲描述符池时用它判 desc_uncached，内存池
- * 取后备块时判 pool_poison，物理设备初始化时判 heap_chunks8。
+ * 取后备块时判 pool_poison，物理设备初始化时判 heap_chunks8，逻辑设备生成 tiler OOM
+ * 处理程序时判 oom_order_old 与 oom_order_a。
  */
 uint32_t
 pan_wddm_kmod_coherency_diag(const struct pan_kmod_dev *dev);
@@ -387,6 +526,29 @@ bool
 pan_wddm_kmod_dev_probe_removed(struct pan_kmod_dev *dev);
 
 /*
+ * 适配器查询（D3DKMTQueryAdapterInfo）的转发。type 是 KMTQUERYADAPTERINFOTYPE 的取值，data/size 是该类型的私有数据，
+ * 由调用方按 WDK 布局填好；hAdapter 由本函数填成本设备的适配器句柄。经传输表发出，结果经 PAN_WDDM_CALL 记账。
+ * 返回 NTSTATUS 原值（0 表示成功）。dev 为 NULL 或不是 wddm 后端时回 0xC000000D，不调传输；传输表没有
+ * 查询入口时回 0xC00000BB（STATUS_NOT_SUPPORTED），同样不调。本头不含 windows.h，所以返回类型写 int32_t。
+ * 实现在 pan_wddm_kmod_util.c（下面两个同）。
+ */
+int32_t
+pan_wddm_kmod_query_adapter_info(struct pan_kmod_dev *dev, uint32_t type, void *data, uint32_t size);
+
+/*
+ * 发一个调用方已经填好信封头的驱动私有 Escape（D3DKMT_ESCAPE_DRIVERPRIVATE，hContext 为 0），hAdapter/hDevice 取本设备的。
+ * 与 pan_wddm_kmod_esc_send 的差别：不改写信封头。返回值同上。
+ */
+int32_t
+pan_wddm_kmod_adapter_escape(struct pan_kmod_dev *dev, void *buf, uint32_t size);
+
+/*
+ * 本设备的适配器句柄：KMT 传输下是按 LUID 打开的那个句柄，回调传输下恒为 0。dev 为 NULL 或不是 wddm 后端时回 0。
+ */
+uint32_t
+pan_wddm_kmod_dev_get_hadapter(const struct pan_kmod_dev *dev);
+
+/*
  * 枚举适配器：D3DKMTEnumAdapters3（IncludeComputeOnly | IncludeDisplayOnly，
  * 缺入口退回 EnumAdapters2——开发板是 MCDM compute-only）→ 逐个按 LUID
  * 打开并 QAI UMDRIVERPRIVATE 识别（应答头 magic 'QKGR'，  #1）→
@@ -400,22 +562,6 @@ typedef int (*pan_wddm_kmod_enum_cb)(uint64_t luid, void *priv);
 
 int
 pan_wddm_kmod_enumerate_adapters(pan_wddm_kmod_enum_cb cb, void *priv);
-
-/*
- * 找本驱动的显示适配器：多平面叠加的能力与核对要问的那一台。枚举与识别与
- * pan_wddm_kmod_enumerate_adapters 是同一段（逐个按 LUID 打开、先查
- * KMTQAITYPE_ADAPTERTYPE 再查私有应答头 'QKGR'），取第一台判为本驱动（渲染侧或
- * 显示适配器一侧）且 D3DKMT_ADAPTERINFO.NumOfSources 不为 0 的适配器：间接显示
- * 设备（虚拟显示器的宿主）与别家的适配器（基本显示适配器）即使带显示源也不取；
- * 来宾把一块 GPU 报成两条适配器时显示源在显示适配器一侧。
- *
- * 返回 0 并写出 *luid 与 *num_sources；没有这样的适配器回 -ENOENT；D3DKMT 枚举
- * 失败回 -1。两种失败都已写过原因（同一原因只写第一次）。不建设备、不保留句柄：
- * 枚举给出的与按 LUID 打开的句柄在返回前都已关闭。D3D 用户态驱动与 D3D12 用户态
- * 驱动的多平面入口都调它，Vulkan 与 OpenCL 不调。
- */
-int
-pan_wddm_kmod_find_display_adapter(uint64_t *luid, unsigned *num_sources);
 
 /* ------------------------------------------------------------------------
  * rk3588gpu-win：提交层（实现在 pan_wddm_kmod_submit.c）。组 = 一个 WDDM 上下文（CreateContextVirtual，私有数据
@@ -525,10 +671,9 @@ pan_wddm_kmod_group_hw_queue(struct pan_kmod_dev *dev, uint32_t hcontext,
  * present 在锁内被调用，不得再调本设备的提交、栅栏或建拆组函数。
  * 返回 true 表示 present 被调过（结果经 arg 带出）未打开、组已拆或没有
  * 队列、参数无效时返回 false 且不调 present。
+ * present 的类型 pan_wddm_hwq_present_fn 在 pan_wddm_kmod_frontend.h（前端经 xport 的
+ * 同名入口传进来的是同一个类型）。
  */
-typedef int32_t (*pan_wddm_hwq_present_fn)(void *arg, uint64_t hhwqueue,
-                                           uint64_t progress);
-
 bool
 pan_wddm_kmod_group_hw_queue_present(struct pan_kmod_dev *dev,
                                      uint32_t hcontext,
@@ -681,37 +826,6 @@ int
 pan_wddm_kmod_group_present_blt_register(struct pan_kmod_dev *dev,
                                          uint32_t hcontext, const void *reg,
                                          uint32_t reg_size, uint32_t *out_nt);
-
-/*
- * Escape 0xC42 PRESENT_DURATION_QUERY：问内核本显示源在请求的一帧时长附近有哪些
- * 可达时长（载荷 rk3588gpu_uapi.h 的 RKG_PRESENT_DURATION_QUERY，24 字节，版本 1）。
- * 时序与链路能力只在内核，用户态驱动只转发源号与请求的时长，不在本层判定
- * （码值与载荷取自主仓库 driver/ 的契约头，与内核同一份定义）。
- *
- * 出参一律先清零再填：
- *   - out_closest_smaller、out_closest_larger：两个最接近的可达时长（100 ns，0 =
- *     没有）不支持时都是 0。
- *   - out_reason：内核的原因码（driver/dispout_vrr.h 的 RKG_PDUR_REASON_*，0 =
- *     支持）。通道失败时为 0。
- *   - out_status：Escape 信封里的 status（0 = 内核收下）。
- *   - out_nt：通道（运行时回调或 D3DKMTEscape）的返回码。
- *
- * 返回值：
- *   - 0：Escape 发出且内核收下；两个时长与原因码有效。
- *   - -EINVAL：入参不合格（dev 不是 WDDM 设备、五个出参有空的），没有发 Escape。
- *   - -ENODEV：设备已移除或处于错误态（NTSTATUS 原值仍写在 out_nt）。
- *   - -1：通道失败（out_nt 非 0）或信封拒绝（out_nt 为 0、out_status 非 0）。
- * 本函数不写日志：调用方按源只写第一次原因，行里带 out_nt、out_status 与本层的
- * 原因码。
- */
-int
-pan_wddm_present_duration_query(struct pan_kmod_dev *dev,
-                                uint32_t vidpn_source_id,
-                                uint32_t desired_present_duration,
-                                uint32_t *out_closest_smaller,
-                                uint32_t *out_closest_larger,
-                                uint32_t *out_reason, uint32_t *out_status,
-                                uint32_t *out_nt);
 
 /*
  * tiler heap 建参 = gpu_queue.c 现填 drm_panthor_tiler_heap_create
@@ -893,8 +1007,8 @@ bool
 pan_wddm_kmod_dev_has_gpu_va_reserve(const struct pan_kmod_dev *dev);
 
 /* ------------------------------------------------------------------------
- * 本设备建在哪种传输上（pan_wddm_xport.h 里的传输实例）。只读，按设备建立时
- * 交入的传输表判断，不调传输。
+ * 本设备建在哪种传输上（pan_wddm_xport.h 里的传输实例）。只读，按传输表的 kind
+ * 项判断，表里没填（0）时回 OTHER，不调传输。
  *
  * 用途：各传输建上下文的前提不同，调用方据此决定能不能在任意时刻建自己的
  * 上下文。D3D12 的回调传输只在 D3D12 命令队列的区段内建得出上下文（区段外回
@@ -938,9 +1052,56 @@ struct pan_kmod_bo *
 pan_wddm_kmod_bo_alloc_gpu_va(struct pan_kmod_dev *dev, uint64_t size,
                               uint64_t *out_va);
 
+/* rk3588gpu-win：WDDM 分配句柄导入（实现在 pan_wddm_bo.c；pan_kmod.h 里
+ * DRM 版 pan_kmod_bo_import 的 PAN_WDDM 变体——句柄是 D3DKMT 分配句柄不是 dmabuf fd，多带 size 与
+ * 归属）。按句柄去重：同一 h_allocation 重复导入回同一个 pan_kmod_bo 并加引用
+ * （dev->handle_to_bo + 锁，同 pan_kmod.c 的 DRM 分支； 定 3 禁按 hAllocation 开稠密
+ * 数组），重复导入以首次的归属为准。放引用一律 pan_kmod_bo_put；最后一次放
+ * 触发 bo_free、按归属销毁（owned=true 自有 = 创建方 → Deallocate2 按
+ * h_rt_resource；false 借来 = 打开方 → 只 Unlock2，不销毁分配、不显式 Free
+ * GPU VA）。h_allocation == 0 或 size == 0 → NULL 且不留表项。
+ * 调用方须保证最后一次 pan_kmod_bo_put 落在运行时句柄仍有效时（自有：
+ * hRTResource 未被运行时回收；借来：打开侧分配句柄未被运行时关），即
+ * pfnDestroyResource 返回前（验收方案 4）。
+ * 调用方是 gallium panfrost_bo_import（PAN_WDDM 分支）PanVK 的
+ * pan_kmod_bo_import 调用点不受影响（PAN_WDDM 下仍早退回 NULL）。
+ * flags 恒加 PAN_KMOD_BO_FLAG_IMPORTED；打开方能从分配私有数据判定"只能放在
+ * 扫描段"时再加 PAN_KMOD_BO_FLAG_SCANOUT_ONLY（驻留管理按它取固定宽限期，
+ * 自有导入改为借来时读同一个标志）分配的驻留归 D3D12 运行时管时再加
+ * PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY（第一次映射不驻留）。 */
+struct pan_kmod_bo *pan_kmod_bo_import_wddm(struct pan_kmod_dev *dev,
+                                            uint32_t h_allocation, uint64_t size,
+                                            bool owned, void *h_rt_resource,
+                                            uint32_t flags);
+
+/* 按共享句柄打开之后的导入：同 pan_kmod_bo_import_wddm 的借来档（flags 0），
+ * 另外在同一段 handle_to_bo.lock 内决定这次是否新建 BO。新建时 *created 为真，
+ * BO 改成打开档并记下这次打开的资源、键控互斥与同步对象三个句柄（最后一次放时
+ * 关掉它们）同一分配本进程已经导入过时 *created 为假，回已有的 BO 并加引用，
+ * 这次打开的三个句柄归调用方关。用途：两个线程同时打开同一共享资源时，不能在
+ * 锁外按引用数猜哪一方是新建的（两方都可能读到 2，都把自己的打开关掉）。
+ * 失败回 NULL，*created 为假，不留表项。 */
+struct pan_kmod_bo *pan_kmod_bo_import_wddm_opened(struct pan_kmod_dev *dev,
+                                                   uint32_t h_allocation,
+                                                   uint64_t size,
+                                                   uint32_t h_resource,
+                                                   uint32_t h_keyed_mutex,
+                                                   uint32_t h_sync_object,
+                                                   bool *created);
+
+/* 放弃一次自有导入对分配的归属，交还调用方。用途：pan_kmod_bo_import_wddm 以
+ * owned=true 导入成功、下一步失败（例如 GPU VA 映射失败）时，调用方要整体按失败
+ * 处理并自己收回这块分配（前端显式 Deallocate）不放弃的话，接着那次
+ * pan_kmod_bo_put 会按 h_rt_resource 再销毁一次，同一分配销毁两次。
+ * 只在调用方持有唯一引用、且这块 BO 是自有导入时改为借来（之后最后一次放只
+ * Unlock2），回 true；还有别的引用（同一句柄的重复导入命中，分配仍在别处使用）
+ * 或不是自有导入时不改，回 false，调用方仍然 put。判断在 handle_to_bo.lock 下做，
+ * 与导入命中时加引用互斥。 */
+bool pan_kmod_bo_disown_wddm(struct pan_kmod_bo *bo);
+
 /* ------------------------------------------------------------------------
- * rk3588gpu-win：WDDM 分配句柄导入（实现在 pan_wddm_kmod.c 的 kmod 层）。对外入口是 pan_kmod.h 的 pan_kmod_bo_import_wddm（pan_kmod.c 的
- * PAN_WDDM 分支，负责按句柄去重 / 引用计数 / handle_to_bo 表）本函数是该入口
+ * rk3588gpu-win：WDDM 分配句柄导入（实现在 pan_wddm_bo.c）。对外入口是本头的 pan_kmod_bo_import_wddm（实现在 pan_wddm_bo.c，
+ * 负责按句柄去重 / 引用计数 / handle_to_bo 表）本函数是该入口
  * 构造层（库内调用点只有它，持 dev->handle_to_bo.lock 进入）。
  * 构造出的 BO：不调 create_allocation2，CPU 映射懒走 bo_mmap/Lock2（已
  * 证打开方可用），GPU VA 映射由调用方（gallium panfrost_bo_import 的 vm_bind
@@ -957,7 +1118,7 @@ pan_wddm_kmod_bo_import(struct pan_kmod_dev *dev, uint32_t h_allocation,
                         uint64_t size, bool owned, void *h_rt_resource,
                         uint32_t flags);
 
-/* 记下一次导入是哪一侧（自有 / 打开来的）。由 pan_kmod.c 的 bo_import_wddm_locked
+/* 记下一次导入是哪一侧（自有 / 打开来的）。由本头两个导入入口共用的 bo_import_wddm_locked（实现在 pan_wddm_bo.c）
  * 在 handle_to_bo.lock 内、每次导入（首次构造与命中加引用都算）调用，在 BO 上累加
  * 两侧的计数（rt_lock 保护）。用途：同一进程打开自己建的分配时，运行时可能回同一
  * 个分配句柄，去重按首次的归属把 BO 当自有；记下"这块 BO 也被本进程打开过"之后，
@@ -969,13 +1130,13 @@ pan_wddm_kmod_bo_note_import(struct pan_kmod_bo *bo, bool owned);
 /* 把自有导入的 BO 改为借来：origin 由 PAN_WDDM_BO_IMPORTED_OWNED 改为
  * PAN_WDDM_BO_IMPORTED_BORROWED，h_rt_resource 清空，最后一次放只 Unlock2、不销毁
  * 分配。不是自有导入（自建、借来、按 NT 句柄打开）时不改，回 false。对外入口是
- * pan_kmod.h 的 pan_kmod_bo_disown_wddm（在 handle_to_bo.lock 下核引用数后调本函数）。 */
+ * 本头的 pan_kmod_bo_disown_wddm（实现在 pan_wddm_bo.c；在 handle_to_bo.lock 下核引用数后调本函数）。 */
 bool
 pan_wddm_kmod_bo_disown(struct pan_kmod_bo *bo);
 
 /* 把刚构造的借来档 BO 改成打开档：origin 改为 PAN_WDDM_BO_IMPORTED_OPENED，记下
  * 这次打开的资源句柄（存进 h_rt_resource）与键控互斥、同步对象句柄，最后一次放
- * 依次关掉它们。只由 pan_kmod.h 的 pan_kmod_bo_import_wddm_opened 在
+ * 依次关掉它们。只由本头的 pan_kmod_bo_import_wddm_opened（实现在 pan_wddm_bo.c）在
  * handle_to_bo.lock 内、BO 刚插槽时调用。 */
 void
 pan_wddm_kmod_bo_mark_opened(struct pan_kmod_bo *bo, uint32_t h_resource,
@@ -1210,21 +1371,8 @@ pan_wddm_kmod_resid_resolve_ref(struct pan_kmod_dev *dev,
 void
 pan_wddm_kmod_resid_age_batch(struct pan_kmod_dev *dev);
 
-/*
- * pfnTrimResidencySet：按 flags（D3DDDI_TRIMRESIDENCYSET_FLAGS 的位：bit0
- * PeriodicTrim、bit1 RestartPeriodicTrim、bit2 TrimToBudget）逐出受管对象。
- * num_bytes_to_trim 是 TrimToBudget 时系统要求让出的字节数；其余标志下忽略。
- * PeriodicTrim 与 TrimToBudget 同时置时先做周期修剪，再按预算修剪剩下的字节数。
- * 结果写 *out_evicted（逐出个数）、*out_evicted_bytes、*out_failed（失败个数）三
- * 个出参都可以为 NULL。逐出的分配、失败原因与三种请求的日志由本函数写：前 16
- * 次整行，之后只计数，设备销毁时写一行汇总。
- *
- * 不启用驻留管理的设备、非 wddm 后端、NULL 参数：什么都不做（出参清零），
- * 非 wddm 后端与 NULL 参数各写一次原因。
- */
-void
-pan_wddm_kmod_resid_trim(struct pan_kmod_dev *dev, uint32_t flags,
-                         uint64_t num_bytes_to_trim, uint32_t *out_evicted,
-                         uint64_t *out_evicted_bytes, uint32_t *out_failed);
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PAN_WDDM */

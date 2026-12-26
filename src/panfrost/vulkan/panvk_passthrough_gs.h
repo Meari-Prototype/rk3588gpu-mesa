@@ -24,7 +24,7 @@
  *
  * 键照 hk_handle_passthrough_gs：输入图元、顶点着色器的输出位、裁剪与剔除距离
  * 个数、流输出信息。同一设备相同的键只编一次（缓存与锁在 panvk_device.h 与
- * panvk_vX_device.c）。本文件不依赖 PAN_ARCH，只生成 NIR 与比较键。
+ * panvk_vX_internal_gs.c）。本文件不依赖 PAN_ARCH，只生成 NIR 与比较键。
  */
 
 struct nir_builder;

@@ -18,6 +18,7 @@
 #include <string.h>
 
 #include "pan_wddm_xport.h"
+#include "pan_wddm_kmod.h"   /* enum pan_wddm_kmod_xport_kind：表的 kind 项 */
 #include "pan_wddm_nt_name.h"
 
 /* 纯透传入口：参数结构在调用方已填好，这里只有转发 */
@@ -667,6 +668,8 @@ const struct pan_wddm_xport pan_wddm_xport_kmt = {
    .release_keyed_mutex2 = kmt_release_keyed_mutex2,
    .open_keyed_mutex2 = kmt_open_keyed_mutex2,
    .open_synchronization_object = kmt_open_synchronization_object,
+   /* caps 为 0、两个槽不填：没有运行时这一层 */
+   .kind = PAN_WDDM_KMOD_XPORT_KMT,
 };
 
 #endif /* _WIN32 */

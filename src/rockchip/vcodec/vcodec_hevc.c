@@ -59,20 +59,6 @@ reject (VCODEC_HEVC_ERROR *Err, uint32_t Code, const char *Field,
    return Code;
 }
 
-uint32_t
-vcodec_hevc_reject_wtab (VCODEC_HEVC_ERROR *Err,
-                         const struct VCODEC_WTAB_ERROR *W)
-{
-   if (Err != NULL) {
-      Err->Code    = VCODEC_HEVC_REJ_WTAB;
-      Err->Field   = W->Field;
-      Err->Value   = W->Value;
-      Err->Reg     = W->Reg;
-      Err->SubCode = W->Code;
-   }
-   return VCODEC_HEVC_REJ_WTAB;
-}
-
 /*
  * 图像的像素尺寸、位深与 CTB 边长。宽、高是 PicWidthInMinCbsY 与
  * PicHeightInMinCbsY 乘最小编码块（1 << (log2_min_luma_coding_block_size_minus3

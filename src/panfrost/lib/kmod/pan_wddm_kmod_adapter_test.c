@@ -788,6 +788,56 @@ check_coherency_diag_parse(void)
              pan_wddm_coherency_diag_heap_chunks(
                 PAN_WDDM_COHERENCY_DIAG_POOL_POISON),
              0);
+   /* tiler OOM 处理程序的交接次序（ISS-VK-CMD-GFX-T560 的板上对照）：都不写是 b，
+    * 只写 oom_order_a 是 a，写了 oom_order_old 不论另一项都是 old；不是只写日志的
+    * 旧名字，不改初始块数，前缀不认 */
+   p = pan_wddm_coherency_diag_parse("oom_order_old");
+   check_u64("diag: oom_order_old flags", p.flags,
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_OLD);
+   check_u64("diag: oom_order_old unknown", p.unknown_count, 0);
+   check_u64("diag: oom_order_old order",
+             pan_wddm_coherency_diag_oom_order(p.flags),
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD);
+   check_bool("diag: oom_order_old is not log only",
+              pan_wddm_coherency_diag_log_only(p.flags), false);
+   check_u64("diag: oom_order_old is not a heap flag",
+             pan_wddm_coherency_diag_heap_chunks(p.flags), 0);
+   p = pan_wddm_coherency_diag_parse("oom_order_a");
+   check_u64("diag: oom_order_a flags", p.flags,
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_A);
+   check_u64("diag: oom_order_a order",
+             pan_wddm_coherency_diag_oom_order(p.flags),
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A);
+   p = pan_wddm_coherency_diag_parse("oom_order_a,oom_order_old");
+   check_u64("diag: oom_order_a+oom_order_old order is old",
+             pan_wddm_coherency_diag_oom_order(p.flags),
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD);
+   p = pan_wddm_coherency_diag_parse("heap_max16,oom_order_a");
+   check_u64("diag: heap_max16+oom_order_a flags", p.flags,
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_A);
+   check_u64("diag: heap_max16+oom_order_a unknown", p.unknown_count, 0);
+   check_u64("diag: heap_max16+oom_order_a heap max",
+             pan_wddm_coherency_diag_heap_max("heap_max16,oom_order_a", NULL),
+             16);
+   p = pan_wddm_coherency_diag_parse("heap_max16");
+   check_u64("diag: no oom_order name is b",
+             pan_wddm_coherency_diag_oom_order(p.flags),
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B);
+   check_u64("diag: empty is b", pan_wddm_coherency_diag_oom_order(0),
+             PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B);
+   p = pan_wddm_coherency_diag_parse("oom_order,oom_order_b");
+   check_u64("diag: oom_order and oom_order_b are unknown", p.unknown_count,
+             2);
+   check_u64("diag: oom_order and oom_order_b set no flag", p.flags, 0);
+   check_bool("diag: oom order names",
+              strcmp(pan_wddm_coherency_diag_oom_order_name(
+                        PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B), "b") == 0 &&
+                 strcmp(pan_wddm_coherency_diag_oom_order_name(
+                           PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A), "a") == 0 &&
+                 strcmp(pan_wddm_coherency_diag_oom_order_name(
+                           PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD),
+                        "old") == 0,
+              true);
 
    p = pan_wddm_coherency_diag_parse("heap_chunks,heap_chunks=8,pool_poison");
    check_u64("diag: heap_chunks,heap_chunks=8,pool_poison flags", p.flags,
@@ -795,7 +845,7 @@ check_coherency_diag_parse(void)
    check_u64("diag: heap_chunks,heap_chunks=8,pool_poison unknown",
              p.unknown_count, 2);
 
-   /* 五个标志位互不重叠，对照表与宏一致 */
+   /* 十六个标志位互不重叠，对照表与宏一致 */
    {
       unsigned n;
       const struct pan_wddm_coherency_diag_name *names =
@@ -808,9 +858,60 @@ check_coherency_diag_parse(void)
             distinct = false;
          seen |= names[i].flag;
       }
-      check_u64("diag: name table size", n, 14);
+      check_u64("diag: name table size", n, 16);
       check_bool("diag: flags distinct", distinct, true);
-      check_u64("diag: all flags", seen, 0x3fff);
+      check_u64("diag: all flags", seen, 0xffff);
+   }
+
+   /* heap_max<N>（ISS-VK-CMD-GFX-T560 的一次性探针）：数值项，不置位、不算未知；
+    * N 在 8..127 时生效，越界与非数字不生效并报坏值 */
+   {
+      bool bad = true;
+
+      check_u64("diag: heap_max16", pan_wddm_coherency_diag_heap_max("heap_max16", &bad), 16);
+      check_bool("diag: heap_max16 not bad", bad, false);
+      check_u64("diag: heap_max8", pan_wddm_coherency_diag_heap_max("heap_max8", &bad), 8);
+      check_bool("diag: heap_max8 not bad", bad, false);
+      check_u64("diag: heap_max127", pan_wddm_coherency_diag_heap_max("heap_max127", &bad), 127);
+      check_bool("diag: heap_max127 not bad", bad, false);
+      check_u64("diag: heap_max7 out of range", pan_wddm_coherency_diag_heap_max("heap_max7", &bad), 0);
+      check_bool("diag: heap_max7 bad", bad, true);
+      check_u64("diag: heap_max128 out of range", pan_wddm_coherency_diag_heap_max("heap_max128", &bad), 0);
+      check_bool("diag: heap_max128 bad", bad, true);
+      check_u64("diag: heap_max99999 out of range", pan_wddm_coherency_diag_heap_max("heap_max99999", &bad), 0);
+      check_bool("diag: heap_max99999 bad", bad, true);
+      check_u64("diag: heap_maxx not a number", pan_wddm_coherency_diag_heap_max("heap_maxx", &bad), 0);
+      check_bool("diag: heap_maxx bad", bad, true);
+      check_u64("diag: heap_max empty", pan_wddm_coherency_diag_heap_max("heap_max", &bad), 0);
+      check_bool("diag: heap_max empty bad", bad, true);
+      check_u64("diag: heap_max16x", pan_wddm_coherency_diag_heap_max("heap_max16x", &bad), 0);
+      check_bool("diag: heap_max16x bad", bad, true);
+      check_u64("diag: no heap_max", pan_wddm_coherency_diag_heap_max("zeroed,heap_chunks8", &bad), 0);
+      check_bool("diag: no heap_max not bad", bad, false);
+      check_u64("diag: heap_max NULL", pan_wddm_coherency_diag_heap_max(NULL, &bad), 0);
+      check_u64("diag: heap_max NULL bad out", pan_wddm_coherency_diag_heap_max("heap_max16", NULL), 16);
+      check_u64("diag: mixed with other names",
+                pan_wddm_coherency_diag_heap_max("zeroed, heap_max16,frag_sync_log", &bad), 16);
+      check_bool("diag: mixed not bad", bad, false);
+      check_u64("diag: last valid wins",
+                pan_wddm_coherency_diag_heap_max("heap_max16,heap_max200,heap_max32", &bad), 32);
+      check_bool("diag: one bad among valid", bad, true);
+
+      p = pan_wddm_coherency_diag_parse("heap_max16");
+      check_u64("diag: heap_max16 sets no flag", p.flags, 0);
+      check_u64("diag: heap_max16 is not unknown", p.unknown_count, 0);
+      p = pan_wddm_coherency_diag_parse("heap_max7,heap_max128");
+      check_u64("diag: out of range heap_max is not unknown", p.unknown_count, 0);
+      p = pan_wddm_coherency_diag_parse("zeroed,heap_max16,frag_sync_log");
+      check_u64("diag: mixed flags", p.flags,
+                PAN_WDDM_COHERENCY_DIAG_ZEROED | PAN_WDDM_COHERENCY_DIAG_FRAG_SYNC_LOG);
+      check_u64("diag: mixed unknown", p.unknown_count, 0);
+      p = pan_wddm_coherency_diag_parse("heap_maxx,heap_max");
+      check_u64("diag: heap_maxx and heap_max are unknown", p.unknown_count, 2);
+      check_bool("diag: first unknown is heap_maxx",
+                 p.first_unknown != NULL && p.first_unknown_len == 9 &&
+                    strncmp(p.first_unknown, "heap_maxx", 9) == 0,
+                 true);
    }
 }
 

@@ -78,12 +78,16 @@ d3d12_vp_rga3_run(struct d3d12_video_exec *ex, const struct d3d12_vp_hw_seg *s);
 void
 d3d12_vp_hw_rga3_register(void);
 
-/* 处理队列拆除前记账的四项合计计数。 */
+/* 处理队列拆除前记账的四项合计计数与本队列的 IEP2 用户序号。 */
 struct d3d12_vp_hw_totals {
    uint64_t rga3_segs;
    uint64_t iep2_runs;
    uint64_t iep2_reuse;
    uint64_t fallback;
+   /* 本队列最后分配的 IEP2 用户序号（0 = 还没有）。0xE0C 按（上下文，用户序号）
+    * 取结果，上下文属于本队列的组，序号在队列内唯一递增即可。与上面四项同在
+    * submit_lock 下改；不进拆队列的合计行。 */
+   uint64_t iep2_user_seq;
 };
 
 /* 在处理列表上开始一段硬件段：结束当前主线命令缓冲、把变长记录与段登记从命令池
@@ -127,6 +131,12 @@ d3d12_vp_hw_note_iep2_run(struct d3d12_video_exec *ex);
 
 void
 d3d12_vp_hw_note_iep2_reuse(struct d3d12_video_exec *ex);
+
+/* 分配本队列的下一个 IEP2 用户序号（从 1 起递增，同一队列组的处理器共用一个
+ * HW_IEP2 上下文，所以按队列分配）。ex、ex->queue 或计数结构为空时回 0（不取
+ * 结果）。调用方持有本队列的 submit_lock。 */
+uint64_t
+d3d12_vp_hw_next_iep2_user_seq(struct d3d12_video_exec *ex);
 
 void
 d3d12_vp_hw_queue_totals(const struct d3d12_queue *queue,

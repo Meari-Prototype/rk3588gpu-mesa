@@ -10,7 +10,7 @@
  * pfnCheckFormatSupport 把 PanVK 交回的格式特性换算成 D3D12 的格式支持位；
  * pfnCheckMultisampleQualityLevels 按采样数族内取交集回答质量档。两个入口都没有
  * 返回值：输出指针为空时写一行原因，不写输出。特性由后端表的 format_features
- * 一项取得（d3d12_device.h 的"纹理"一节），本模块不按 DXGI 格式自己编能力位。
+ * 一项取得（d3d12_device_backend.h 的"纹理"一节），本模块不按 DXGI 格式自己编能力位。
  * 两个入口的答复按格式记在设备的答复表里（d3d12_device.h 的 format_answers）：同一
  * 设备上同一格式只在第一次被问时查后端；每次的答复只在详细开关下写一行。
  *

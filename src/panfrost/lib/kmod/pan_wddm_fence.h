@@ -45,6 +45,10 @@
 
 #ifdef PAN_WDDM
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct pan_kmod_dev;   /* pan_kmod.h 的完整定义不需要（只当不透明句柄传） */
 
 /* monitored fence 快照（create 的出参、其余原语的入参；按值拷贝即可传递）。
@@ -274,5 +278,9 @@ int pan_wddm_fence_signal_legacy_from_gpu(struct pan_kmod_dev *dev,
  * 判定，判为打开时写原因拒绝——旧式栅栏排不进硬件队列。只读，不取锁。
  */
 bool pan_wddm_fence_hw_sch_enabled(struct pan_kmod_dev *dev);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PAN_WDDM */

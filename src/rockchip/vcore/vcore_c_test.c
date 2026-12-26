@@ -43,6 +43,7 @@
 
 #include "vcore_c.h"
 #include "VideoFormat.h"
+#include "VideoFormatLayout.h"
 /* 寄存器库的公开头（C 头）：解码器堆的期望按同一组库函数逐块求和。 */
 #include "vcodec_layout.h"
 #include "vcodec_hevc.h"
@@ -956,7 +957,7 @@ test_decoder_heap_bytes(void)
    CHECK(got == heap_test_expect_hevc(3840u, 2160u, 10u, 0u, 1));
 
    /* 应答面（旧格式）：辅助块 × 4 + 码流块 × 4 + 解码器级块 + 128 × FrameSize
-    * （上界），与 vcore_decode_test.cpp 的堆大小用例同口径。 */
+    * （上界），与 vcore_decode_legacy_test.cpp 的堆大小用例同口径。 */
    CHECK(vcore_c_dec_heap_bytes(VCORE_C_CODEC_MPEG2, 1920u, 1080u, DXGIF_NV12,
                                 8u, &got) == 0);
    CHECK(got == heap_test_expect_legacy(VCORE_C_CODEC_MPEG2, 1920u, 1080u));

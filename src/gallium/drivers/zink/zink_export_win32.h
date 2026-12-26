@@ -38,7 +38,8 @@
 
 #include "frontend/winsys_handle.h"
 
-/* 取值与 drm_fourcc.h 的 DRM_FORMAT_MOD_LINEAR、DRM_FORMAT_MOD_INVALID 相同。
+/* 取值与 drm_fourcc.h 的 DRM_FORMAT_MOD_LINEAR、DRM_FORMAT_MOD_INVALID 相同，由
+ * zink_export_win32_test.c 对 drm_fourcc.h 做编译期核对。
  * zink_resource.c 在 Windows 上把这两个名字都定义成 0，不能用。 */
 #define ZINK_W32X_MOD_LINEAR UINT64_C(0)
 #define ZINK_W32X_MOD_INVALID UINT64_C(0x00ffffffffffffff)

@@ -19,6 +19,7 @@
 
 #include "d3d12_cmd_so.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
@@ -59,7 +60,7 @@ cmd_so_end(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    if (!state->active)
       return true;
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_end_xfb == NULL) {
+       dev->backend->cmd->cmd_end_xfb == NULL) {
       D3D12_LOG_ONCE("so no end transform feedback backend",
                      "%s: command list %p: this build has no backend to end "
                      "transform feedback, the transform feedback stays active",
@@ -67,7 +68,7 @@ cmd_so_end(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_end_xfb(dev, cmdbuf, state->active_counters,
+   hr = dev->backend->cmd->cmd_end_xfb(dev, cmdbuf, state->active_counters,
                                   state->active_counter_offsets);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("so end transform feedback failed",
@@ -369,19 +370,19 @@ d3d12_cmd_so_prepare_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    }
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_bind_xfb_buffers == NULL ||
-       dev->backend->cmd_begin_xfb == NULL) {
+       dev->backend->cmd->cmd_bind_xfb_buffers == NULL ||
+       dev->backend->cmd->cmd_begin_xfb == NULL) {
       D3D12_LOG_ONCE("so no begin transform feedback backend",
                      "%s: command list %p: this build has no backend to bind "
                      "the stream output buffers or begin transform feedback "
                      "(bind=%u, begin=%u), the draw is not recorded",
                      entry, (void *)list,
                      dev != NULL && dev->backend != NULL &&
-                        dev->backend->cmd_bind_xfb_buffers != NULL
+                        dev->backend->cmd->cmd_bind_xfb_buffers != NULL
                         ? 1u
                         : 0u,
                      dev != NULL && dev->backend != NULL &&
-                        dev->backend->cmd_begin_xfb != NULL
+                        dev->backend->cmd->cmd_begin_xfb != NULL
                         ? 1u
                         : 0u);
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
@@ -397,7 +398,7 @@ d3d12_cmd_so_prepare_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       counters[i] = state->slots[i].counter;
       counter_offsets[i] = state->slots[i].counter_offset;
    }
-   hr = dev->backend->cmd_bind_xfb_buffers(dev, cmdbuf, buffers, offsets, sizes);
+   hr = dev->backend->cmd->cmd_bind_xfb_buffers(dev, cmdbuf, buffers, offsets, sizes);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("so bind buffers failed",
                      "%s: command list %p: backend cmd_bind_xfb_buffers returned "
@@ -409,7 +410,7 @@ d3d12_cmd_so_prepare_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, hr);
       return false;
    }
-   hr = dev->backend->cmd_begin_xfb(dev, cmdbuf, counters, counter_offsets);
+   hr = dev->backend->cmd->cmd_begin_xfb(dev, cmdbuf, counters, counter_offsets);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("so begin transform feedback failed",
                      "%s: command list %p: backend cmd_begin_xfb returned "

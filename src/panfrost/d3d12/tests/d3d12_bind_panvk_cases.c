@@ -33,6 +33,7 @@
 
 #include "panvk_d3d12.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_panvk_layouts.h"
 
@@ -231,7 +232,7 @@ case_backend_table(struct panvk_device *ldev)
                       : "backend set fields match the address passed in");
       }
 
-      hr = backend->cmd_bind_heap_sets(
+      hr = backend->cmd->cmd_bind_heap_sets(
          &dev, NULL, (uint32_t)VK_SHADER_STAGE_COMPUTE_BIT, sets);
       CHECK(hr != S_OK, "backend bind rejects a null command buffer");
 
@@ -262,10 +263,10 @@ case_backend_table(struct panvk_device *ldev)
                uint32_t got_push[4];
                bool read;
 
-               hr = backend->cmd_bind_heap_sets(
+               hr = backend->cmd->cmd_bind_heap_sets(
                   &dev, cmd, (uint32_t)VK_SHADER_STAGE_COMPUTE_BIT, sets);
                CHECK(hr == S_OK, "backend bound four sets for compute");
-               hr = backend->cmd_push_root(
+               hr = backend->cmd->cmd_push_root(
                   &dev, cmd, (uint32_t)VK_SHADER_STAGE_COMPUTE_BIT, push, 4);
                CHECK(hr == S_OK, "backend pushed 4 dwords");
                read = panvk_d3d12_internal_cmd_compute_bindings_for_test(
@@ -282,7 +283,7 @@ case_backend_table(struct panvk_device *ldev)
                         "backend push stored the 4 dwords");
                }
 
-               hr = backend->cmd_bind_heap_sets(
+               hr = backend->cmd->cmd_bind_heap_sets(
                   &dev, cmd, (uint32_t)VK_SHADER_STAGE_ALL_GRAPHICS, sets);
                CHECK(hr == S_OK, "backend bound four sets for all graphics");
                read = panvk_d3d12_internal_cmd_gfx_bindings_for_test(

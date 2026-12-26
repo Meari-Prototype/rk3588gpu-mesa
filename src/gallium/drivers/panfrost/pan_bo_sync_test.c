@@ -6,9 +6,9 @@
 /*
  * BO 访问记录（pan_bo_sync.h）的主机单测（meson test，仅 x64 host）。
  *
- * 记录与等待的判定与驱动共用一份：pan_bo.c 的 panfrost_bo_note_access、
- * panfrost_bo_wait 与 panfrost_bo_collect_gpu_waits 调 pan_bo_sync.h 的驱动循环一层，
- * pan_csf.c 的 csf_submit_gpu_wait 调其中的分批函数。第 1～7 节测判定，栅栏持有者
+ * 记录与等待的判定与驱动共用一份：pan_bo_wddm.c 的 panfrost_bo_note_access、
+ * panfrost_bo_collect_gpu_waits 与 pan_bo.c 的 panfrost_bo_wait 调 pan_bo_sync.h 的驱动循环一层，
+ * pan_csf_wddm.c 的 csf_submit_gpu_wait 调其中的分批函数。第 1～7 节测判定，栅栏持有者
  * 用几个静态变量的地址代替，只比较指针；第 8～12 节用假栅栏与假持有者驱动循环
  * 一层（锁、引用计数、等待与重试、记录已满、分批）。
  *

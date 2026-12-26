@@ -59,23 +59,22 @@
 #include "d3d12_background.h"
 #include "d3d12_caps.h"
 #include "d3d12_caps_rules.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_ddi_version.h"
 #include "d3d12_internal_shader.h"
 #include "d3d12_log.h"
+#include "d3d12_queue.h"
 #include "d3d12_removed_rules.h"
 #include "d3d12_reserved.h"
 #include "d3d12_resource_rules.h"
 #include "d3d12_shader_cache.h"
+#include "kmod/pan_wddm_keylog.h" /* 设备移除时倾出关键通道的收尾与环形缓冲 */
 
 /* 真的设备后端（d3d12_device_panvk.c）。只在链接 PanVK 时编：不带 Vulkan 驱动的
  * 档没有 PanVK 一侧，建设备返回失败并写一行原因。 */
 #ifdef D3D12_WITH_PANVK_DEVICE
 extern const struct d3d12_device_backend d3d12_device_backend_panvk;
 #endif
-
-/* 能力回答（d3d12_caps.c 的逐项判定）要知道当前后端表有没有强制采样数的入口，
- * 定义在下面 d3d12_device_forced_sample_count_path。 */
-int d3d12_device_forced_sample_count_path(void);
 
 /* 已知的 D3D12DDI_CREATE_DEVICE_FLAGS 位：NONE、DISABLE_IMPLICIT_MGPU、
  * DEBUGGABLE。其余位只写一行，不拒绝。 */
@@ -117,15 +116,27 @@ d3d12_device_set_backend_for_test(const struct d3d12_device_backend *backend)
    d3d12_device_backend = backend;
 }
 
-/* 设备后端表有没有强制采样数的入口（cmd_set_forced_sample_count）。能力回答在打开
- * 适配器时判断 11_1 的强制采样数路径（tir 一项），那一刻没有设备对象，能看的只有
+bool
+d3d12_device_backend_is_panvk(const struct d3d12_device *dev)
+{
+   if (dev == NULL)
+      return false;
+#ifdef D3D12_WITH_PANVK_DEVICE
+   return dev->backend == &d3d12_device_backend_panvk;
+#else
+   return false;
+#endif
+}
+
+/* 设备后端表有没有强制采样数的入口（cmd_set_forced_sample_count；声明在
+ * d3d12_caps.h，能力回答的逐项判定调它）。能力回答在打开适配器时判断 11_1 的强制采样数路径（tir 一项），那一刻没有设备对象，能看的只有
  * 这张表；建设备之后的核对同样用它。单测经 d3d12_device_set_backend_for_test 换表
  * 时，回答随之改变。没有后端表（不带 PanVK 一侧的构建）时按没有入口回答。 */
 int
 d3d12_device_forced_sample_count_path(void)
 {
    return d3d12_device_backend != NULL &&
-          d3d12_device_backend->cmd_set_forced_sample_count != NULL;
+          d3d12_device_backend->cmd->cmd_set_forced_sample_count != NULL;
 }
 
 /* 按与建立相反的次序拆：内部绑定布局、内部逻辑设备（连设备级零顶点缓冲）、内部物理
@@ -540,7 +551,7 @@ d3d12_device_check_fl_caps(struct d3d12_device *dev)
       "cmd_set_forced_sample_count",
       (unsigned)(stages.arch == D3D12_ARCH_V10 &&
                  d3d12_device_forced_sample_count_path()),
-      (unsigned)(dev->backend->cmd_set_forced_sample_count != NULL), 0,
+      (unsigned)(dev->backend->cmd->cmd_set_forced_sample_count != NULL), 0,
    };
 
    for (i = 0; i < ARRAY_SIZE(fields); i++)
@@ -563,6 +574,19 @@ d3d12_device_check_fl_caps(struct d3d12_device *dev)
    }
 }
 
+/* 后端能不能按地址开数据窗：address_stats 回真且 data_window_size 非 0 时返回一个
+ * 数据窗的字节数（*st 是这次取到的统计），否则返回 0（表项为空、回假或退路单窗）。 */
+static uint64_t
+d3d12_device_data_window_size(struct d3d12_device *dev,
+                              struct d3d12_address_stats *st)
+{
+   memset(st, 0, sizeof(*st));
+   if (dev->backend->address_stats == NULL ||
+       !dev->backend->address_stats(dev, false, st))
+      return 0;
+   return st->data_window_size;
+}
+
 /* 把运行时交下的保留地址范围（pReserveRanges）落到内部逻辑设备的地址分配器上。
  * 步表里排在内部逻辑设备之后、零顶点缓冲与内部绑定布局之前：地址分配器在内部
  * 逻辑设备建成的那一步存在，此后任何内部分配都从它取地址（先是零顶点缓冲、再是
@@ -578,6 +602,12 @@ d3d12_device_check_fl_caps(struct d3d12_device *dev)
  * 才取得到，本步正排在它后面。后端的这一项为空或不回答时按整个 64 位地址空间合
  * 并，裁剪留给 PanVK 一侧的预留，并写一行原因。
  *
+ * 数据窗口径（后端的 address_stats 回真且 data_window_size 非 0）：应用堆的地址在
+ * 数据窗里，抓帧时记下的地址可以在首窗外，同样按整个 64 位地址空间合并，逐条交给
+ * address_reserve，由 PanVK 按 4 GiB 窗切段：首窗那一段裁到首窗地址堆，别的窗按
+ * 地址开数据窗，开不了的段写原因后丢弃（模块文档 memory/gpu-va/ 的"回放：首窗外
+ * 按地址开数据窗"）。这一支写一行 K 说明口径，不写"读不到区间"那一行。
+ *
  * 有一条预留不成即建设备失败，返回 E_INVALIDARG：占不住说明这一段在主地址堆里
  * 已经被分出去（逻辑设备那一步里分配的那些，或地址分配器的账目与内核不符），
  * 运行时要求的留空没有生效，照旧建成只会让之后的资源落进这段地址。
@@ -587,6 +617,7 @@ static HRESULT
 d3d12_device_reserve_ranges(struct d3d12_device *dev)
 {
    struct d3d12_resource_merge_drop drop;
+   struct d3d12_address_stats st;
    uint64_t as_start = 0;
    uint64_t as_size = ~(uint64_t)0;
    const UINT requested = dev->num_reserve_ranges;
@@ -609,6 +640,18 @@ d3d12_device_reserve_ranges(struct d3d12_device *dev)
          "merged, and the backend clips each to its own heap when it "
          "reserves it",
          (unsigned)requested);
+   } else if (d3d12_device_data_window_size(dev, &st) != 0) {
+      d3d12_log("pfnCreateDevice: reserve ranges: %u range(s) are rounded, "
+                "sorted and merged over the whole GPU address space "
+                "(data-window mode: the backend opens data windows of "
+                "0x%016llx bytes at given addresses); the first-window GPU "
+                "address heap is 0x%016llx + 0x%016llx, the backend clips "
+                "each range to the first window or a data window when it "
+                "reserves it",
+                (unsigned)requested, (unsigned long long)st.data_window_size,
+                (unsigned long long)as_start, (unsigned long long)as_size);
+      as_start = 0;
+      as_size = ~(uint64_t)0;
    }
 
    d3d12_resource_merge_reserved_ranges(
@@ -783,6 +826,10 @@ d3d12_device_build_panvk(struct d3d12_device *dev)
     * 与设备上的 gfx_caps 各核一次。不一致的每项写一行原因，不使建设备失败。 */
    d3d12_device_check_fl_caps(dev);
 
+   /* rk3588gpu-win（UMC-KMOD.T564）：把本设备的提交点提供者注册给内部 PanVK 逻辑
+    * 设备，私有 BO 延迟释放表与 BO 缓存据此按各队列已提交的最大点等完成。 */
+   d3d12_queue_install_points_provider(dev);
+
    return S_OK;
 }
 
@@ -922,6 +969,7 @@ d3d12_device_create(D3D12DDI_HADAPTER hAdapter,
 
    dev = (struct d3d12_device *)pArgs->hDrvDevice.pDrvPrivate;
    memset(dev, 0, sizeof(*dev));
+   InitializeConditionVariable(&dev->queue_list_cv);
    dev->hRTDevice = pArgs->hRTDevice;
    dev->interface = pArgs->Interface;
    dev->version = pArgs->Version;
@@ -1326,6 +1374,10 @@ d3d12_device_mark_removed(struct d3d12_device *dev, const char *where,
              "later submissions are dropped and reported at most once",
              (void *)dev, where_text, (unsigned long)hr,
              name != NULL ? name : "other");
+   /* rk3588gpu-win（UMC-KMOD.T564）：设备移除是崩溃窗口的开头，主日志可能已被
+    * 64 MiB 上限拦死，这里把关键通道的各类 totals 与环形缓冲（每类最后 64 条
+    * 明细）倾出去，进程随后被杀也留下故障前最后一段的建堆/BO 账。 */
+   pan_wddm_keylog_summary("device-removed", 1);
    return true;
 }
 

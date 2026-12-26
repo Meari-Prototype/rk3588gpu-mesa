@@ -129,7 +129,7 @@ panvk_nir_rt_state_init(nir_shader *shader, struct panvk_nir_rt_state *state);
 /* 读命令结构里的一个字段。返回 bit_size 位、num_components 个分量的一次全局读，
  * field_offset 是字段在 VkTraceRaysIndirectCommand2KHR 里的偏移（用 offsetof），
  * 地址取自推常量区里的 rt_table_addr。launch size 的三个维度是连续三个 32 位字，
- * 一次读三。 */
+ * 一次读三。实现在 panvk_nir_rt_load.c。 */
 nir_def *
 panvk_nir_rt_load_table(nir_builder *b,
                         const struct panvk_rt_compile_options *opts,
@@ -288,7 +288,7 @@ panvk_nir_rt_trace_ray_shade(nir_builder *b,
 
 /* 实例结点的两个 3x4 矩阵（三行行主序，偏移见 bvh/pan_bvh.h 的
  * pan_bvh_instance_node：世界到物体 16、物体到世界 80）。系统值降低与命中对象的
- * 读取方法共用；相乘时起点带平移、方向不带。 */
+ * 读取方法共用；相乘时起点带平移、方向不带。实现在 panvk_nir_rt_load.c。 */
 void
 panvk_nir_rt_load_matrix(nir_builder *b, nir_def *instance_addr,
                          uint32_t offset, nir_def *rows[3]);
@@ -322,6 +322,8 @@ bool
 panvk_nir_lower_hit_objects(nir_shader *shader,
                             const struct panvk_rt_compile_options *opts);
 
+/* 实现在 panvk_nir_rt_pipeline.c（整条管线内联之后降低命中对象的 trace_ray 与
+ * execute_shader）。 */
 void
 panvk_nir_lower_hit_object_calls(nir_shader *shader,
                                  const struct panvk_nir_rt_trace_opts *opts);

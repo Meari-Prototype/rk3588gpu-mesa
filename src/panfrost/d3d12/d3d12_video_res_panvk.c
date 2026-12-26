@@ -27,6 +27,9 @@
  * 拆堆，调用点 d3d12_heap_destroy 在释放内存对象之前）。与 D3D11 的同一做法
  * 相同（d3d10umd 的 VideoCoreMap32 也是转给 pan_wddm_kmod_video_core_map32）。
  *
+ * kmod 设备经 d3d12_device.h 的 d3d12_panvk_kmod_device 取（建好的设备上它归物理
+ * 设备，建设备的第 3 步交进去的）；取不到时调用点写一行原因。本文件不包含 PanVK 的头。
+ *
  * 本文件编在 libd3d12_panvk_dev 那一份静态库（src/panfrost/d3d12/meson.build），
  * 只给 D3D12 驱动用；Vulkan 驱动那一档的编译单元与产物不因本文件改变。
  */
@@ -37,15 +40,11 @@
 
 #include "d3d12_video_backend.h"
 
-/* 读物理设备的 kmod 一项（struct panvk_physical_device 的 kmod.dev）：
- * panvk_physical_device.h 不定义 PAN_ARCH 就报错。这里取 10，理由与
- * meson.build 里 panvk_d3d12_shader.c 的说明相同：本文件编在未定义 PAN_ARCH
- * 的那份库里，要读的字段（kmod.dev）在 v10、v12、v13 上相同。 */
-#ifndef PAN_ARCH
-#define PAN_ARCH 10
-#endif
-
-#include "panvk_physical_device.h"
+/* 子表末尾六项装的执行入口：编码执行两项（d3d12_video_enc_exec.c）与 IEP2 四项
+ * （d3d12_vp_iep2.c）。它们编在同一份静态库里，原型在下面三个前端头。 */
+#include "d3d12_video_enc.h"
+#include "d3d12_video_vp.h"
+#include "d3d12_vp_hw.h"
 
 /* kmod 的视频一层：单步入口与命令缓冲句柄。 */
 #include "lib/kmod/pan_wddm_kmod_video.h"
@@ -58,16 +57,6 @@
  * 锁是文件级的，不进设备对象：设备对象只存指针，加锁的粒度按文件划分足够
  * （一次建立只做一次内核调用，持有时间可忽略）。 */
 static SRWLOCK cmdbuf_lock = SRWLOCK_INIT;
-
-/* 取 kmod 设备：物理设备持有它（建设备的第 3 步交进去的）。dev 为空或物理设备
- * 不在时返回 NULL，调用方写一行原因。 */
-static struct pan_kmod_dev *
-video_kmod_dev(const struct d3d12_device *dev)
-{
-   if (dev == NULL || dev->physical_device == NULL)
-      return NULL;
-   return dev->physical_device->kmod.dev;
-}
 
 /* 已持 cmdbuf_lock 时取设备的命令缓冲；没有时建一块。失败返回 NULL（原因已写）。 */
 static struct pan_wddm_kmod_video_cmdbuf *
@@ -117,7 +106,7 @@ d3d12_panvk_video_map32(struct d3d12_device *dev, D3DKMT_HANDLE allocation,
       return E_INVALIDARG;
    }
 
-   kmod = video_kmod_dev(dev);
+   kmod = d3d12_panvk_kmod_device(dev);
    if (kmod == NULL) {
       d3d12_log_error("video map32: no kmod device: dev=%p physical device "
                       "is %p, return E_FAIL (0x80004005)",
@@ -156,7 +145,7 @@ static void
 d3d12_panvk_video_unmap32(struct d3d12_device *dev, uint64_t va32,
                           uint64_t bytes)
 {
-   struct pan_kmod_dev *kmod = video_kmod_dev(dev);
+   struct pan_kmod_dev *kmod = d3d12_panvk_kmod_device(dev);
 
    if (va32 == 0)
       return;
@@ -208,6 +197,16 @@ const struct d3d12_video_backend d3d12_panvk_video_backend = {
    /* 在组的上下文上 GPU 等一条 PanVK 队列的完成时间线（保留资源的初始化点）同在
     * 那一个文件：视频执行器在段起点用它。 */
    .group_gpu_wait_queue = d3d12_panvk_video_group_gpu_wait_queue,
+   /* 编码执行两项（d3d12_video_enc_exec.c）：执行器表 ENCODE_FRAME 与
+    * RESOLVE_ENCODER_METADATA 两行经它们分派，前端库不点名直调。 */
+   .enc_encode_frame = d3d12_video_enc_exec_encode_frame,
+   .enc_resolve_metadata = d3d12_video_enc_exec_resolve_metadata,
+   /* IEP2 四项（d3d12_vp_iep2.c）：拆视频处理器与录制视频处理经它们取会话、
+    * 取资源、开硬件段与拆会话，前端库不点名直调。 */
+   .iep2_proc_destroy = d3d12_vp_iep2_proc_destroy,
+   .iep2_session_get = d3d12_vp_iep2_session_get,
+   .iep2_session_get_resources = d3d12_vp_iep2_session_get_resources,
+   .iep2_seg_begin = d3d12_video_vp_iep2_seg_begin,
 };
 
 void
@@ -219,7 +218,7 @@ d3d12_panvk_video_cmdbuf_destroy(struct d3d12_device *dev)
       return;
 
    AcquireSRWLockExclusive(&cmdbuf_lock);
-   kmod = video_kmod_dev(dev);
+   kmod = d3d12_panvk_kmod_device(dev);
    if (kmod != NULL) {
       pan_wddm_kmod_video_cmdbuf_destroy(kmod, dev->video_cmdbuf);
    } else {

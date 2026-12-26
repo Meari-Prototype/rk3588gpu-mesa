@@ -94,7 +94,10 @@
 /* 着色器可见堆的个数上限。三处用同一组数：内部绑定布局前两套的个数
  * （src/panfrost/vulkan/panvk_d3d12_shader.c）、建描述符堆的校验
  * （d3d12_descriptor_heap_rules.h）、能力 1082 的回答（d3d12_caps.c）。CPU 侧堆
- * 不受这些数限制。
+ * 不受这些数限制。PanVK 一侧不包含本头，在 panvk_d3d12.h 另有同值的
+ * PANVK_D3D12_MAX_SHADER_VISIBLE_VIEWS 与 PANVK_D3D12_MAX_SHADER_VISIBLE_SAMPLERS
+ * （布局前两套的个数用它们），两组相等由 d3d12_shader_panvk.c 的 static_assert
+ * 在编译期核对。
  * - 视图 1000000：同 d3d12.h 的
  *   D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1。
  * - 采样器 4080：d3d12.h 的 D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE（2048）

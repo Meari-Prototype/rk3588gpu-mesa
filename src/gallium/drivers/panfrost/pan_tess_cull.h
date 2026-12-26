@@ -17,8 +17,8 @@
  * 剪空时能不能把整笔跳过，看这一笔有没有要写出去的结果，先是流输出记录。D3D 的
  * RasterizedStream 与光栅化无关，只绑了流输出目标、没绑渲染目标的绘制仍然执行整条
  * 管线并写流输出，只是没有可画的像素（参照设备 WARP 上这一类绘制都出记录）。几何
- * 着色器模拟的那一路（pan_cmdstream.c 的 panfrost_gs_single_draw）早就按这一条豁免，
- * 补丁绘制（pan_cmdstream.c 的 panfrost_tess_single_draw）按同一个判据：
+ * 着色器模拟的那一路（pan_cmdstream_gs.c 的 panfrost_gs_single_draw）早就按这一条豁免，
+ * 补丁绘制（pan_cmdstream_tess.c 的 panfrost_tess_single_draw）按同一个判据：
  *
  *   - 几何着色器声明了流输出（用到的缓冲槽位图非 0）；
  *   - 声明用到的槽里至少一个绑着目标。没绑目标的槽按已满的缓冲处理（D3D11 功能规范

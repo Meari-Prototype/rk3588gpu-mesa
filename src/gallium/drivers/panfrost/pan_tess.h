@@ -154,11 +154,6 @@ struct panfrost_tess_programs {
  * 两边读同一个环境变量、同一个判定，不会出现"报了能力位但钩子是空的"。 */
 bool panfrost_tess_enabled(struct pipe_screen *pscreen);
 
-/* 挂六个钩子与 set_patch_vertices；开关关时一个都不挂（与 panfrost_gs_context_init
- * 同一做法，前端判空后对两个阶段的建入口返回 E_OUTOFMEMORY 并写原因）。
- * 由 panfrost_shader_context_init（pan_shader.c）调。 */
-void panfrost_tess_context_init(struct pipe_context *pctx);
-
 /* 释放 CSO 上的编译产物：panfrost_tess_programs 里非空的各变体走
  * panfrost_delete_shader_state，结构体本身挂在 CSO 上、随 CSO 释放。 */
 void panfrost_tess_free_programs(struct pipe_context *pctx,
@@ -201,20 +196,6 @@ static_assert(PANFROST_TESS_HEAP_SIZE < (1u << 31),
 /* 分配失败时内核在 poly_heap::bottom 置的位，与 libpan 的 PAN_TESS_HEAP_OVERFLOW
  * 同值。诊断开关打开时驱动按这一位判读回的原因。 */
 #define PANFROST_TESS_HEAP_OVERFLOW (1u << 31)
-
-/* 本批的细分 heap 描述符：第一次调用时建，返回描述符与缓冲基址的 GPU 地址。
- * desc 填进 poly_tess_params::heap，base 填进 poly_tess_params::patch_coord_buffer
- *（域点按 base + coord_allocs[patch] 取）。
- *
- * 描述符在批内存池里，基址为上下文那块缓冲、bottom 为 0、size 为整块；本批的细分
- * 绘制共用它，GPU 依次往后分。建描述符时同时把这块缓冲按写访问记在批次上：后一个
- * 批次的细分内核开始写之前，前一个批次读它的工作已经完成（依据写在 design.md 的
- * "批次先后"一节）。线程栈不在这里计入：本笔所需的线程栈由绘制接线在第一个作业
- * 派发之前经 pan_csf.c 的 csf_tess_take_stack 一次取块。
- *
- * 缓冲无法创建或批内存池分配失败时返回 false 并写原因，调用方不派发。 */
-bool panfrost_tess_batch_heap(struct panfrost_batch *batch, uint64_t *desc,
-                              uint64_t *base);
 
 /* 释放上下文持有的细分 heap 与诊断登记（诊断登记里的池 BO 引用），上下文销毁时调。 */
 void panfrost_tess_context_cleanup(struct panfrost_context *ctx);
@@ -872,7 +853,7 @@ panfrost_tes_compile_nir(nir_shader *tes, bool point_mode, bool fs_reads_primid)
  * 里含寄存器另写份的去留（panfrost_vs_key::mirror_strip），命中复用、未命中现编
  *（panfrost_tes_compile_nir + 按顶点程序编译，另写份在编译时按键删）。绘制接线在画
  * 补丁前调，点模式取绑定的外壳声明的输出拓扑，fs_reads_primid 取像素着色器编译
- * 产物的 info.fs.reads_primitive_id（pan_cmdstream.c 的调用点取，与 csf_emit_draw_state
+ * 产物的 info.fs.reads_primitive_id（pan_cmdstream_tess.c 的调用点取，与 csf_emit_draw_state
  * 装 tiler 那两位同一判据）；像素着色器读哪些通用输入取绑定的片段着色器 CSO 的
  * generic_inputs_read。编译入口只到
  * 这一步；rast 段的计数、索引与资源表由 csf_launch_tess_rast 发。绘制与

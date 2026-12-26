@@ -6,8 +6,8 @@
 /*
  * d3d10umd 前端 ↔ panfrost 的上下文同步口（只 Windows，CSF 架构）。
  * 前端只有 pipe_context*，组 id / VM fence / 屏障 fence 都在 panfrost_context 里，
- * 所以开这一个口；前端经 /alternatename 弱链接（纯软件构建落到
- * 前端里的空实现，返回 -ENOSYS）。本头只用标准类型，前端可直接 include。
+ * 所以开这一个口；纯软件构建里前端由 meson 编入 PanfrostStubs.c（包含本头，
+ * 空实现返回 -ENOSYS）。本头只用标准类型，前端可直接 include。
  *
  *   QUERY     只读：本上下文最后一次提交的 VM 时间线点与 fence 当前值（不进内核）。
  *   BARRIER   上下文时间线屏障（pan_wddm_fence_context_barrier）：在本上下文上排

@@ -52,12 +52,17 @@ static size_t plugin_log_bytes;
 static int plugin_log_verbose_on;
 static int plugin_log_verbose_source;
 static unsigned long plugin_log_last_check;
-static int plugin_log_cap_line_written;
+/* 两类行各自的上限说明行标记：写说明行时的上限值，0 表示还没写过
+ * （d3d12_log_rules.h 的 d3d12_log_cap_decide）。 */
+static size_t plugin_log_cap_marked;     /* 只走上限的行 */
+static size_t plugin_log_reserve_marked; /* 走"上限 + 余量"的行 */
 static unsigned long plugin_reason_counts[D3D12_PLUGIN_REASON_COUNT];
 
-/* 只供单测的输出钩子。 */
+/* 只供单测的三项：输出钩子、大小上限覆盖与余量覆盖。 */
 static d3d12_log_sink_fn plugin_log_sink;
 static void *plugin_log_sink_user;
+static size_t plugin_log_test_cap;
+static size_t plugin_log_test_reserve;
 
 /* 原因种类到名字：汇总行与文档的对照表。顺序与 enum d3d12_plugin_reason 逐项相同。 */
 static const char *const plugin_reason_names[D3D12_PLUGIN_REASON_COUNT] = {
@@ -135,10 +140,23 @@ plugin_log_source_name(int source)
    }
 }
 
+/* 当前生效的大小上限：按详细开关取（缺省 1 MiB，详细开关打开 64 MiB）；单测
+ * 上限只在详细开关关闭时覆盖缺省值，与 d3d12_log.c 同一口径。 */
 static size_t
 plugin_log_cap_active(void)
 {
+   if (plugin_log_test_cap != 0 && !plugin_log_verbose_on)
+      return plugin_log_test_cap;
    return d3d12_log_cap_bytes(plugin_log_verbose_on);
+}
+
+/* 当前生效的余量：单测覆盖非 0 时用它，否则 D3D12_LOG_RESERVE_BYTES。 */
+static size_t
+plugin_log_reserve_active(void)
+{
+   if (plugin_log_test_reserve != 0)
+      return plugin_log_test_reserve;
+   return D3D12_LOG_RESERVE_BYTES;
 }
 
 /* %TEMP%\d3d12plugin-<进程号>.log：插件没有运行时的日志通道，日志放在进程的临时
@@ -246,30 +264,44 @@ plugin_log_write(char level, const char *text)
       OutputDebugStringA(text);
 }
 
-/* 写一行并记字节数；达到上限时只放行一行说明，其后的行全部丢弃。须持锁。 */
+/* 写一行并记字节数，与 d3d12_log.c 的 d3d12_log_line_out 同一口径。须持锁。
+ * reserve 非 0 的行（open 行、开关变化行与原因行）可用"上限 + 余量"，其余行
+ * （普通关键行、详细行与汇总行）只到上限。每行按当前上限重新判定
+ * （d3d12_log_cap_decide）：放不下时写一行说明并记下这时的上限值，同一上限下
+ * 这一类的后续行丢弃；上限变了（详细开关打开或关闭）就按新上限重新判定，抬高后
+ * 恢复写入。以前写满即永久丢弃（ISS-D12-LOAD-LOG-T557）。 */
 static void
-plugin_log_line_out(char level, const char *body)
+plugin_log_line_out(char level, int reserve, const char *body)
 {
    char line[D3D12_LOG_LINE_MAX + 1];
    char note[D3D12_LOG_BODY_MAX + 1];
-   size_t len, cap;
+   size_t *marked = reserve ? &plugin_log_reserve_marked : &plugin_log_cap_marked;
+   size_t len, limit;
 
-   if (plugin_log_cap_line_written)
+   limit = d3d12_log_line_limit(reserve, plugin_log_cap_active(),
+                                plugin_log_reserve_active());
+   if (*marked == limit)
       return;
    plugin_log_format_line(line, sizeof(line), level, body);
    len = strlen(line);
-   cap = plugin_log_cap_active();
-   if (!d3d12_log_line_fits(plugin_log_bytes, len, cap)) {
-      plugin_log_cap_line_written = 1;
+   switch (d3d12_log_cap_decide(plugin_log_bytes, len, limit, *marked)) {
+   case D3D12_LOG_CAP_WRITE:
+      plugin_log_write(level, line);
+      plugin_log_bytes += len;
+      return;
+   case D3D12_LOG_CAP_MARK:
+      /* 说明行不计字节、可以超出上限，是这个上限下这一类最后放行的一行。 */
+      *marked = limit;
       snprintf(note, sizeof(note),
-               "log cap reached (%llu bytes), further lines dropped",
-               (unsigned long long)cap);
+               reserve ? D3D12_LOG_RESERVE_NOTE : D3D12_LOG_CAP_NOTE,
+               (unsigned long long)limit);
       plugin_log_format_line(line, sizeof(line), 'K', note);
       plugin_log_write('K', line);
       return;
+   case D3D12_LOG_CAP_DROP:
+   default:
+      return;
    }
-   plugin_log_write(level, line);
-   plugin_log_bytes += len;
 }
 
 /* 第一次写入的初始化：读开关、开文件、写 open 行。open 行带进程号与进程创建时刻
@@ -293,7 +325,7 @@ plugin_log_start(void)
             pid, start, plugin_log_verbose_on,
             plugin_log_source_name(plugin_log_verbose_source),
             (unsigned long long)plugin_log_cap_active());
-   plugin_log_line_out('K', body);
+   plugin_log_line_out('K', 1, body);
 }
 
 /* 详细开关每 5 s 复核一次；变化时写一行说明。须持锁。 */
@@ -315,17 +347,18 @@ plugin_log_recheck(void)
    snprintf(body, sizeof(body), "verbose switch %s (source %s), cap=%llu",
             plugin_log_verbose_on ? "on" : "off", plugin_log_source_name(source),
             (unsigned long long)plugin_log_cap_active());
-   plugin_log_line_out('K', body);
+   plugin_log_line_out('K', 1, body);
 }
 
-/* 公共写入口：首次初始化、到期复核、写行。须持锁。 */
+/* 公共写入口：首次初始化、到期复核、写行。原因行（E）与汇总行（K）共用：错误
+ * 行走余量，汇总行不走。须持锁。 */
 static void
 plugin_log_emit(char level, const char *body)
 {
    if (!plugin_log_started)
       plugin_log_start();
    plugin_log_recheck();
-   plugin_log_line_out(level, body);
+   plugin_log_line_out(level, level == 'E', body);
 }
 
 /* 组织一行正文并按级别写出。level 取 'K'、'E' 或 'V'；详细开关关着时 'V' 整行
@@ -344,7 +377,7 @@ plugin_log_v(char level, const char *fmt, va_list ap)
       ReleaseSRWLockExclusive(&plugin_log_lock);
       return;
    }
-   plugin_log_line_out(level, body);
+   plugin_log_line_out(level, level == 'E', body);
    ReleaseSRWLockExclusive(&plugin_log_lock);
 }
 
@@ -429,10 +462,30 @@ d3d12_plugin_log_reset_for_test(void)
    plugin_log_verbose_on = 0;
    plugin_log_verbose_source = D3D12_PLUGIN_SRC_NONE;
    plugin_log_last_check = 0;
-   plugin_log_cap_line_written = 0;
+   plugin_log_cap_marked = 0;
+   plugin_log_reserve_marked = 0;
+   plugin_log_test_cap = 0;
+   plugin_log_test_reserve = 0;
    memset(plugin_reason_counts, 0, sizeof(plugin_reason_counts));
    plugin_log_sink = NULL;
    plugin_log_sink_user = NULL;
+   ReleaseSRWLockExclusive(&plugin_log_lock);
+}
+
+void
+d3d12_plugin_log_set_test_cap_for_test(size_t cap, size_t reserve)
+{
+   AcquireSRWLockExclusive(&plugin_log_lock);
+   plugin_log_test_cap = cap;
+   plugin_log_test_reserve = reserve;
+   ReleaseSRWLockExclusive(&plugin_log_lock);
+}
+
+void
+d3d12_plugin_log_expire_recheck_for_test(void)
+{
+   AcquireSRWLockExclusive(&plugin_log_lock);
+   plugin_log_last_check = GetTickCount() - (D3D12_LOG_RECHECK_MS + 1000);
    ReleaseSRWLockExclusive(&plugin_log_lock);
 }
 

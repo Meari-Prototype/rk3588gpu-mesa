@@ -20,8 +20,10 @@
  *   或借来。
  * - PanVK：VkDeviceMemory 持有 BO，地址从逻辑设备的地址分配器取。
  *
- * 本文件只被 D3D12 驱动调用，同时登记在 libpanvk 的源文件表里供两个内部接口单测
- * 链接。Vulkan 驱动那一档没有调用方，行为不因本文件改变。
+ * 本文件只被 D3D12 驱动调用，编进 d3d12/meson.build 的 d3d12_panvk_dev，不进
+ * libpanvk（Vulkan 驱动那一档的编译单元一个也不多）；两个内部接口单测经
+ * d3d12_panvk_dev_link 链接它。直接调用的六个 ICD 入口（panvk_FreeMemory、
+ * panvk_CreateBuffer 等）的原型取自生成的 panvk_entrypoints.h。
  */
 
 #include <limits.h>
@@ -39,6 +41,7 @@
 #include "panvk_buffer.h"
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
+#include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
 
@@ -46,33 +49,6 @@
 
 #include "lib/kmod/pan_kmod.h"
 #include "lib/kmod/pan_wddm_kmod.h"
-
-/* 下面六个 ICD 入口的定义分在 panvk_device_memory.c 与 panvk_buffer.c。PanVK 的
- * 头文件只经 panvk_entrypoints 取它们的地址、不给原型；本文件直接调用，因此在此
- * 声明。签名不一致时链接期按同名符号解析，调用约定由 VKAPI_ATTR 指定。 */
-VKAPI_ATTR void VKAPI_CALL
-panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
-                 const VkAllocationCallbacks *pAllocator);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_MapMemory2KHR(VkDevice _device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
-                    void **ppData);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_UnmapMemory2KHR(VkDevice _device,
-                      const VkMemoryUnmapInfoKHR *pMemoryUnmapInfo);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
-                   const VkAllocationCallbacks *pAllocator, VkBuffer *pBuffer);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
-                        const VkBindBufferMemoryInfo *pBindInfos);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
-                    const VkAllocationCallbacks *pAllocator);
 
 /* 失败的日志各写第一次，之后只计数：同一原因重复出现时日志不被同样的行占满。
  * 计数走原子加：运行时可能从多个线程建堆与建缓冲。 */
@@ -84,11 +60,14 @@ enum panvk_d3d12_memory_log_reason {
    PANVK_D3D12_MEMORY_LOG_MEMORY_TYPE,
    PANVK_D3D12_MEMORY_LOG_OBJECT,
    PANVK_D3D12_MEMORY_LOG_BO,
-   PANVK_D3D12_MEMORY_LOG_VA_HEAP,
-   /* 按给定地址取址失败：VM 自行选地址的设备写一种原因，其余按判定分三种原因
-    * 各写一次 */
+   /* BO 导入命中去重、BO 大小与取址长度不等，按 BO 大小重取地址失败。自选地址取
+    * 不到不在这里计：那一种计入设备的 alloc_diag（panvk_report_alloc_failure） */
+   PANVK_D3D12_MEMORY_LOG_BO_SIZE,
+   /* 按给定地址取址失败：VM 自行选地址的设备写一种原因，其余按判定分四种原因
+    * 各写一次（不与预留范围相交的一支按地址在不在首窗里分两种） */
    PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_AUTO_VA,
    PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_MAIN,
+   PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_OUTSIDE,
    PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_POOL,
    PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_SPLIT,
    PANVK_D3D12_MEMORY_LOG_VM_BIND,
@@ -225,8 +204,10 @@ static const VkBufferUsageFlags panvk_d3d12_buffer_usage =
 
 /* 按给定地址取址失败的原因行：写出分配句柄、大小、给定地址与取不到的原因。
  * vm_picks_address 为真时（VM 带 AUTO_VA，地址由 kmod 自选）写一种原因，其余按
- * 判定写另外三种之一；四种原因各写第一次，之后只计数。表在建设备之后只读，取址
- * 之后再判一次结果稳定。 */
+ * 判定写另外四种之一：预留池里已占用、跨预留范围的边界、首窗里不空闲、既不在首窗
+ * 里也不在任何预留范围里（数据窗里的地址只有按地址预留过才能按地址取，见
+ * panvk_d3d12_internal_address_reserve）；五种原因各写第一次，之后只计数。表在建
+ * 设备之后只读，取址之后再判一次结果稳定。 */
 static void
 panvk_d3d12_memory_log_at_rejected(struct panvk_device *device,
                                    uint32_t h_allocation, uint64_t size,
@@ -269,15 +250,100 @@ panvk_d3d12_memory_log_at_rejected(struct panvk_device *device,
       break;
    case PANVK_VA_REPLAY_CLASS_MAIN:
    default:
-      if (panvk_d3d12_memory_log_once(PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_MAIN))
+      /* 不与任何预留范围相交：在首窗里就是首窗里不空闲；不在首窗里的地址（例如
+       * 数据窗里没有预留过的一段）两本账都取不到 */
+      if (address >= device->as.start && size <= device->as.size &&
+          address - device->as.start <= device->as.size - size) {
+         if (panvk_d3d12_memory_log_once(PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_MAIN))
+            mesa_loge("panvk_d3d12: memory allocation at a given GPU VA "
+                      "rejected: hAllocation %u size %" PRIu64
+                      " address 0x%016" PRIx64
+                      ": the range is not free in the first-window GPU address "
+                      "heap 0x%016" PRIx64 " + 0x%016" PRIx64,
+                      h_allocation, size, address, device->as.start,
+                      device->as.size);
+      } else if (panvk_d3d12_memory_log_once(
+                    PANVK_D3D12_MEMORY_LOG_VA_HEAP_AT_OUTSIDE)) {
          mesa_loge("panvk_d3d12: memory allocation at a given GPU VA rejected: "
                    "hAllocation %u size %" PRIu64 " address 0x%016" PRIx64
-                   ": the range is not free in the GPU address heap 0x%016"
-                   PRIx64 " + 0x%016" PRIx64,
+                   ": the range is neither inside the first-window GPU address "
+                   "heap 0x%016" PRIx64 " + 0x%016" PRIx64 " nor inside any "
+                   "reserved range (%u reserved range(s)); an address in a data "
+                   "window can only be taken at a given address after the "
+                   "runtime reserved it when the device was created",
                    h_allocation, size, address, device->as.start,
-                   device->as.size);
+                   device->as.size, device->as.replay.count);
+      }
       break;
    }
+}
+
+/* 导入结果说明的取址来源：PanVK 地址堆的来源换成接口的取值。 */
+static uint32_t
+panvk_d3d12_memory_va_heap(enum panvk_va_heap_source source)
+{
+   switch (source) {
+   case PANVK_VA_SOURCE_FIRST:
+      return PANVK_D3D12_VA_HEAP_FIRST;
+   case PANVK_VA_SOURCE_DATA:
+      return PANVK_D3D12_VA_HEAP_DATA;
+   case PANVK_VA_SOURCE_POOL:
+      return PANVK_D3D12_VA_HEAP_POOL;
+   default:
+      return PANVK_D3D12_VA_HEAP_NONE;
+   }
+}
+
+/* 失败时写结果说明：原因、本该取址的那本账，以及此刻两个地址堆的统计（含最大
+ * 空洞，失败行要写）。info 为 NULL 时什么也不做。 */
+static void
+panvk_d3d12_memory_info_fail(struct panvk_device *device,
+                             struct panvk_d3d12_import_info *info,
+                             enum panvk_d3d12_import_fail fail, uint32_t heap)
+{
+   if (info == NULL)
+      return;
+
+   info->fail = fail;
+   info->heap = heap;
+   memset(&info->stats, 0, sizeof(info->stats));
+   (void)panvk_d3d12_internal_address_stats(device, true, &info->stats);
+}
+
+/* 按导入的取址规则取一段地址：给定地址（fixed_va 非 0）按地址从预留池或首窗取；
+ * 自选时 APP_DATA 先数据堆后首窗（panvk_as_alloc_data），INTERNAL 只从首窗
+ * （panvk_as_alloc）。成功返回起点并经 *out_source 交回来源，失败返回 0。BO 大小与
+ * 取址长度不等时按 BO 大小重取走的也是这一个函数，所以重取与首次取址同一条路。
+ * 只在 VM 不带 AUTO_VA 时调用。 */
+static uint64_t
+panvk_d3d12_memory_va_acquire(struct panvk_device *device, uint64_t fixed_va,
+                              uint64_t size, uint64_t va_alignment,
+                              enum panvk_d3d12_va_kind kind,
+                              enum panvk_va_heap_source *out_source)
+{
+   uint64_t start;
+
+   *out_source = PANVK_VA_SOURCE_NONE;
+   if (fixed_va != 0) {
+      start = panvk_as_alloc_at(device, fixed_va, size);
+      if (start != 0)
+         *out_source =
+            panvk_va_replay_classify(&device->as.replay, fixed_va, size) ==
+                  PANVK_VA_REPLAY_CLASS_POOL
+               ? PANVK_VA_SOURCE_POOL
+               : PANVK_VA_SOURCE_FIRST;
+      return start;
+   }
+
+   if (kind == PANVK_D3D12_VA_APP_DATA)
+      return panvk_as_alloc_data(device, size, va_alignment, out_source);
+
+   /* 只在 kind == INTERNAL 且 fixed_va == 0 时到这里：驱动自建的堆与打开的堆
+    * 留在首窗，与着色器、内部对象同窗 */
+   start = panvk_as_alloc(device, size, va_alignment);
+   if (start != 0)
+      *out_source = PANVK_VA_SOURCE_FIRST;
+   return start;
 }
 
 /* 建内存对象、导入 BO 并把 BO 映射到 GPU 地址的公共部分。导入入口（自有分配）与
@@ -285,26 +351,55 @@ panvk_d3d12_memory_log_at_rejected(struct panvk_device *device,
  *   - owned 为真时按 h_rt_resource 接管分配（最后一次放 BO 时 kmod 拆分配）；
  *   - owned 为假时借用分配，h_rt_resource 必须为空，放 BO 只解除内核的锁；
  *   - bo_flags 里的 PAN_KMOD_BO_FLAG_NO_MMAP 不给这块分配建 CPU 映射。
- * fixed_va 为 0 时地址自选；非 0 时按这个地址取址（D3D12 按 GPU 地址回放的要求），
- * 取不到就整个失败，不另找地址。
+ * fixed_va 为 0 时地址自选：kind 为 APP_DATA（运行时交下的应用堆）时先从数据堆取，
+ * 取不到再退回首窗；INTERNAL（驱动自建的堆与打开的堆）只从首窗取。fixed_va 非 0
+ * 时按这个地址取址（D3D12 按 GPU 地址回放的要求），不看 kind，取不到就整个失败，
+ * 不另找地址。
  * 参数由调用方先核过（非空、非 0、对齐是 2 的幂）。out_bo_imported 回答 BO 是否
  * 已经导入成功：导入之后分配（自有时）就归 kmod 管，调用方据此决定失败时由谁
- * 收回分配。 */
+ * 收回分配。out_info（可为 NULL）写结果说明：成功时地址来自哪本账，失败时原因与
+ * 两个地址堆的统计。
+ *
+ * 失败计入设备的 alloc_diag（panvk_report_alloc_failure，what 为
+ * "D3D12 heap import"，每类第一次写全文、带两个地址堆的统计）：自选地址取不到
+ * （VA_HEAP）、BO 导入失败（BO_ALLOC）、vm_bind 失败（VM_BIND）。给定地址取不到是
+ * 参数问题，不计入，原因行照旧。 */
 static VkResult
 panvk_d3d12_memory_object_create(
    struct panvk_device *device, uint32_t h_allocation, void *h_rt_resource,
    uint64_t size, uint64_t fixed_va, uint64_t va_alignment,
    uint32_t vk_memory_properties, bool owned, uint32_t bo_flags,
-   VkDeviceMemory *out_memory, uint64_t *out_address, bool *out_bo_imported)
+   enum panvk_d3d12_va_kind kind, VkDeviceMemory *out_memory,
+   uint64_t *out_address, bool *out_bo_imported,
+   struct panvk_d3d12_import_info *out_info)
 {
    struct panvk_device_memory *mem;
    struct pan_kmod_bo *bo;
    uint32_t memory_type_index;
    VkResult result;
    struct pan_kmod_vm_op op;
+   enum panvk_va_heap_source source = PANVK_VA_SOURCE_NONE;
+   const bool auto_va = (device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA) != 0;
+   /* 失败时"本该取址的那本账"：给定地址整段落在预留范围里是预留池，否则是首窗
+    * （与 panvk_d3d12_memory_va_acquire 成功时的判法相同；预留范围表只在建设备
+    * 时增长，这里不加锁读）；APP_DATA 两本都试过（写 DATA，前端写成
+    * data+first），INTERNAL 是首窗 */
+   const uint32_t want_heap =
+      fixed_va != 0
+         ? (size != 0 && fixed_va + size > fixed_va &&
+                  panvk_va_replay_classify(&device->as.replay, fixed_va,
+                                           size) == PANVK_VA_REPLAY_CLASS_POOL
+               ? PANVK_D3D12_VA_HEAP_POOL
+               : PANVK_D3D12_VA_HEAP_FIRST)
+      : kind == PANVK_D3D12_VA_APP_DATA ? PANVK_D3D12_VA_HEAP_DATA
+                                        : PANVK_D3D12_VA_HEAP_FIRST;
 
    if (out_bo_imported != NULL)
       *out_bo_imported = false;
+   if (out_info != NULL) {
+      memset(out_info, 0, sizeof(*out_info));
+      out_info->va_size = size;
+   }
 
    if (!panvk_d3d12_memory_type_index(device, vk_memory_properties,
                                       &memory_type_index)) {
@@ -312,6 +407,9 @@ panvk_d3d12_memory_object_create(
          mesa_loge("panvk_d3d12: memory allocation rejected: hAllocation %u size "
                    "%" PRIu64 ": no memory type has property bits 0x%x",
                    h_allocation, size, vk_memory_properties);
+      panvk_d3d12_memory_info_fail(device, out_info,
+                                   PANVK_D3D12_IMPORT_FAIL_MEMORY_TYPE,
+                                   PANVK_D3D12_VA_HEAP_NONE);
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
@@ -328,6 +426,9 @@ panvk_d3d12_memory_object_create(
                    "%" PRIu64 " memory type %u: creating the memory object "
                    "failed",
                    h_allocation, size, memory_type_index);
+      panvk_d3d12_memory_info_fail(device, out_info,
+                                   PANVK_D3D12_IMPORT_FAIL_HOST_MEMORY,
+                                   PANVK_D3D12_VA_HEAP_NONE);
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
@@ -353,36 +454,39 @@ panvk_d3d12_memory_object_create(
     * fixed_va 非 0 时按这个地址取址：地址落在预留范围里就从预留池取，否则从主
     * 地址堆取，跨过预留范围的边界时失败。取不到就整个失败，不另找地址——运行时
     * 要求建在这个地址上，换个地址同样不满足要求。 */
-   if (fixed_va != 0 && (device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
+   if (fixed_va != 0 && auto_va) {
       /* 这个 VM 的 GPU 地址由 kmod 自选，给定地址无法预留：按这一支写原因。 */
       panvk_d3d12_memory_log_at_rejected(device, h_allocation, size, fixed_va,
                                          true);
+      panvk_d3d12_memory_info_fail(device, out_info,
+                                   PANVK_D3D12_IMPORT_FAIL_VA_AT, want_heap);
       result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
       goto err;
    }
 
-   if (!(device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA)) {
-      if (fixed_va != 0) {
-         op.va.start = panvk_as_alloc_at(device, fixed_va, op.va.size);
-         if (op.va.start == 0) {
+   if (!auto_va) {
+      op.va.start = panvk_d3d12_memory_va_acquire(device, fixed_va, op.va.size,
+                                                  va_alignment, kind, &source);
+      if (op.va.start == 0) {
+         if (fixed_va != 0) {
             panvk_d3d12_memory_log_at_rejected(device, h_allocation,
                                                op.va.size, fixed_va, false);
+            panvk_d3d12_memory_info_fail(device, out_info,
+                                         PANVK_D3D12_IMPORT_FAIL_VA_AT,
+                                         want_heap);
             result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
-            goto err;
-         }
-      } else {
-         op.va.start = panvk_as_alloc(device, op.va.size, va_alignment);
-         if (op.va.start == 0) {
-            if (panvk_d3d12_memory_log_once(PANVK_D3D12_MEMORY_LOG_VA_HEAP))
-               mesa_loge("panvk_d3d12: memory allocation rejected: hAllocation %u size "
-                         "%" PRIu64 " alignment %" PRIu64
-                         ": no free range in the GPU address heap 0x%016" PRIx64
-                         " + 0x%016" PRIx64,
-                         h_allocation, op.va.size, va_alignment, device->as.start,
-                         device->as.size);
+         } else {
+            /* 两个地址堆的已用量与最大空洞由 alloc_diag 的原因行写出（每类
+             * 第一次），前端的失败行另从 out_info 写每一次的水位 */
+            panvk_report_alloc_failure(device, PANVK_ALLOC_FAIL_VA_HEAP,
+                                       "D3D12 heap import", op.va.size,
+                                       va_alignment, 0);
+            panvk_d3d12_memory_info_fail(device, out_info,
+                                         PANVK_D3D12_IMPORT_FAIL_VA_HEAP,
+                                         want_heap);
             result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            goto err;
          }
+         goto err;
       }
    }
 
@@ -399,6 +503,11 @@ panvk_d3d12_memory_object_create(
                    "BO import failed",
                    h_allocation, size, h_rt_resource, (unsigned)owned,
                    bo_flags);
+      panvk_report_alloc_failure(device, PANVK_ALLOC_FAIL_BO_ALLOC,
+                                 "D3D12 heap import", size, va_alignment, 0);
+      panvk_d3d12_memory_info_fail(device, out_info,
+                                   PANVK_D3D12_IMPORT_FAIL_BO_IMPORT,
+                                   panvk_d3d12_memory_va_heap(source));
       result = panvk_kmod_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err;
    }
@@ -407,7 +516,50 @@ panvk_d3d12_memory_object_create(
    if (out_bo_imported != NULL)
       *out_bo_imported = true;
 
-   op.va.size = pan_kmod_bo_size(bo);
+   /* 取址、映射、归还三处必须同一长度，否则数据堆会被按错误长度归还。kmod 对同一
+    * 个 hAllocation 去重、交回已有的 BO 时（同进程打开自己建的分配），BO 大小可以
+    * 与本次 size 不同；新建的 BO 大小就是 size。不等时先按原长度把刚取的地址还回
+    * 原来那本账，再按 BO 大小从同一条路重取：自选按原 kind，给定地址按原地址。
+    * 重取失败才按失败处理；这时 BO 已经加了引用、分配归已有的 BO 管，收尾只放掉
+    * 这次加的引用（out_bo_imported 保持为真，前端不调 pfnDeallocateCb）。 */
+   const uint64_t bo_size = pan_kmod_bo_size(bo);
+
+   if (!auto_va && bo_size != op.va.size) {
+      const uint64_t first_size = op.va.size;
+
+      panvk_as_free(device, op.va.start, op.va.size);
+      op.va.start = 0;
+      op.va.size = bo_size;
+      op.va.start = panvk_d3d12_memory_va_acquire(device, fixed_va, bo_size,
+                                                  va_alignment, kind, &source);
+      if (op.va.start == 0) {
+         if (panvk_d3d12_memory_log_once(PANVK_D3D12_MEMORY_LOG_BO_SIZE))
+            mesa_loge("panvk_d3d12: memory allocation rejected: hAllocation %u "
+                      "hResource %p: the kmod BO import returned an existing BO "
+                      "of 0x%" PRIx64 " bytes for a 0x%" PRIx64 "-byte request, "
+                      "and the GPU address range taken for the request could not "
+                      "be taken again at the BO size (%s, address 0x%016" PRIx64
+                      ")",
+                      h_allocation, h_rt_resource, bo_size, first_size,
+                      fixed_va != 0 ? "given address"
+                      : kind == PANVK_D3D12_VA_APP_DATA
+                         ? "application data heap, then the first window"
+                         : "first window",
+                      fixed_va);
+         panvk_d3d12_memory_info_fail(device, out_info,
+                                      PANVK_D3D12_IMPORT_FAIL_BO_SIZE,
+                                      want_heap);
+         if (out_info != NULL) {
+            out_info->bo_size = bo_size;
+            out_info->va_size = first_size;
+         }
+         result = fixed_va != 0 ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
+                                : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto err;
+      }
+   }
+
+   op.va.size = bo_size;
    op.map.bo = bo;
 
    const int ret = pan_kmod_vm_bind(device->kmod.vm, PAN_KMOD_VM_OP_MODE_IMMEDIATE,
@@ -418,6 +570,12 @@ panvk_d3d12_memory_object_create(
                    "%" PRIu64 " va 0x%016" PRIx64
                    ": pan_kmod_vm_bind failed (ret %d)",
                    h_allocation, op.va.size, op.va.start, ret);
+      panvk_report_alloc_failure(device, PANVK_ALLOC_FAIL_VM_BIND,
+                                 "D3D12 heap import", op.va.size, va_alignment,
+                                 ret);
+      panvk_d3d12_memory_info_fail(device, out_info,
+                                   PANVK_D3D12_IMPORT_FAIL_VM_BIND,
+                                   panvk_d3d12_memory_va_heap(source));
       result = panvk_kmod_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err;
    }
@@ -427,13 +585,20 @@ panvk_d3d12_memory_object_create(
    /* 从这里起不再失败：登记之后对象只经 panvk_FreeMemory 释放，解除登记在那里。 */
    panvk_d3d12_memory_decode_register(device, mem);
 
+   if (out_info != NULL) {
+      out_info->fail = PANVK_D3D12_IMPORT_FAIL_OK;
+      /* AUTO_VA 的 VM 由 kmod 选址，不在 PanVK 的任何一本账里 */
+      out_info->heap = auto_va ? PANVK_D3D12_VA_HEAP_NONE
+                               : panvk_d3d12_memory_va_heap(source);
+      out_info->bo_size = bo_size;
+      out_info->va_size = op.va.size;
+   }
    *out_memory = panvk_device_memory_to_handle(mem);
    *out_address = op.va.start;
    return VK_SUCCESS;
 
 err:
-   if (!(device->kmod.vm->flags & PAN_KMOD_VM_FLAG_AUTO_VA) &&
-       op.va.start != 0)
+   if (!auto_va && op.va.start != 0)
       panvk_as_free(device, op.va.start, op.va.size);
 
    pan_kmod_bo_put(mem->bo);
@@ -468,33 +633,51 @@ panvk_d3d12_memory_check_params(struct panvk_device *device,
    return VK_ERROR_INITIALIZATION_FAILED;
 }
 
+/* 导入的公共入口：自选地址（address 为 0）与给定地址两种导入都经它。参数检查、
+ * 给定地址为 0 的拒绝与分配管理权的回答在这里，取址与导入在
+ * panvk_d3d12_memory_object_create。原来的导入与按给定地址导入两个入口是它的
+ * 薄包装（INTERNAL，out_info 为空），行为与改前逐条相同。 */
 VkResult
-panvk_d3d12_internal_memory_import(
+panvk_d3d12_internal_memory_import_ex(
    struct panvk_device *device, uint32_t h_allocation, void *h_rt_resource,
-   uint64_t size, uint64_t va_alignment, uint32_t vk_memory_properties,
-   bool runtime_residency, VkDeviceMemory *out_memory, uint64_t *out_address,
-   bool *out_allocation_owned)
+   uint64_t size, uint64_t address, uint64_t va_alignment,
+   uint32_t vk_memory_properties, bool runtime_residency,
+   enum panvk_d3d12_va_kind kind, VkDeviceMemory *out_memory,
+   uint64_t *out_address, bool *out_allocation_owned,
+   struct panvk_d3d12_import_info *out_info)
 {
    bool bo_imported = false;
    VkResult result;
 
    if (out_allocation_owned != NULL)
       *out_allocation_owned = false;
+   if (out_info != NULL) {
+      memset(out_info, 0, sizeof(*out_info));
+      out_info->va_size = size;
+   }
 
-   result = panvk_d3d12_memory_check_params(
-      device, h_allocation, size, va_alignment, out_memory, out_address,
-      PANVK_D3D12_MEMORY_LOG_IMPORT_PARAMS, "import");
-   if (result != VK_SUCCESS)
+   if (address == 0)
+      result = panvk_d3d12_memory_check_params(
+         device, h_allocation, size, va_alignment, out_memory, out_address,
+         PANVK_D3D12_MEMORY_LOG_IMPORT_PARAMS, "import");
+   else
+      result = panvk_d3d12_memory_check_params(
+         device, h_allocation, size, va_alignment, out_memory, out_address,
+         PANVK_D3D12_MEMORY_LOG_IMPORT_AT_PARAMS, "import at a given GPU VA");
+   if (result != VK_SUCCESS) {
+      if (out_info != NULL)
+         out_info->fail = PANVK_D3D12_IMPORT_FAIL_PARAMS;
       return result;
+   }
 
    /* 驻留归运行时的分配（运行时建的堆、着色器可见描述符堆的内嵌堆）带
     * PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY：kmod 第一次映射时不驻留，避免与运行时
     * 那一份叠在同一个驻留计数上、使应用的逐出失效。 */
    result = panvk_d3d12_memory_object_create(
-      device, h_allocation, h_rt_resource, size, 0, va_alignment,
+      device, h_allocation, h_rt_resource, size, address, va_alignment,
       vk_memory_properties, true,
-      runtime_residency ? PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY : 0, out_memory,
-      out_address, &bo_imported);
+      runtime_residency ? PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY : 0, kind,
+      out_memory, out_address, &bo_imported, out_info);
 
    /* BO 导入成功之后运行时分配就归 kmod 管：从这里起即便后续步骤失败，分配也由
     * BO 的销毁路径收回，调用方不得再调 pfnDeallocateCb。 */
@@ -502,6 +685,19 @@ panvk_d3d12_internal_memory_import(
       *out_allocation_owned = true;
 
    return result;
+}
+
+VkResult
+panvk_d3d12_internal_memory_import(
+   struct panvk_device *device, uint32_t h_allocation, void *h_rt_resource,
+   uint64_t size, uint64_t va_alignment, uint32_t vk_memory_properties,
+   bool runtime_residency, VkDeviceMemory *out_memory, uint64_t *out_address,
+   bool *out_allocation_owned)
+{
+   return panvk_d3d12_internal_memory_import_ex(
+      device, h_allocation, h_rt_resource, size, 0, va_alignment,
+      vk_memory_properties, runtime_residency, PANVK_D3D12_VA_INTERNAL,
+      out_memory, out_address, out_allocation_owned, NULL);
 }
 
 /* 按给定地址导入：与上面的导入入口只差地址由调用方给出（D3D12 运行时按 GPU 地址
@@ -517,19 +713,14 @@ panvk_d3d12_internal_memory_import_at(
    VkDeviceMemory *out_memory, uint64_t *out_address,
    bool *out_allocation_owned)
 {
-   bool bo_imported = false;
-   VkResult result;
-
-   if (out_allocation_owned != NULL)
-      *out_allocation_owned = false;
-
-   result = panvk_d3d12_memory_check_params(
-      device, h_allocation, size, va_alignment, out_memory, out_address,
-      PANVK_D3D12_MEMORY_LOG_IMPORT_AT_PARAMS, "import at a given GPU VA");
-   if (result != VK_SUCCESS)
-      return result;
-
    if (address == 0) {
+      if (out_allocation_owned != NULL)
+         *out_allocation_owned = false;
+      if (panvk_d3d12_memory_check_params(
+             device, h_allocation, size, va_alignment, out_memory, out_address,
+             PANVK_D3D12_MEMORY_LOG_IMPORT_AT_PARAMS,
+             "import at a given GPU VA") != VK_SUCCESS)
+         return VK_ERROR_INITIALIZATION_FAILED;
       if (panvk_d3d12_memory_log_once(PANVK_D3D12_MEMORY_LOG_IMPORT_AT_ADDRESS))
          mesa_loge("panvk_d3d12: memory import at a given GPU VA rejected: "
                    "hAllocation %u size %" PRIu64
@@ -539,16 +730,10 @@ panvk_d3d12_internal_memory_import_at(
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
-   result = panvk_d3d12_memory_object_create(
+   return panvk_d3d12_internal_memory_import_ex(
       device, h_allocation, h_rt_resource, size, address, va_alignment,
-      vk_memory_properties, true,
-      runtime_residency ? PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY : 0, out_memory,
-      out_address, &bo_imported);
-
-   if (out_allocation_owned != NULL && bo_imported)
-      *out_allocation_owned = true;
-
-   return result;
+      vk_memory_properties, runtime_residency, PANVK_D3D12_VA_INTERNAL,
+      out_memory, out_address, out_allocation_owned, NULL);
 }
 
 VkResult
@@ -568,13 +753,15 @@ panvk_d3d12_internal_memory_open(
    /* 打开的分配归创建方：按借来的 BO 导入（owned 为假），kmod 不拆分配；本进程
     * 这次打开的句柄由 D3D12 前端在放掉内存对象之后关。不是 CPU 可访问的分配不给
     * 它建 CPU 映射。打开的堆由运行时
-    * 在打开时驻留（运行时交下了它的堆句柄），kmod 不再取驻留引用。 */
+    * 在打开时驻留（运行时交下了它的堆句柄），kmod 不再取驻留引用。地址留在首窗
+    * （INTERNAL）：打开的是别的进程或别的 API 建的共享表面，数量少，打开时还没有
+    * 运行时堆句柄，分不出应用堆与驱动自建的堆。 */
    return panvk_d3d12_memory_object_create(
       device, h_allocation, NULL, size, 0, va_alignment, vk_memory_properties,
       false,
       PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY |
          (no_mmap ? PAN_KMOD_BO_FLAG_NO_MMAP : 0),
-      out_memory, out_address, NULL);
+      PANVK_D3D12_VA_INTERNAL, out_memory, out_address, NULL, NULL);
 }
 
 void

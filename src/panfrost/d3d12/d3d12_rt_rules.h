@@ -195,7 +195,7 @@ enum d3d12_rt_postbuild_info_type {
  * DDI 名带 _0110 后缀）。本驱动的 OMM 数组格式在 bvh/pan_omm.h：64 字节头（第一个
  * 双字是魔数 0x314d4d4f）、每项 8 字节的逐项描述、按"细分级 × 格式"分组的数据区。
  * 这里只放前端核对要用的取值，布局与大小由 PanVK 一侧的纯函数算（经后端表取，
- * 见 d3d12_device.h 光线追踪一节的 rt_omm_build_sizes）。 */
+ * 见 d3d12_rt_backend.h 光线追踪一节的 rt_omm_build_sizes）。 */
 #define D3D12_RT_OMM_ALIGNMENT 128
 #define D3D12_RT_OMM_HEADER_SIZE 64
 #define D3D12_RT_OMM_DESC_SIZE 8

@@ -3153,8 +3153,9 @@ case_open_panvk_export(void)
 /* 16c. 打开 Vulkan 导出的分配时核本进程的运行时：第一次写一行装载的
  *      D3D12Core.dll（路径、版本、在不在版本表内）；运行时没交资源私有内存（按
  *      堆打开、不带资源）时写一次原因行，带两边的取值与运行时版本，打开仍然成功。
- *      版本取开发板 System32\D3D12Core.dll 的 10.0.26100.9457、驱动包里的 Agility
- *      运行时 1.620.2.0 与"没有装载"三种。 */
+ *      版本取开发板 System32\D3D12Core.dll 的 10.0.26100.9457（核实）、驱动包里的
+ *      Agility 运行时 1.620.2.0（表外）、修订号加 1 的 10.0.26100.9458（同族未
+ *      核实）与"没有装载"四种。 */
 static void
 case_open_panvk_export_runtime(void)
 {
@@ -3165,6 +3166,10 @@ case_open_panvk_export_runtime(void)
    static const struct pan_wddm_rt_version agility = {
       .found = true, .ms = 0x0001026Cu, .ls = 0x00020000u,
       .path = "C:\\rock5t\\D3D12\\D3D12Core.dll",
+   };
+   static const struct pan_wddm_rt_version same_family = {
+      .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+      .path = "C:\\Windows\\System32\\D3D12Core.dll",
    };
    static const struct pan_wddm_rt_version not_loaded = {
       .found = false, .failed_step = "GetModuleHandleW", .error = 126,
@@ -3226,6 +3231,24 @@ case_open_panvk_export_runtime(void)
    CHECK(sink_count("\"C:\\rock5t\\D3D12\\D3D12Core.dll\" 1.620.2.0 "
                     "(ms=0x0001026c ls=0x00020000), not in the verified "
                     "table") == 1);
+   CHECK(!sink_contains("same family"));
+   destroy_heap_and_resource(open_heap_mem, open_resource_mem);
+
+   /* 同族未核实的修订号（开发板版本的修订号加 1）：仍写"不在表内"，另接同族的
+    * 那一行；打开照样成功 */
+   pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_LOADED, &same_family);
+   prepare();
+   build_panvk_export_priv(true);
+   memset(open_heap_mem, 0, sizeof(open_heap_mem));
+   memset(open_resource_mem, 0, sizeof(open_resource_mem));
+   CHECK(open_heap_and_resource(
+            open_priv, sizeof(open_priv), &open_alloc_priv,
+            sizeof(open_alloc_priv), TEST_OPEN_HALLOCATION, TEST_OPEN_HKM, 1,
+            no_session(), open_heap_mem, open_resource_mem) == S_OK);
+   CHECK(sink_count("10.0.26100.9458 (ms=0x000a0000 ls=0x65f424f2), not in the "
+                    "verified table of the runtime private data format, same "
+                    "family as ARM64X 10.0.26100.9457 (only the revision "
+                    "differs)") == 1);
    destroy_heap_and_resource(open_heap_mem, open_resource_mem);
 
    /* 没有装载 D3D12Core.dll：写读不到的那一步 */

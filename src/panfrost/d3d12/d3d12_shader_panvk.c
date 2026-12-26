@@ -11,9 +11,9 @@
  * 与可选的外壳、域、几何、片元；模块文档 rk3588gpu-win/docs/d3d12/gfx-shaders/stage-compile/
  * 与 rk3588gpu-win/docs/d3d12/gfx-pipelines/graphics-pso/），另有从缓存读回的着色器取摘要的两项
  * 与取一对图形着色器接口的一项（着色器缓存判两段能否配对）。
- * 这些项在 d3d12_device.h 的
- * struct d3d12_device_backend 里，由 d3d12_device_panvk.c 填进
- * d3d12_device_backend_panvk。本文件做四件事：
+ * 建、拆布局两项在主表（d3d12_device_backend.h），其余各项在 shader 子表
+ * （d3d12_shader_backend.h 的 struct d3d12_shader_backend），由 d3d12_device_panvk.c
+ * 填进 d3d12_device_backend_panvk 与它的 shader 子表。本文件做四件事：
  *
  * - 把前端传来的不透明句柄（SPIR-V 码流、着色器对象）转成 PanVK 的类型，调用
  *   panvk_d3d12_internal_binding_layouts_create 等 PanVK 一侧的入口；
@@ -51,6 +51,10 @@
 #include "d3d12_nir_lower_tiled.h"
 #include "d3d12_root_signature.h"
 
+/* 反汇编快照（RK_D3D12_SHADER_ASM，OpenAdapter12 读一次）：两个编译入口按它给
+ * PanVK 的 capture_ir 参数。PanVK 一侧不读前端的状态，快照只在这里读。 */
+#include "d3d12_shader_comment.h"
+
 /* 流输出表（struct d3d12_so_plan 与 enum d3d12_so_target）：编译入口把前端算好的
  * 表换成 PanVK 一侧的表。规则头是纯函数头，不引 Vulkan 头。 */
 #include "d3d12_so_rules.h"
@@ -59,19 +63,11 @@
  * 不引 Vulkan 头。 */
 #include "d3d12_cache_rules.h"
 
-/* 读回着色器的摘要要读 struct panvk_shader 与 struct panvk_device 的布局：
- * panvk_shader.h 与 panvk_device.h 不定义 PAN_ARCH 就报错。这里取 10，理由与
- * meson.build 里 panvk_d3d12_shader.c 的说明相同：要读的字段（shader->vk、
- * variants、info、cs.local_size、bin_size、desc_info.used_set_mask）在 v10、
- * v12、v13 上偏移相同，本文件编在未定义 PAN_ARCH 的那份库里，因此在这一处给出
- * 与 shader 那份库相同的取值。 */
-#ifndef PAN_ARCH
-#define PAN_ARCH 10
-#endif
-
-#include "panvk_device.h"
-#include "panvk_shader.h"
-
+/* 读回着色器的摘要与两段的接口只经 panvk_d3d12.h 的
+ * panvk_d3d12_internal_shader_summary 取：本文件编在未定义 PAN_ARCH 的那份库里，
+ * 不包含 panvk_shader.h 与 panvk_device.h，也不读 PanVK 对象的字段。阶段号与
+ * varying 槽号（mesa_shader_stage、gl_varying_slot）取编译器的公共枚举头。 */
+#include "compiler/shader_enums.h"
 #include "util/format/u_format.h"
 
 #include <assert.h>
@@ -121,6 +117,17 @@ d3d12_panvk_layouts_get(struct d3d12_device *dev,
 static_assert(PANVK_D3D12_STATIC_SAMPLER_BINDINGS ==
                  D3D12_RSIG_MAX_STATIC_SAMPLERS,
               "static sampler set bindings equal the root signature limit");
+
+/* 第 0、1 套的描述符个数就是着色器可见堆的上限：PanVK 一侧建布局用
+ * PANVK_D3D12_MAX_SHADER_VISIBLE_*（panvk_d3d12.h），前端建描述符堆与回答能力
+ * 1082 用 D3D12_BIND_MAX_SHADER_VISIBLE_*（d3d12_bind_layout.h）。两侧不共用头文件，
+ * 相等在这里核对。 */
+static_assert(PANVK_D3D12_MAX_SHADER_VISIBLE_VIEWS ==
+                 D3D12_BIND_MAX_SHADER_VISIBLE_VIEWS,
+              "PanVK heap set view count equals the shader visible view limit");
+static_assert(PANVK_D3D12_MAX_SHADER_VISIBLE_SAMPLERS ==
+                 D3D12_BIND_MAX_SHADER_VISIBLE_SAMPLERS,
+              "PanVK sampler set count equals the shader visible sampler limit");
 
 /* 流输出表的目标枚举：前端的 enum d3d12_so_target 与 PanVK 一侧的
  * enum panvk_d3d12_xfb_target 逐项相等，转接按原值复制。两侧不共用头文件（前端
@@ -288,10 +295,12 @@ d3d12_panvk_shader_compile(struct d3d12_device *dev, const void *spirv,
 
    memset(&info, 0, sizeof(info));
    /* 阶段固定为计算：这一档只建计算着色器（模块文档 compute-pso/）。四套布局只读，
-    * 编译成功之后调用方即可释放 SPIR-V 码流。 */
+    * 编译成功之后调用方即可释放 SPIR-V 码流。要不要留反汇编按前端的快照给
+    * （着色器注释，模块文档 rk3588gpu-win/docs/d3d12/integration/capture-replay/）。 */
    result = panvk_d3d12_internal_shader_compile(
       dev->logical_device, VK_SHADER_STAGE_COMPUTE_BIT, spirv, spirv_size,
-      entry_point, &layouts, push_constant_size, &shader, &info);
+      entry_point, &layouts, push_constant_size,
+      d3d12_shader_comment_asm_capture_enabled(), &shader, &info);
    if (result != VK_SUCCESS)
       return d3d12_panvk_compile_hr(result);
 
@@ -317,6 +326,47 @@ d3d12_panvk_shader_destroy(struct d3d12_device *dev, void *shader)
 
    panvk_d3d12_internal_shader_destroy(dev->logical_device,
                                        (struct panvk_shader *)shader);
+}
+
+/* ---- 着色器序列化两项 ------------------------------------------------------
+ *
+ * 着色器缓存与管线库（模块文档 rk3588gpu-win/docs/d3d12/cache/shader-cache/ 与
+ * rk3588gpu-win/docs/d3d12/cache/pipeline-library/）存与取的字节：把前端的不透明
+ * 着色器指针换成 PanVK 的类型，转给 panvk_d3d12.h 着色器缓存一节的两个入口，
+ * VkResult 经 d3d12_panvk_hr 折算。PanVK 一侧失败时不打印，原因由前端的调用方按
+ * 自己的对象与字段写（只有设备检查这一类由本文件写）。
+ */
+
+HRESULT
+d3d12_panvk_shader_serialize(struct d3d12_device *dev, void *shader,
+                             struct blob *out)
+{
+   if (!D3D12_PANVK_HAS_DEVICE(dev))
+      return E_FAIL;
+
+   return d3d12_panvk_hr(panvk_d3d12_shader_serialize(
+      dev->logical_device, (struct panvk_shader *)shader, out));
+}
+
+HRESULT
+d3d12_panvk_shader_deserialize(struct d3d12_device *dev, const void *data,
+                               size_t size, void **out_shader)
+{
+   struct panvk_shader *shader = NULL;
+   VkResult result;
+
+   if (out_shader != NULL)
+      *out_shader = NULL;
+   if (!D3D12_PANVK_HAS_DEVICE(dev))
+      return E_FAIL;
+
+   /* out_shader 为空时照样交空给 PanVK，由它按参数不合法拒绝，不建出没人收的
+    * 对象。 */
+   result = panvk_d3d12_shader_deserialize(dev->logical_device, data, size,
+                                           out_shader != NULL ? &shader : NULL);
+   if (out_shader != NULL && result == VK_SUCCESS)
+      *out_shader = shader;
+   return d3d12_panvk_hr(result);
 }
 
 /* ---- 图形着色器两项 --------------------------------------------------------
@@ -602,7 +652,8 @@ d3d12_panvk_gfx_shader_compile(struct d3d12_device *dev,
       spec_info = &vinst_spec;
    }
 
-   /* 视图掩码与特化信息由视图实例化那一侧交：没有视图实例化时取 0 与空。 */
+   /* 视图掩码与特化信息由视图实例化那一侧交：没有视图实例化时取 0 与空。要不要
+    * 留反汇编按前端的快照给，与计算一项相同。 */
    result = panvk_d3d12_internal_gfx_shader_compile(
       dev->logical_device, vertex_spirv, vertex_spirv_size, vertex_entry_point,
       task_spirv, task_spirv_size, task_entry_point, mesh_spirv,
@@ -611,8 +662,9 @@ d3d12_panvk_gfx_shader_compile(struct d3d12_device *dev,
       geometry_spirv, geometry_spirv_size, geometry_entry_point, fragment_spirv,
       fragment_spirv_size, fragment_entry_point, &layouts, push_constant_size,
       &state, xfb, view_mask, primitive_inputs, primitive_input_count, spec_info,
-      &vertex_shader, &task_shader, &mesh_shader, &hull_shader, &domain_shader,
-      &geometry_shader, &fragment_shader, &info);
+      d3d12_shader_comment_asm_capture_enabled(), &vertex_shader, &task_shader,
+      &mesh_shader, &hull_shader, &domain_shader, &geometry_shader,
+      &fragment_shader, &info);
    if (result != VK_SUCCESS)
       return d3d12_panvk_compile_hr(result);
 
@@ -679,25 +731,26 @@ d3d12_panvk_gfx_shader_destroy(struct d3d12_device *dev, void *vertex_shader,
  * 写了进去：变体的 bin_size 与 info（pan_shader_info），计算变体的 cs.local_size，
  * 读回时逐项写回（panvk_vX_shader.c 的 panvk_deserialize_shader_variant）。因此
  * 下面两项按编译入口（d3d12_panvk_shader_compile 与
- * d3d12_panvk_gfx_shader_compile）的同一读法取同一份摘要，不另存副本。
+ * d3d12_panvk_gfx_shader_compile）的同一读法取同一份摘要，不另存副本。字段一律经
+ * panvk_d3d12_internal_shader_summary（panvk_d3d12.h）取：它在 PanVK 一侧按编译入口
+ * 的同一读法（硬件变体、计算阶段的唯一变体、顶点段的软件变体）复制。
  *
  * 图形一项的 vertex_stores_and_atomics 不在着色器里：编译入口取的是编译所用设备
  * 的启用特性。读回时 PanVK 已按编译环境核对过每一项启用特性（
  * panvk_deserialize_shader 的 panvk_shader_compile_env_first_diff），与这台设备
  * 不同即返回 VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT，因此命中时读设备当前的取值
- * 与编译那一刻相同。
+ * （panvk_d3d12_internal_vertex_stores_and_atomics）与编译那一刻相同。
  */
 
 HRESULT
 d3d12_panvk_shader_cache_info(struct d3d12_device *dev, void *shader,
                               struct d3d12_device_shader_info *out_info)
 {
-   struct panvk_shader *compute = shader;
-   const struct panvk_shader_variant *variant;
+   struct panvk_d3d12_shader_summary summary;
 
    if (!D3D12_PANVK_HAS_DEVICE(dev))
       return E_FAIL;
-   if (compute == NULL || out_info == NULL) {
+   if (shader == NULL || out_info == NULL) {
       D3D12_LOG_ONCE("cached shader summary arguments",
                      "%s: cannot read the cached shader summary: shader is %p, "
                      "out_info is %p, both are required, return E_FAIL "
@@ -705,22 +758,22 @@ d3d12_panvk_shader_cache_info(struct d3d12_device *dev, void *shader,
                      __func__, shader, (void *)out_info);
       return E_FAIL;
    }
-   if (compute->vk.stage != MESA_SHADER_COMPUTE) {
+   panvk_d3d12_internal_shader_summary(shader, &summary);
+   if (summary.stage != MESA_SHADER_COMPUTE) {
       D3D12_LOG_ONCE("cached shader summary stage",
                      "%s: cannot read the cached shader summary: the object "
                      "%p has stage %u, a compute shader is required, return E_FAIL "
                      "(0x80004005)",
-                     __func__, shader, (unsigned)compute->vk.stage);
+                     __func__, shader, (unsigned)summary.stage);
       return E_FAIL;
    }
 
-   variant = panvk_shader_only_variant(compute);
    *out_info = (struct d3d12_device_shader_info){
-      .binary_size = variant->bin_size,
-      .workgroup_x = variant->cs.local_size.x,
-      .workgroup_y = variant->cs.local_size.y,
-      .workgroup_z = variant->cs.local_size.z,
-      .shared_size = variant->info.wls_size,
+      .binary_size = summary.binary_size,
+      .workgroup_x = summary.workgroup_x,
+      .workgroup_y = summary.workgroup_y,
+      .workgroup_z = summary.workgroup_z,
+      .shared_size = summary.shared_size,
    };
    return S_OK;
 }
@@ -732,20 +785,23 @@ d3d12_panvk_gfx_shader_cache_info(
    void *geometry_shader, void *fragment_shader,
    struct d3d12_device_gfx_shader_info *out_info)
 {
-   struct panvk_shader *vertex = vertex_shader;
-   struct panvk_shader *task = task_shader;
-   struct panvk_shader *mesh = mesh_shader;
-   struct panvk_shader *hull = hull_shader;
-   struct panvk_shader *domain = domain_shader;
-   struct panvk_shader *geometry = geometry_shader;
-   struct panvk_shader *fragment = fragment_shader;
-   const struct panvk_shader_variant *vertex_variant = NULL;
-   const struct panvk_shader_variant *fragment_variant = NULL;
+   void *vertex = vertex_shader;
+   void *task = task_shader;
+   void *mesh = mesh_shader;
+   void *hull = hull_shader;
+   void *domain = domain_shader;
+   void *geometry = geometry_shader;
+   void *fragment = fragment_shader;
+   /* 顶点段与片元段的摘要（硬件变体的各项与顶点段的软件变体）；没有那一段时整份
+    * 为 0，下面的取值按编译入口的写法全为 0 与假。 */
+   struct panvk_d3d12_shader_summary vertex_summary;
+   struct panvk_d3d12_shader_summary fragment_summary;
+   struct panvk_d3d12_shader_summary summary;
    /* 读回入口按七个对象的位置写原因（第几个对象、期望与实际的阶段）。阶段次序
     * 与 backend 表的同名项一致：顶点、任务、网格、外壳、域、几何、片元。 */
    struct {
       const char *name;
-      struct panvk_shader *shader;
+      void *shader;
       mesa_shader_stage stage;
    } objects[] = {
       { "vertex", NULL, MESA_SHADER_VERTEX },
@@ -803,36 +859,31 @@ d3d12_panvk_gfx_shader_cache_info(
    objects[5].shader = geometry;
    objects[6].shader = fragment;
    for (i = 0; i < sizeof(objects) / sizeof(objects[0]); i++) {
-      if (objects[i].shader != NULL &&
-          objects[i].shader->vk.stage != objects[i].stage) {
+      if (objects[i].shader == NULL)
+         continue;
+      panvk_d3d12_internal_shader_summary(objects[i].shader, &summary);
+      if (summary.stage != (uint32_t)objects[i].stage) {
          D3D12_LOG_ONCE("cached graphics summary stage",
                         "%s: cannot read the cached graphics summary: object %u "
                         "(%s) is %p and has stage %u, stage %u is required, "
                         "return E_FAIL (0x80004005)",
-                        __func__, i, objects[i].name,
-                        (void *)objects[i].shader,
-                        (unsigned)objects[i].shader->vk.stage,
-                        (unsigned)objects[i].stage);
+                        __func__, i, objects[i].name, objects[i].shader,
+                        (unsigned)summary.stage, (unsigned)objects[i].stage);
          return E_FAIL;
       }
    }
 
    /* 顶点段取实际绘制的硬件变体（variants[0]），软件变体一位看
-    * variants[PANVK_VS_VARIANT_SW] 的二进制，与编译入口同一读法。网格管线没有
-    * 顶点段，顶点几项按编译入口的写法全为 0。 */
-   if (vertex != NULL)
-      vertex_variant = panvk_shader_hw_variant(vertex);
-   if (fragment != NULL)
-      fragment_variant = panvk_shader_hw_variant(fragment);
+    * variants[PANVK_VS_VARIANT_SW] 的二进制，与编译入口同一读法（都在摘要里）。
+    * 网格管线没有顶点段，摘要整份为 0，顶点几项按编译入口的写法全为 0 与假。 */
+   panvk_d3d12_internal_shader_summary(vertex, &vertex_summary);
+   panvk_d3d12_internal_shader_summary(fragment, &fragment_summary);
 
    *out_info = (struct d3d12_device_gfx_shader_info){
-      .vertex_binary_size = vertex_variant != NULL ? vertex_variant->bin_size : 0,
-      .fragment_binary_size =
-         fragment_variant != NULL ? fragment_variant->bin_size : 0,
-      .vertex_shared_size =
-         vertex_variant != NULL ? vertex_variant->info.wls_size : 0,
-      .fragment_shared_size =
-         fragment_variant != NULL ? fragment_variant->info.wls_size : 0,
+      .vertex_binary_size = vertex_summary.binary_size,
+      .fragment_binary_size = fragment_summary.binary_size,
+      .vertex_shared_size = vertex_summary.shared_size,
+      .fragment_shared_size = fragment_summary.shared_size,
       .has_fragment = fragment != NULL,
       /* 顶点管线读写描述符集与推送常量覆盖全部图形阶段；网格管线另含任务与网格
        * 两位（0xdf）。 */
@@ -841,30 +892,22 @@ d3d12_panvk_gfx_shader_cache_info(
                          VK_SHADER_STAGE_TASK_BIT_EXT |
                          VK_SHADER_STAGE_MESH_BIT_EXT)
                       : VK_SHADER_STAGE_ALL_GRAPHICS,
-      .vertex_writes_point_size =
-         vertex_variant != NULL && vertex_variant->info.vs.writes_point_size,
-      .vertex_writes_memory =
-         vertex_variant != NULL && vertex_variant->info.writes_global,
+      .vertex_writes_point_size = vertex_summary.vertex_writes_point_size,
+      .vertex_writes_memory = vertex_summary.writes_global,
       .vertex_software_variant =
-         vertex != NULL && vertex->variants[PANVK_VS_VARIANT_SW].bin_size != 0,
+         vertex_summary.vertex_software_binary_size != 0,
       .vertex_stores_and_atomics =
-         dev->logical_device->vk.enabled_features.vertexPipelineStoresAndAtomics,
-      .fragment_writes_depth =
-         fragment_variant != NULL && fragment_variant->info.fs.writes_depth,
-      .fragment_writes_stencil =
-         fragment_variant != NULL && fragment_variant->info.fs.writes_stencil,
-      .fragment_writes_coverage =
-         fragment_variant != NULL && fragment_variant->info.fs.writes_coverage,
-      .fragment_sample_shading =
-         fragment_variant != NULL && fragment_variant->info.fs.sample_shading,
+         panvk_d3d12_internal_vertex_stores_and_atomics(dev->logical_device),
+      .fragment_writes_depth = fragment_summary.fragment_writes_depth,
+      .fragment_writes_stencil = fragment_summary.fragment_writes_stencil,
+      .fragment_writes_coverage = fragment_summary.fragment_writes_coverage,
+      .fragment_sample_shading = fragment_summary.fragment_sample_shading,
       .fragment_early_fragment_tests =
-         fragment_variant != NULL &&
-         fragment_variant->info.fs.early_fragment_tests,
+         fragment_summary.fragment_early_fragment_tests,
       /* 缓存命中时不重编，也没有管线状态：这一位只驱动建管线状态时的一行原因，
        * 读回时按假（没有去掉）写。 */
       .fragment_early_fragment_tests_dropped = false,
-      .fragment_writes_memory =
-         fragment_variant != NULL && fragment_variant->info.writes_global,
+      .fragment_writes_memory = fragment_summary.writes_global,
    };
    return S_OK;
 }
@@ -877,11 +920,14 @@ d3d12_panvk_gfx_shader_cache_info(
  * info.varyings.input 与 info.varyings.noperspective。三样都由后端编译时收集
  * （pan_nir_collect_varyings），序列化时随 pan_shader_info 整份写出、读回时整份
  * 读回（panvk_vX_shader.c 的 panvk_deserialize_shader_variant），所以刚编出的
- * 对象与读回的对象取法相同。
+ * 对象与读回的对象取法相同。三样经 panvk_d3d12_internal_shader_summary 整表复制
+ * 到摘要（struct panvk_d3d12_shader_summary 的 varyings_output、varyings_input 与
+ * varyings_noperspective），这里只扫摘要。
  *
  * 表里每一项是一个槽：location 是 gl_varying_slot，format 是 pipe 格式，
  * PIPE_FORMAT_NONE 的项没有用到。编译入口先把 pan_shader_info 整份清零
- * （pan_compiler.c），因此按 PAN_MAX_VARYINGS 整表扫，不按 output_count：第 9 代
+ * （pan_compiler.c），因此按 PAN_MAX_VARYINGS（摘要里的
+ * PANVK_D3D12_SHADER_SUMMARY_VARYINGS）整表扫，不按 output_count：第 9 代
  * 起 output_count 改记一般 varying 的个数，表的下标另有含义。只取
  * VARYING_SLOT_VAR0 起的 32 个一般槽；位置、点大小与视口号一类专用槽由硬件或
  * 驱动按固定格式处理，两段的程序不决定它们的位宽。
@@ -895,13 +941,14 @@ d3d12_panvk_gfx_shader_cache_info(
  * 格式都等于写出的位宽；改动顶点段的 16 位输出时须保持这一点。 */
 
 static void
-d3d12_panvk_collect_general_varyings(const struct pan_shader_varying *varyings,
-                                     uint32_t *out_mask, uint8_t *out_bits)
+d3d12_panvk_collect_general_varyings(
+   const struct panvk_d3d12_shader_varying *varyings, uint32_t *out_mask,
+   uint8_t *out_bits)
 {
    unsigned i;
 
-   for (i = 0; i < PAN_MAX_VARYINGS; i++) {
-      const struct pan_shader_varying *v = &varyings[i];
+   for (i = 0; i < PANVK_D3D12_SHADER_SUMMARY_VARYINGS; i++) {
+      const struct panvk_d3d12_shader_varying *v = &varyings[i];
       unsigned slot;
 
       if (v->format == PIPE_FORMAT_NONE || v->location < VARYING_SLOT_VAR0 ||
@@ -910,7 +957,7 @@ d3d12_panvk_collect_general_varyings(const struct pan_shader_varying *varyings,
       slot = v->location - VARYING_SLOT_VAR0;
       *out_mask |= 1u << slot;
       out_bits[slot] = (uint8_t)util_format_get_component_bits(
-         v->format, UTIL_FORMAT_COLORSPACE_RGB, 0);
+         (enum pipe_format)v->format, UTIL_FORMAT_COLORSPACE_RGB, 0);
    }
 }
 
@@ -919,14 +966,12 @@ d3d12_panvk_gfx_shader_pair_interface(
    struct d3d12_device *dev, void *vertex_shader, void *fragment_shader,
    struct d3d12_cache_stage_interface *out)
 {
-   struct panvk_shader *vertex = vertex_shader;
-   struct panvk_shader *fragment = fragment_shader;
-   const struct panvk_shader_variant *vertex_variant;
-   const struct panvk_shader_variant *fragment_variant;
+   struct panvk_d3d12_shader_summary vertex;
+   struct panvk_d3d12_shader_summary fragment;
 
    if (!D3D12_PANVK_HAS_DEVICE(dev))
       return E_FAIL;
-   if (vertex == NULL || out == NULL) {
+   if (vertex_shader == NULL || out == NULL) {
       D3D12_LOG_ONCE("graphics pair interface arguments",
                      "%s: cannot read the interface of the graphics shader "
                      "pair: vertex shader is %p, out is %p, both are required, "
@@ -934,30 +979,30 @@ d3d12_panvk_gfx_shader_pair_interface(
                      __func__, vertex_shader, (void *)out);
       return E_FAIL;
    }
-   if (vertex->vk.stage != MESA_SHADER_VERTEX ||
-       (fragment != NULL && fragment->vk.stage != MESA_SHADER_FRAGMENT)) {
+   /* 没有片元段时它的摘要整份为 0，下面只按指针判有无。 */
+   panvk_d3d12_internal_shader_summary(vertex_shader, &vertex);
+   panvk_d3d12_internal_shader_summary(fragment_shader, &fragment);
+   if (vertex.stage != MESA_SHADER_VERTEX ||
+       (fragment_shader != NULL && fragment.stage != MESA_SHADER_FRAGMENT)) {
       D3D12_LOG_ONCE("graphics pair interface stage",
                      "%s: cannot read the interface of the graphics shader "
                      "pair: the objects %p/%p have stages %u/%u, a vertex and a "
                      "fragment shader are required, return E_FAIL (0x80004005)",
                      __func__, vertex_shader, fragment_shader,
-                     (unsigned)vertex->vk.stage,
-                     fragment != NULL ? (unsigned)fragment->vk.stage : 0u);
+                     (unsigned)vertex.stage,
+                     fragment_shader != NULL ? (unsigned)fragment.stage : 0u);
       return E_FAIL;
    }
 
    memset(out, 0, sizeof(*out));
-   vertex_variant = panvk_shader_hw_variant(vertex);
-   d3d12_panvk_collect_general_varyings(vertex_variant->info.varyings.output,
+   d3d12_panvk_collect_general_varyings(vertex.varyings_output,
                                         &out->vertex_written,
                                         out->vertex_bits);
-   if (fragment != NULL) {
-      fragment_variant = panvk_shader_hw_variant(fragment);
+   if (fragment_shader != NULL) {
       out->has_pixel = true;
-      d3d12_panvk_collect_general_varyings(
-         fragment_variant->info.varyings.input, &out->pixel_read,
-         out->pixel_bits);
-      out->pixel_noperspective = fragment_variant->info.varyings.noperspective;
+      d3d12_panvk_collect_general_varyings(fragment.varyings_input,
+                                           &out->pixel_read, out->pixel_bits);
+      out->pixel_noperspective = fragment.varyings_noperspective;
    }
    return S_OK;
 }

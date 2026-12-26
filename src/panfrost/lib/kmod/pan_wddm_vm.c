@@ -14,65 +14,20 @@
 
 #ifdef PAN_WDDM
 
-#ifdef _WIN32
-/* 顶层 meson.build 已在命令行定义 WIN32_LEAN_AND_MEAN；加守卫以免宏重定义告警 */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <process.h>       /* _getpid：预算采样行的进程号 */
-#include <winternl.h>      /* NTSTATUS（d3dkmthk.h 用它但自己不定义） */
-#include <d3dkmthk.h>
-#else
-/* Linux 来宾档：类型由 ABI 头提供，不包含 Windows SDK 头 */
-#include "pan_wddm_abi_dev.h"
-#include "pan_wddm_abi_alloc.h"
-#include "pan_wddm_abi_sync.h"
-#include <unistd.h>        /* getpid：预算采样行的进程号 */
-#endif
-
 #include <assert.h>
-#include <errno.h>      /* 让出阈值环境变量解析的 ERANGE；errno 返回码 */
 #include <inttypes.h>
-#include <stdio.h>      /* snprintf：拼导入成功那一行的前缀 */
-#include <stdlib.h>     /* strtoull：解析让出阈值环境变量 */
+#include <stdlib.h>     /* calloc/free：进程级 VA 共享记账 */
 #include <string.h>
 
-#include "rk3588gpu_wddm.h"   /* Escape 信封/码表、RKG_ALLOC_PRIV2、RKG_PROT_*、QAI 头 */
-#include "rk3588gpu_uapi.h"   /* rkgpu_panthor_dev_query 与 DEV_QUERY 四类结构 */
-/* 两个 Windows 前端共用的共享描述块（只读包含）VK 导入档按它判"布局由描述块
- * 承担"，有合格描述块时头部字段一个都不核 */
-#include "pan_wddm_shared_desc.h"
-/* 可共享分配的运行时私有数据（导出时写 D3D12 认得的一份，按全局句柄打开时
- * 从中取键控互斥） */
-#include "pan_wddm_rt_priv.h"
-#include "pan_wddm_keyed_mutex_status.h"
-#include "pan_wddm_rt_version.h"
+#include "c11/threads.h"    /* mtx_plain：VA 共享记账锁与 VM 时间线锁 */
 
-#include "util/macros.h"
-#include "util/os_misc.h"   /* os_get_option：让出阈值的环境变量 */
-#include "util/os_time.h"   /* OS_TIMEOUT_INFINITE */
-#include "c11/threads.h"    /* 已让出的 BO 被批次引用的线程本地记录 */
-
-#include "pan_kmod.h"
-#include "pan_kmod_backend.h"
-#include "pan_wddm_kmod.h"
-#include "pan_wddm_fence.h"   /* VM 时间线的 monitored fence 原语 */
-/* 设备结构 pan_wddm_kmod_dev 与 to_wddm_dev 在私有头里，与
- * pan_wddm_kmod_submit.c（组/提交/tiler heap）共用；本文件的 bo/vm 结构
- * 与 to_wddm_bo/to_wddm_vm 只有本文件用，定义在下面 */
+/* 平台类型、共享契约头、pan_kmod.h、pan_wddm_kmod.h 与驻留管理头都经私有头取 */
 #include "pan_wddm_kmod_priv.h"
-/* 置错误态的那一次补读设备状态的日志拼行（纯函数） */
-#include "pan_wddm_devstate_log.h"
-/* 传输表（struct pan_wddm_xport）与 KMT 传输实例声明 */
+#include "pan_kmod_backend.h"   /* pan_kmod_vm_init、pan_kmod_dev_alloc/free */
+#include "pan_wddm_fence.h"   /* VM 时间线的 monitored fence 原语 */
+/* 传输表：PAN_WDDM_NT_ENTRY_ABSENT（传输没有预留入口） */
 #include "pan_wddm_xport.h"
-#include "pan_wddm_kmod_video.h"   /* pan_wddm_kmod_video_dev_destroyed */
 #include "pan_wddm_kmod_video_paging.h"   /* pan_wddm_kmod_video_forget_paging_fence */
-/* 分配日志（ETW）的登记记录与事件——每个 BO 一条记录。
- * Linux 来宾没有 ETW（也无法链接 advapi32），包含与调用都在 Windows 档。 */
-#ifdef _WIN32
-#include "pan_wddm_umdetw.h"
-#endif
 
 /* 整窗的选址范围 [PAN_WDDM_VA_WINDOW_BASE, PAN_WDDM_VA_WINDOW_LIMIT) 至少要放得下
  * 一个窗，且上界不超过 512 GiB（见 PAN_WDDM_VA_WINDOW_LIMIT 的说明） */
@@ -205,28 +160,12 @@ pan_wddm_kmod_dev_has_gpu_va_reserve(const struct pan_kmod_dev *dev)
 enum pan_wddm_kmod_xport_kind
 pan_wddm_kmod_dev_xport_kind(const struct pan_kmod_dev *dev)
 {
-   const struct pan_wddm_xport *xport;
-
    if (!dev || dev->ops != &pan_wddm_kmod_ops)
       return PAN_WDDM_KMOD_XPORT_NONE;
 
-   xport = to_wddm_dev(dev)->xport;
-
-   /* 各档只编自己的传输实例：Windows 档没有 dxcore 传输，Linux 来宾档没有
-    * KMT 与两个回调传输，引用不存在的实例会留下未定义符号。 */
-#ifdef _WIN32
-   if (xport == &pan_wddm_xport_kmt)
-      return PAN_WDDM_KMOD_XPORT_KMT;
-   if (xport == &pan_wddm_xport_d3dddi)
-      return PAN_WDDM_KMOD_XPORT_D3DDDI;
-   if (xport == &pan_wddm_xport_d3d12)
-      return PAN_WDDM_KMOD_XPORT_D3D12;
-#else
-   if (xport == &pan_wddm_xport_dxcore)
-      return PAN_WDDM_KMOD_XPORT_DXCORE;
-#endif
-
-   return PAN_WDDM_KMOD_XPORT_OTHER;
+   const uint32_t kind = to_wddm_dev(dev)->xport->kind;
+   return kind != PAN_WDDM_KMOD_XPORT_NONE ? (enum pan_wddm_kmod_xport_kind)kind
+                                           : PAN_WDDM_KMOD_XPORT_OTHER;
 }
 
 /* 只有 GPU 地址的平铺资源（身份分配）预留一段、建一块不建 CPU
@@ -1511,6 +1450,128 @@ pan_wddm_vm_add_va_window(struct pan_kmod_vm *vm, uint64_t *out_start,
                                            out_size);
    simple_mtx_unlock(&share->lock);
    simple_mtx_unlock(&va_shares_lock);
+   return ret;
+}
+
+/* 按给定起点为 VM 预留一个数据窗（pan_wddm_vm_add_va_window_at 的主体）：前提
+ * 与 wddm_va_share_take_data_window 相同，窗由调用方指定而不是探测。调用方持
+ * va_shares_lock 与 share->lock。返回 pan_kmod_vm_add_va_window_at 的口径。 */
+static int
+wddm_va_share_take_data_window_at(struct pan_wddm_kmod_dev *wdev,
+                                  struct pan_wddm_kmod_vm *wvm,
+                                  struct pan_wddm_va_share *share, uint64_t ws)
+{
+   uint64_t got = 0;
+   NTSTATUS nt;
+   int idx;
+
+   if (wvm->resv.n_data_windows >= PAN_WDDM_VA_DATA_WINDOW_MAX)
+      return PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED;
+
+   /* 本池已持有这一窗（别的 VM 的首窗或数据窗，或池里留着给下一台设备复用的
+    * 首窗）：不能再交给这个 VM */
+   if (wddm_va_share_holds(share, ws))
+      return PAN_KMOD_VM_ADD_WINDOW_BUSY;
+
+   /* 表满时不向 VidMm 发起预留（与 wddm_va_share_take_data_window 相同） */
+   idx = wddm_va_share_empty_slot(share);
+   const bool append = idx < 0;
+
+   if (append) {
+      if (share->n_windows == PAN_WDDM_VA_WINDOW_MAX)
+         return PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED;
+      idx = (int)share->n_windows;
+   }
+
+   /* 回码的折算照 wddm_va_share_probe_window：区间不空闲（别的池或别的驱动占
+    * 着）是 BUSY；运行时没有预留回调是 UNSUPPORTED；设备已移除与其余失败是
+    * FAILED；成功却落在别处时放掉，按 BUSY。 */
+   nt = wddm_reserve_va(wdev, ws, PAN_WDDM_VA_WINDOW_SIZE, &got);
+   if (nt == PAN_WDDM_NT_ENTRY_ABSENT)
+      return PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
+   if (!pan_wddm_nt_ok(nt)) {
+      if (pan_wddm_kmod_nt_on_removed(wdev, nt))
+         return PAN_KMOD_VM_ADD_WINDOW_FAILED;
+      return nt == PAN_WDDM_NT_RANGE_BUSY ? PAN_KMOD_VM_ADD_WINDOW_BUSY
+                                          : PAN_KMOD_VM_ADD_WINDOW_FAILED;
+   }
+   if (got != ws) {
+      if (got)
+         pan_wddm_free_va(wdev, got, PAN_WDDM_VA_WINDOW_SIZE);
+      return PAN_KMOD_VM_ADD_WINDOW_BUSY;
+   }
+
+   share->window_start[idx] = ws;
+   share->window_owner[idx] = 1;
+   if (append)
+      share->n_windows++;
+   if (p_atomic_read(&share->state) == PAN_WDDM_VM_RESV_NONE)
+      p_atomic_set(&share->state, PAN_WDDM_VM_RESV_UNPROVEN);
+
+   const uint32_t n = wvm->resv.n_data_windows;
+
+   wvm->resv.data_windows[n] = ws;
+   p_atomic_set(&wvm->resv.n_data_windows, n + 1);
+
+   mesa_logi("pan_wddm_kmod: reserved GPU VA data window #%u [0x%" PRIX64
+             ", 0x%" PRIX64 ") at the requested address for VM (replay at a "
+             "given GPU address); its first-window heap stays [0x%" PRIX64
+             ", 0x%" PRIX64 ")",
+             n + 1, ws, (uint64_t)(ws + PAN_WDDM_VA_WINDOW_SIZE),
+             wvm->resv.start, (uint64_t)(wvm->resv.start + wvm->resv.size));
+   return 0;
+}
+
+/* rk3588gpu-win：按给定起点为同一个 VM 预留一个 4 GiB 数据窗（D3D12 按 GPU 地址
+ * 回放：抓帧进程里的应用堆落在某个数据窗里，回放进程要在同一地址上重建）。前提
+ * 检查与 pan_wddm_vm_add_va_window 相同；window_start 必须 4 GiB 对齐、整窗落在
+ * [PAN_WDDM_VA_WINDOW_BASE, PAN_WDDM_VA_WINDOW_LIMIT) 里，否则回 FAILED。销毁路径
+ * 按 data_windows 放窗，不用另改。 */
+int
+pan_wddm_vm_add_va_window_at(struct pan_kmod_vm *vm, uint64_t window_start,
+                             uint64_t *out_size)
+{
+   struct pan_wddm_kmod_vm *wvm;
+   struct pan_wddm_kmod_dev *wdev;
+   struct pan_wddm_va_share *share;
+   uint64_t key;
+   int ret;
+
+   if (!vm || !out_size || vm->dev->ops != &pan_wddm_kmod_ops)
+      return PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
+
+   *out_size = 0;
+   wvm = to_wddm_vm(vm);
+   wdev = to_wddm_dev(vm->dev);
+   share = wvm->resv.share;
+
+   if (!wdev->xport->reserve_gpu_virtual_address || !share ||
+       wvm->resv.window == 0 || wvm->resv.size != PAN_WDDM_VA_WINDOW_HEAP)
+      return PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
+
+   if ((window_start & (PAN_WDDM_VA_WINDOW_SIZE - 1)) != 0 ||
+       window_start < PAN_WDDM_VA_WINDOW_BASE ||
+       window_start > PAN_WDDM_VA_WINDOW_LIMIT - PAN_WDDM_VA_WINDOW_SIZE)
+      return PAN_KMOD_VM_ADD_WINDOW_FAILED;
+
+   if (wvm->resv.n_data_windows >= PAN_WDDM_VA_DATA_WINDOW_MAX)
+      return PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED;
+
+   key = pan_wddm_va_share_key(wdev);
+
+   /* 锁次序与 pan_wddm_vm_add_va_window 相同 */
+   simple_mtx_lock(&va_shares_lock);
+   simple_mtx_lock(&share->lock);
+   if (share->unlinked || wddm_va_fallback_listed(key) ||
+       p_atomic_read(&share->state) == PAN_WDDM_VM_RESV_NONE)
+      ret = PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
+   else
+      ret = wddm_va_share_take_data_window_at(wdev, wvm, share, window_start);
+   simple_mtx_unlock(&share->lock);
+   simple_mtx_unlock(&va_shares_lock);
+
+   if (ret == 0)
+      *out_size = PAN_WDDM_VA_WINDOW_SIZE;
    return ret;
 }
 

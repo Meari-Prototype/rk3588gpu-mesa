@@ -10,11 +10,15 @@
  * 直通几何着色器的生成移植自 Asahi 的 src/asahi/vulkan/hk_nir_passthrough_gs.c
  * （MIT）。与原文的差别：输入写成描述结构，不读调用方的着色器对象；16 位槽按原位宽
  * 搬；源阶段不写位置时补 NaN 位置（见 pan_nir_passthrough_gs 的注释）。
+ *
+ * 多边形模式的三个算式（pan_nir_pm_*）原在 PanVK 的 panvk_polygon_mode_gs.c，gallium 的
+ * pan_polygon_mode_gs.c 照抄过一份；收到这里两边共用，指令的生成次序照 PanVK 原样。
  */
 // 文档：UMC-CC-COMP、D11-TESS-TGSO、D3D-GSSO-ADJ、VK-GTS-GEOM
 
 #include "pan_nir_poly.h"
 
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -443,4 +447,162 @@ pan_nir_passthrough_gs(nir_builder *b,
 
       nir_emit_vertex(b, 0);
    }
+}
+
+/* 屏幕上有向面积的符号：小于 0 是屏幕上的逆时针（帧缓冲坐标 y 向下），大于 0 是
+ * 顺时针。
+ *
+ * 不除 w，直接用裁剪坐标算：顶点可以在近平面后面（w 为 0 或负），除了会出
+ * NaN。屏幕坐标 = 缩放 × 裁剪坐标 / w + 偏移，代数展开后
+ *   sign(屏幕有向面积) = sign(D) · sign(w1)·sign(w2) · sign(sx·sy)
+ * 其中 D = (x1·w0 − x0·w1)·(y2·w0 − y0·w2) − (y1·w0 − y0·w1)·(x2·w0 − x0·w2)。
+ * w0 只以 w0² 出现、恒为正，不进符号。三个 w 都为正（整个在眼前）时这条
+ * 与硬件按变换后坐标算的朝向一致；w 有正有负的三角形（跨近平面）按未裁剪
+ * 投影的绕向算，与剔除用的是同一个值，至少自洽。
+ */
+nir_def *
+pan_nir_pm_screen_area_sign(struct nir_builder *b, nir_def *const pos[3],
+                            nir_def *scale_x, nir_def *scale_y)
+{
+   nir_def *x[3], *y[3], *w[3];
+
+   for (unsigned i = 0; i < 3; i++) {
+      x[i] = nir_channel(b, pos[i], 0);
+      y[i] = nir_channel(b, pos[i], 1);
+      w[i] = nir_channel(b, pos[i], 3);
+   }
+
+   nir_def *dx01 = nir_fsub(b, nir_fmul(b, x[1], w[0]), nir_fmul(b, x[0], w[1]));
+   nir_def *dy02 = nir_fsub(b, nir_fmul(b, y[2], w[0]), nir_fmul(b, y[0], w[2]));
+   nir_def *dy01 = nir_fsub(b, nir_fmul(b, y[1], w[0]), nir_fmul(b, y[0], w[1]));
+   nir_def *dx02 = nir_fsub(b, nir_fmul(b, x[2], w[0]), nir_fmul(b, x[0], w[2]));
+
+   nir_def *d = nir_fsub(b, nir_fmul(b, dx01, dy02), nir_fmul(b, dy01, dx02));
+
+   nir_def *w_sign = nir_fmul(b, nir_fsign(b, w[1]), nir_fsign(b, w[2]));
+
+   nir_def *vp_sign =
+      nir_fmul(b, nir_fsign(b, scale_x), nir_fsign(b, scale_y));
+
+   return nir_fmul(b, d, nir_fmul(b, w_sign, vp_sign));
+}
+
+/* 有限值原样返回，无穷与 NaN 换成 0。顶点在 w = 0 上或三角形退化时，斜率与窗口
+ * 深度算出来不是有限值，这类图元的斜率项与指数按 0 处理。 */
+static nir_def *
+finite_or_zero(struct nir_builder *b, nir_def *v)
+{
+   return nir_bcsel(b, nir_flt(b, nir_fabs(b, v), nir_imm_float(b, FLT_MAX)), v,
+                    nir_imm_float(b, 0.0f));
+}
+
+/* 原三角形的深度偏移，单位是窗口深度：
+ *
+ *    o = m × slope + r × constant，clamp 大于 0 时不超过它、小于 0 时不低于它
+ *
+ * m 取窗口深度对窗口 x、y 的偏导数绝对值的较大者（D3D 功能规范 15.10 节与 Vulkan
+ * 规范都允许的近似）。顶点的窗口坐标是"缩放 × 裁剪坐标 / w + 偏移"，偏移不进
+ * 偏导数；偏导数由两条边解 2×2 线性方程组得到。点与线图元自己没有斜率，这里按原
+ * 三角形算，同一图元的每个输出顶点加同一个 o，线上各点的深度因此仍落在偏移后的
+ * 三角形平面上。
+ *
+ * r 是深度附件的最小可分辨差：定点深度时调用方已把它乘进 constant；浮点深度时
+ * （float_r 不为 0）r = 2^(e - 23)，e 是三个顶点里最大窗口深度的指数，直接由
+ * 位形构造（指数域减 23，最小取 1，即最小的规格化数）。float_r 与 clamp 用 bcsel
+ * 在运行期选：gallium 传常量时折叠成按键的编译期分支。 */
+nir_def *
+pan_nir_pm_depth_bias(struct nir_builder *b, nir_def *const pos[3],
+                      const struct pan_nir_pm_depth_bias_params *p)
+{
+   nir_def *x[3], *y[3], *z[3];
+
+   for (unsigned i = 0; i < 3; i++) {
+      nir_def *inv_w = nir_frcp(b, nir_channel(b, pos[i], 3));
+
+      x[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 0), inv_w),
+                      p->scale_x);
+      y[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 1), inv_w),
+                      p->scale_y);
+      z[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 2), inv_w),
+                      p->scale_z);
+   }
+
+   nir_def *x1 = nir_fsub(b, x[1], x[0]), *x2 = nir_fsub(b, x[2], x[0]);
+   nir_def *y1 = nir_fsub(b, y[1], y[0]), *y2 = nir_fsub(b, y[2], y[0]);
+   nir_def *z1 = nir_fsub(b, z[1], z[0]), *z2 = nir_fsub(b, z[2], z[0]);
+
+   nir_def *det = nir_fsub(b, nir_fmul(b, x1, y2), nir_fmul(b, y1, x2));
+   nir_def *dzdx = nir_fdiv(
+      b, nir_fsub(b, nir_fmul(b, z1, y2), nir_fmul(b, z2, y1)), det);
+   nir_def *dzdy = nir_fdiv(
+      b, nir_fsub(b, nir_fmul(b, z2, x1), nir_fmul(b, z1, x2)), det);
+
+   nir_def *m =
+      finite_or_zero(b, nir_fmax(b, nir_fabs(b, dzdx), nir_fabs(b, dzdy)));
+
+   nir_def *z_max = nir_imm_float(b, 0.0f);
+
+   for (unsigned i = 0; i < 3; i++) {
+      z_max = nir_fmax(
+         b, z_max,
+         finite_or_zero(b, nir_fabs(b, nir_fadd(b, z[i], p->offset_z))));
+   }
+
+   nir_def *exponent = nir_ushr_imm(b, z_max, 23);
+   nir_def *r = nir_ishl_imm(
+      b, nir_imax(b, nir_iadd_imm(b, exponent, -23), nir_imm_int(b, 1)), 23);
+
+   nir_def *constant_term = nir_bcsel(b, nir_ine_imm(b, p->float_r, 0),
+                                      nir_fmul(b, p->constant, r), p->constant);
+
+   nir_def *o = nir_fadd(b, nir_fmul(b, m, p->slope), constant_term);
+   nir_def *fzero = nir_imm_float(b, 0.0f);
+
+   return nir_bcsel(b, nir_flt(b, fzero, p->clamp), nir_fmin(b, o, p->clamp),
+                    nir_bcsel(b, nir_flt(b, p->clamp, fzero),
+                              nir_fmax(b, o, p->clamp), o));
+}
+
+/* 一个输入顶点的位置加上深度偏移 o 之后的裁剪坐标。
+ *
+ * 硬件对位置做透视除法与视口变换：窗口深度 = 缩放 z × (z / w) + 偏移 z，所以
+ * 窗口深度加 o 等于裁剪坐标的 z 加 (o / 缩放 z) × w。这是裁剪坐标上的线性变换，
+ * 不除 w：顶点在眼后（w 不大于 0）时同样成立，跨近平面的线裁剪后各点的偏移仍是 o。
+ *
+ * 规范里深度偏移在裁剪之后，偏移不会让片元被近、远平面裁掉；这里偏移加在裁剪
+ * 之前的坐标上，所以原来在裁剪体深度范围内的顶点（w 大于 0 且
+ * ndc_min × w ≤ z ≤ w），偏移后仍夹在这个范围内。
+ *
+ * 缩放 z 为 0（视口的 minDepth 等于 maxDepth，窗口深度与 z 无关，偏移无法经裁剪
+ * 坐标表达）时按原样搬 z。keep_z_when_o_is_zero 为真时 o 为 0 也按原样搬 z（PanVK：
+ * 没开深度偏移时 o 是运行期的 0，位形要与输入完全相同）；为假时只看缩放 z（gallium：
+ * 键里没开深度偏移时不调用本函数，o 为 0 仍按式子算，只在 ±0、NaN、无穷上可能与原样
+ * 搬出不同位形）。 */
+nir_def *
+pan_nir_pm_biased_position(struct nir_builder *b, nir_def *pos, nir_def *o,
+                           nir_def *scale_z, nir_def *ndc_min,
+                           bool keep_z_when_o_is_zero)
+{
+   nir_def *z = nir_channel(b, pos, 2);
+   nir_def *w = nir_channel(b, pos, 3);
+   nir_def *fzero = nir_imm_float(b, 0.0f);
+
+   nir_def *moved =
+      nir_fadd(b, z, nir_fmul(b, nir_fdiv(b, o, scale_z), w));
+
+   nir_def *z_low = nir_fmul(b, ndc_min, w);
+   nir_def *inside = nir_iand(
+      b, nir_flt(b, fzero, w),
+      nir_iand(b, nir_fge(b, z, z_low), nir_fge(b, w, z)));
+
+   moved = nir_bcsel(b, inside, nir_fmin(b, nir_fmax(b, moved, z_low), w),
+                     moved);
+
+   nir_def *apply = keep_z_when_o_is_zero
+                       ? nir_iand(b, nir_fneu(b, scale_z, fzero),
+                                  nir_fneu(b, o, fzero))
+                       : nir_fneu(b, scale_z, fzero);
+
+   return nir_vec4(b, nir_channel(b, pos, 0), nir_channel(b, pos, 1),
+                   nir_bcsel(b, apply, moved, z), w);
 }

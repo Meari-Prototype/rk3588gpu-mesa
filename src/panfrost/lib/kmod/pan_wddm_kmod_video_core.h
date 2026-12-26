@@ -28,8 +28,8 @@
  *
  * 只包含 kmod 的头（pan_wddm_kmod_video.h、pan_wddm_fence.h）、主仓库契约头
  * （rk3588gpu_wddm.h，经前者取到）与 util 的原子操作，不包含 gallium 与 D3D 前端
- * 头。前端的 C++ 文件经 VideoKmod.h 的等大小镜像调本层：镜像与本层的结构逐字段
- * 相同，C 链接的符号名不含参数类型。
+ * 头。前端的 C++ 文件直接包含本头（经 VideoKmod.h）调本层，与 C 定义共用一份声明，
+ * C 链接来自下面的 extern "C" 守卫。
  */
 
 #pragma once
@@ -43,6 +43,10 @@
 
 #include "pan_wddm_fence.h"        /* 视频监视栅栏 pan_wddm_fence */
 #include "pan_wddm_kmod_video.h"   /* 单步入口、命令缓冲句柄与映射结果 */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 struct pan_kmod_dev;   /* 只当不透明句柄 */
 
@@ -87,7 +91,7 @@ struct pan_wddm_kmod_video_core_log {
  * 入口的 last_submitted 读写，本层只在建的时候清 0。
  *
  * 字段序与宽度是 C 与前端共用的一份：前端的 VideoNodeCtx（VideoCore.h）按同一
- * 布局定义，VideoKmod.h 有本结构的等大小镜像（vd_node_ctx）并锁住偏移。 */
+ * 布局定义（字段类型就是这里的真类型），并由那里的 static_assert 对本结构逐字段锁住。 */
 struct pan_wddm_kmod_video_core_ctx {
    struct pan_kmod_dev              *dev;
    uint64_t                          hcontext;
@@ -232,5 +236,9 @@ pan_wddm_kmod_video_core_cpu_wait(struct pan_kmod_dev *dev,
                                   uint64_t point,
                                   const struct pan_wddm_kmod_video_core_log *log,
                                   const char *where);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PAN_WDDM */

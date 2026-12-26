@@ -90,6 +90,7 @@
 
 /* 编码库的头只由 panvk_video_enc_*.c 包含。 */
 #include "venc_h264.h"
+#include "rockchip/vcore/vcore_encode.h"
 
 #include "panvk_video_cmd.h"
 #include "panvk_video_enc.h"
@@ -795,13 +796,18 @@ h264_finish(struct panvk_video_session *session, const void *out,
 /* ------------------------------------------------------------------ */
 
 /* 硬件按 POC 类型 0 写出的片 NAL 改写成类型 2 的片 NAL：读回片头、去掉
- * pic_order_cnt_lsb、片数据按去掉的位数移动（编码库的 venc_h264_slice_poc2）。读片头用
- * 本帧写表时库给出的参数集（block->ps：两个长度位、熵编码、去块参数存在与 PocType）。
+ * pic_order_cnt_lsb、片数据按去掉的位数移动（编码库的 venc_h264_slice_poc2，经 vcore 的
+ * vcore_enc_h264_poc2）。读片头用本帧写表时库给出的参数集（block->ps：两个长度位、
+ * 熵编码、去块参数存在与 PocType）。
  *
- * 改写进调用方给的暂存区，再拷回码流起点：改写后的 NAL 可能比原来长（CAVLC 位移之后
- * 新出现的 00 00 0x 要补防竞争字节），不能原地做。改写后的长度超过码流容量回 1（与
- * 编码核写越界同一结局：INSUFFICIENT_BITSTREAM_BUFFER_RANGE）；暂存区按调用方算的上界
- * 给，库报 BUFFER 而所需长度仍不超过码流容量时也按"容量不够"处理，不猜别的原因。
+ * stream 是码流缓冲的映射，scratch 是调用方按 vcore_enc_h264_poc2_host_bytes 分配的
+ * 主机工作区：vcore 把片拷进工作区的副本、改写进工作区的后段，通过后整段拷回码流起点
+ * （改写后的 NAL 可能比原来长：CAVLC 位移之后新出现的 00 00 0x 要补防竞争字节，不能
+ * 原地做）。改写后的长度超过码流容量回 1（与编码核写越界同一结局：
+ * INSUFFICIENT_BITSTREAM_BUFFER_RANGE）；工作区按调用方算的上界给，库报 BUFFER（含
+ * 工作区小于片长）而所需长度仍不超过码流容量时也按"容量不够"处理，不猜别的原因。
+ * 改写容量取 min(上界, 工作区后段)，上界不超过码流容量，所以通过之后的"超过码流
+ * 容量"走不到，留作防御。
  *
  * 通过后本帧的字节数换成改写后的长度，码率位数按它重算（与 D3D12 一侧在
  * venc_h264_rc_result 之前改写同一口径）。 */
@@ -838,8 +844,8 @@ h264_rewrite(struct panvk_video_session *session, const void *out,
 
    memset(&err, 0, sizeof(err));
    /* Vulkan Video 编码暂未启用 LTR / MMCO，不核对参考标记（Want = NULL）。 */
-   code = venc_h264_slice_poc2(&block->ps, stream, src_len, scratch, scratch_cap,
-                               &dst_len, NULL, &err);
+   code = vcore_enc_h264_poc2(&block->ps, stream, src_len, stream, stream_cap,
+                              &dst_len, NULL, scratch, scratch_cap, &err);
    if (code == VENC_H264_POC2_REJ_BUFFER) {
       h264_why(why, why_size, "rewrittenBytes", err.Value,
                "the slice rewritten to POC type 2 does not fit the bitstream "
@@ -862,7 +868,6 @@ h264_rewrite(struct panvk_video_session *session, const void *out,
                "range");
       return 1;
    }
-   memcpy(stream, scratch, dst_len);
 
    block->out.FrameBytes = dst_len;
    memset(&rc, 0, sizeof(rc));

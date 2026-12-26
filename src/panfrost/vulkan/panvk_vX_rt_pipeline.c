@@ -576,7 +576,7 @@ panvk_rt_pipeline_log_loop_path(const struct panvk_rt_pipeline *pipeline,
 /* 编译一条管线的计算着色器：预处理驱动生成的 NIR，送编译入口编出并上传
  * panvk_shader，放进 pipeline->shader。失败时写一行原因并返回错误。
  *
- * 与内部几何着色器（panvk_vX_device.c）的次序相同：驱动生成的 NIR 不走
+ * 与内部几何着色器（panvk_vX_internal_gs.c）的次序相同：驱动生成的 NIR 不走
  * vk_pipeline_shader_stage_to_nir，转换的预处理由调用方自己补一次。
  *
  * 两条路径（单体与循环调度）编出的着色器走同一段编译，区别只在生成函数：path_name

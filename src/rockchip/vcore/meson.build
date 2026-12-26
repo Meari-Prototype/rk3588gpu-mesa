@@ -5,10 +5,15 @@
 # 视频前端公共层：D3D11、D3D9 与 D3D12 三侧共用的纯逻辑头——视频格式的布局与换算、
 # 四种编码的解码器状态、能力表与 profile 计划、视频处理器状态、10 位输出的布局、
 # 0xE08 的读数与能力汇总行——与解码器公共层的库（rkvcore：vcore_decode.cpp 建块与
-# CPU 映射、一帧的收尾与四种格式的结束帧；vcore_c.cpp 是 C 外壳，D3D12 的 C 前端用）。
+# CPU 映射、一帧的收尾，vcore_decode_endframe.cpp 按格式分派结束帧，各格式的结束帧在
+# vcore_decode_<格式>.cpp；vcore_c.cpp 是 C 外壳，D3D12 的 C 前端用；
+# vcore_rga3_route.c 是 RGA3 分流判定；vcore_iep2_runner.c 是 IEP2 一次运行的编排；
+# vcore_encode.c 是 D3D12 与 PanVK 编码共用的码率帧级状态机与 H.264 POC 类型 2 改写的
+# 主机侧）。
 # 只含标准头、Windows SDK（<windows.h>、<dxva.h>）、主仓库 driver/ 的契约头
-# rk3588gpu_wddm.h、寄存器库的公开头与 d3d10umd 的 UmdPolicy.h（开关读数
-# 表，只包含不修改）；不含 gallium、panfrost 与 d3d10umd 的其它头。解码器公共层与
+# rk3588gpu_wddm.h、YUV 两平面布局头 rk_yuv420_layout.h、寄存器库与编码库的公开头；不含
+# gallium、panfrost 与 d3d10umd 的任何头（开关读数到种类的换算在 d3d10umd 的
+# VideoCapsWire.h）。解码器公共层与
 # gallium、kmod 的接点经调用方填的回调表，库本身不链 gallium 与 kmod。
 #
 # 共享头的目录取根 meson.build 的 rk3588gpu_drv_dir（选项 rk3588gpu-driver-dir，
@@ -22,13 +27,23 @@ inc_rkvcore = include_directories('.')
 rkvcore_extra_args = ['-I' + drv_dir]
 
 # 解码器公共层的库：D3D11、D3D9 与 D3D12 三侧共用。vcore_decode.cpp 是解码器公共层
-# （建块与 CPU 映射、一帧的收尾与四种格式的结束帧），vcore_c.cpp 是给 D3D12 的 C 前端
-# 用的 C 外壳（vcore_c.h，只转调本目录的头）。与 gallium、kmod 的接点都在回调表
-# （vcore_decode.h 的 VideoCoreOps）里，本库因此不链 gallium 与 kmod 的任何库；调用方
-# 把那张表填成自己的。寄存器库的公开头由 idep_rkvcodec 给。
+# （建块与 CPU 映射、一帧的收尾），vcore_decode_endframe.cpp 按格式分派结束帧，
+# 各格式的结束帧在 vcore_decode_h264、_hevc、_vp9、_av1、_legacy、_jpeg 六个 .cpp
+# （八份共用的内部声明在 vcore_decode_priv.h；分派单独成文件，免得 vcore_decode.cpp
+# 与格式文件互调成环）；vcore_c.cpp 是给 D3D12 的 C 前端用的 C 外壳（vcore_c.h，
+# 只转调本目录的头）。与 gallium、kmod 的接点都在回调表
+# （vcore_decode.h 的 VideoCoreOps、vcore_iep2_runner.h 的 vcore_iep2_runner_ops）里，
+# 本库因此不链 gallium 与 kmod 的任何库；调用方把那张表填成自己的。寄存器库的公开头
+# 由 idep_rkvcodec 给；IEP2 的写表与会话（rkiep2）由 idep_rkiep2 给。编码的公共层在
+# vcore_encode.{h,c}（码率帧级状态机与 POC 类型 2 改写），包含编码库的两个公开头
+# venc_rc.h、venc_h264.h，链接要 lib_rkvenc，由 idep_rkvenc 给（src/meson.build 先处理
+# venc 再处理 vcore）。
 lib_rkvcore = static_library(
   'rkvcore',
-  files('vcore_decode.cpp', 'vcore_c.cpp', 'vcore_rga3_route.c'),
+  files('vcore_decode.cpp', 'vcore_decode_endframe.cpp', 'vcore_decode_h264.cpp',
+        'vcore_decode_hevc.cpp', 'vcore_decode_vp9.cpp', 'vcore_decode_av1.cpp',
+        'vcore_decode_legacy.cpp', 'vcore_decode_jpeg.cpp', 'vcore_c.cpp',
+        'vcore_rga3_route.c', 'vcore_iep2_runner.c', 'vcore_encode.c'),
   c_args : rkvcore_extra_args,
   cpp_args : rkvcore_extra_args,
   include_directories : [
@@ -36,33 +51,30 @@ lib_rkvcore = static_library(
     include_directories('../vcodec'),
     # 源文件里的包含写 "rockchip/vcodec/vcodec_layout.h"（与 d3d10umd 一侧同一写法）。
     inc_src,
-    # VideoCaps.h 的开关读数表 UmdPolicy.h（只包含不修改，同上面 8 个单测）。
-    include_directories('../../gallium/frontends/d3d10umd'),
   ],
-  dependencies : [idep_rkvcodec, idep_rkrga3],
+  dependencies : [idep_rkvcodec, idep_rkrga3, idep_rkiep2, idep_rkvenc],
 )
 
 # 使用者取 idep_rkvcore：本体（link_with）与本目录的头。本依赖导出本目录、
-# idep_rkvcodec 与 idep_rkrga3（vcore_rga3_route.h 包含寄存器库的公开头），不导出
-# d3d10umd 的目录：使用者的源文件包含 vcore_decode.h 时自己要有 d3d10umd 的目录
-# （D3D11、D3D9 一侧本来就有）。回调表的实现与 D3D10UMD_HAVE_VCODEC 的软件档桩在
-# d3d10umd 的 VideoCoreDecodeOps.cpp。
+# idep_rkvcodec、idep_rkrga3（vcore_rga3_route.h 包含寄存器库的公开头）与 idep_rkiep2
+# （vcore_iep2_runner.h 包含 rkiep2 的两个公开头，链接要 lib_rkiep2）与 idep_rkvenc
+# （vcore_encode.h 包含编码库的两个公开头 venc_rc.h、venc_h264.h，链接要 lib_rkvenc）。
+# 公共层的头不含 d3d10umd 的头，使用者不需要 d3d10umd 的目录。回调表的实现与
+# D3D10UMD_HAVE_VCODEC 的软件档桩在 d3d10umd 的 VideoCoreDecodeOps.cpp。
 idep_rkvcore = declare_dependency(
   link_with : lib_rkvcore,
   include_directories : [inc_rkvcore],
-  dependencies : [idep_rkvcodec, idep_rkrga3],
+  dependencies : [idep_rkvcodec, idep_rkrga3, idep_rkiep2, idep_rkvenc],
 )
 
 # 主机单测只在 x64 跑：arm64 是交叉档，meson test 要用 exe wrapper。写表、布局与
 # 状态机的用例在主机上就能全部核对，不需要设备。
 if with_tests and host_machine.cpu_family() == 'x86_64'
-  # 单测与 d3d10umd 一侧同一份头：包含本目录、寄存器库的公开头，以及 d3d10umd 的
-  # 目录（VideoCaps.h 的 UmdPolicy.h，与测试里按旧位置写的寄存器库向量数据头的相对
-  # 路径 "../../../rockchip/vcodec/…"：那份路径相对 d3d10umd 目录才指到 vcodec）。
+  # 单测与 d3d10umd 一侧同一份头：包含本目录与寄存器库的公开头；寄存器库的向量
+  # 数据头按裸名经 ../vcodec 取。
   _rkvcore_test_inc = [
     inc_rkvcore,
     include_directories('../vcodec'),
-    include_directories('../../gallium/frontends/d3d10umd'),
   ]
 
   # D3D11 视频能力的纯逻辑单测（VideoCaps.h：profile 表与每行是否报的判定、专利
@@ -81,8 +93,9 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   )
 
   # 视频格式布局与换算的纯逻辑单测（VideoFormat.h：四种格式的平面构成、视图格式
-  # 兼容表、布局公式、映射起点、拷贝框拆分、CheckFormatSupport 位）。只包含本目录
-  # 的头与标准头，DXGI_FORMAT 走 Windows SDK。
+  # 兼容表、布局公式、映射起点、拷贝框拆分、CheckFormatSupport 位）。包含本目录的头
+  # 与标准头，另含主仓库 driver/ 的 rk_yuv420_layout.h、rk_yuv420_vectors.h 与契约头
+  # （rkvcore_extra_args 的 -I），DXGI_FORMAT 走 Windows SDK。
   test('d3d10umd_video_format',
     executable(
       'd3d10umd_video_format_test',
@@ -95,7 +108,9 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   )
 
   # 10 位输出的纯逻辑单测（VideoB10State.h：P010 解码纹理紧凑区给解码单元的地址与
-  # 行距、每层两次绘制的规划、CPU 参照拆包）。只包含本目录的头与标准头。
+  # 行距、每层两次绘制的规划、CPU 参照拆包）。包含本目录的头与标准头，另含主仓库
+  # driver/ 的 rk_yuv420_layout.h 与契约头（经 VideoFormatLayout.h，rkvcore_extra_args
+  # 的 -I）。
   test('d3d10umd_video_b10_state',
     executable(
       'd3d10umd_video_b10_state_test',
@@ -231,15 +246,48 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
     suite : ['rkvcore'],
   )
 
-  # 解码器公共层的单测（vcore_decode.cpp：建块与放块的次序与字节数、H.264 一帧的写
-  # 表与库逐字节相同、提交失败与设备丢失的结果、AV1 的建块）。接点表由测试自己填：
-  # 建块回主机内存、CPU 映射回那块内存、32 位地址递增，其余回调记调用次序。真实
-  # 输入取寄存器库的 H.264 向量数据头（h264-main 首帧）。链 idep_rkvcore（含公共层
-  # 的实体与 idep_rkvcodec）。
+  # 解码器公共层的单测（vcore_decode.cpp 与 vcore_decode_h264.cpp：建块与放块的次序
+  # 与字节数、H.264 一帧的写表与库逐字节相同、提交失败与设备丢失的结果、AV1 的建块；
+  # 旧格式与 JPEG 的用例在下面两项）。接点表由测试自己填（假的接点表在测试头
+  # vcore_decode_test.h，三项共用）：建块回主机内存、CPU 映射回那块内存、32 位地址
+  # 递增，其余回调记调用次序。真实输入取寄存器库的 H.264 向量数据头（h264-main 首帧）。
+  # 链 idep_rkvcore（含公共层的实体与 idep_rkvcodec）。
   test('rkvcore_decode',
     executable(
       'rkvcore_decode_test',
       files('vcore_decode_test.cpp'),
+      include_directories : _rkvcore_test_inc,
+      c_args : rkvcore_extra_args,
+      cpp_args : rkvcore_extra_args,
+      dependencies : [idep_rkvcore],
+    ),
+    suite : ['rkvcore'],
+  )
+
+  # 旧格式（VDPU121 的 MPEG-1/2、MPEG-4 Part 2 与 VP8）的公共层单测（vcore_decode.cpp 的
+  # 旧格式建块与 vcore_decode_legacy.cpp 的结束帧：建与拆、堆大小、按号懒建的原生缓冲、
+  # 一帧的写表、N-VOP、提交失败与库拒绝、复位窗口的补提）。与 rkvcore_decode 共用测试头
+  # vcore_decode_test.h（假的接点表）；链 idep_rkvcore。
+  test('rkvcore_decode_legacy',
+    executable(
+      'rkvcore_decode_legacy_test',
+      files('vcore_decode_legacy_test.cpp'),
+      include_directories : _rkvcore_test_inc,
+      c_args : rkvcore_extra_args,
+      cpp_args : rkvcore_extra_args,
+      dependencies : [idep_rkvcore],
+    ),
+    suite : ['rkvcore'],
+  )
+
+  # JPEG 类格式（rkjpegd）的公共层单测（vcore_decode.cpp 的 JPEG 建块与
+  # vcore_decode_jpeg.cpp 的结束帧：建与拆、尺寸界、堆大小、一帧 testorig.jpg 的次序与
+  # 写表、补 EOI、灰度图的色度填充、YUY2、库拒绝与回调表缺项）。与 rkvcore_decode 共用
+  # 测试头 vcore_decode_test.h；链 idep_rkvcore。
+  test('rkvcore_decode_jpeg',
+    executable(
+      'rkvcore_decode_jpeg_test',
+      files('vcore_decode_jpeg_test.cpp'),
       include_directories : _rkvcore_test_inc,
       c_args : rkvcore_extra_args,
       cpp_args : rkvcore_extra_args,
@@ -272,6 +320,40 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
     executable(
       'vcore_rga3_route_test',
       files('vcore_rga3_route_test.c'),
+      include_directories : _rkvcore_test_inc,
+      c_args : rkvcore_extra_args,
+      dependencies : [idep_rkvcore],
+    ),
+    suite : ['rkvcore'],
+  )
+
+  # IEP2 编排的单测（vcore_iep2_runner.h/.c）：用 C 编译器编，证明这份头 C 与 C++ 都能
+  # 用。回调表是一张记账的替身；用例覆盖一次运行的次序、复用（含复用排在核对之前）、
+  # 反馈（按上一个作业的用户序号取结果）、各步失败作废复用状态与设备丢失不动、用户
+  # 序号只在写表通过之后分配，以及共用向量 vcore_iep2_vectors.h（720×480 顶场优先的
+  # 60 条写表与一组直方图的真运动矢量表项；D3D11 与 D3D12 的单测用同一份）。链
+  # idep_rkvcore（编排在 rkvcore 里，经依赖链到 rkiep2）。
+  test('rkvcore_iep2_runner',
+    executable(
+      'vcore_iep2_runner_test',
+      files('vcore_iep2_runner_test.c'),
+      include_directories : _rkvcore_test_inc,
+      c_args : rkvcore_extra_args,
+      dependencies : [idep_rkvcore],
+    ),
+    suite : ['rkvcore'],
+  )
+
+  # 编码公共层的单测（vcore_encode.h/.c）：用 C 编译器编，证明这份头 C 与 C++ 都能用。
+  # 用例覆盖配置（首次 init、换配置 reinit 保留 NextIRatio、被拒整份不动）、没配置就
+  # 帧开始、CBR 60 帧与直接调编码库逐帧相同、开发板实测的超标重编（H.264 帧 QP 24 → 33、
+  # HEVC 24 → 32，再判回 LIMIT）、重编被拒、帧结束（extra_bits、被拒也结束本帧）、丢帧、
+  # 进度读回，以及 POC 类型 2 改写的三种工作区情形（向量取自编码库的 venc_ext_test.c）。
+  # 链 idep_rkvcore（经依赖链到编码库）。
+  test('rkvcore_encode',
+    executable(
+      'vcore_encode_test',
+      files('vcore_encode_test.c'),
       include_directories : _rkvcore_test_inc,
       c_args : rkvcore_extra_args,
       dependencies : [idep_rkvcore],

@@ -1284,9 +1284,10 @@ d3d12_shared_open_reject(const char *key, const D3D12DDIARG_OPENHEAP_0003 *args,
 
 /*
  * 打开 Vulkan 导出的分配时核运行时一侧：
- *   1. 第一次写一行本进程装载的 D3D12Core.dll（路径、版本、在不在运行时私有数据
- *      的版本表内）。导出方按自己的系统运行时写那份数据，打开方装载的可以是另一
- *      份（例如应用带的 Agility 运行时），这一行用来对照。
+ *   1. 第一次写一行本进程装载的 D3D12Core.dll（路径、版本、在运行时私有数据的
+ *      版本表里属于哪一档：核实、同族未核实修订号、表外，见
+ *      pan_wddm_rt_priv_runtime_class）。导出方按自己的系统运行时写那份数据，
+ *      打开方装载的可以是另一份（例如应用带的 Agility 运行时），这一行用来对照。
  *   2. 运行时交来的形态与描述块不符（pan_wddm_rt_priv_open_shape_mismatch）时写
  *      一行原因：字段、两边的取值与本进程运行时的版本。打开仍然进行，不改返回值。
  * 版本第一次取时读已映射模块的版本资源，不读文件（pan_wddm_rt_version.h）。
@@ -1298,23 +1299,31 @@ d3d12_shared_open_check_runtime(const D3D12DDIARG_OPENHEAP_0003 *args,
 {
    const struct pan_wddm_rt_version *v =
       pan_wddm_rt_version_get(PAN_WDDM_RT_VERSION_LOADED);
-   const struct pan_wddm_rt_known_runtime *known = NULL;
+   const struct pan_wddm_rt_known_runtime *ref = NULL;
    const char *field = NULL;
    const char *reason;
    char version[64];
 
    if (v->found) {
-      known = pan_wddm_rt_priv_runtime_known(v->ms, v->ls);
+      /* 三档：核实写 "in … : <名>"；同族写 "not in …, same family as <名>
+       * (only the revision differs)"；表外写 "not in …" */
+      const enum pan_wddm_rt_runtime_class cls =
+         pan_wddm_rt_priv_runtime_class(v->ms, v->ls, &ref);
+      const bool verified = cls == PAN_WDDM_RT_RUNTIME_VERIFIED;
+      const bool family = cls == PAN_WDDM_RT_RUNTIME_SAME_FAMILY;
+
       snprintf(version, sizeof(version), "%u.%u.%u.%u",
                PAN_WDDM_RT_VERSION_PARTS(v->ms, v->ls));
       d3d12_log_first(
          "pfnOpenHeapAndResource", "D3D12Core version",
          "pfnOpenHeapAndResource: memory exported by Vulkan is opened by "
          "D3D12Core.dll \"%s\" %s (ms=0x%08x ls=0x%08x), %s the verified table "
-         "of the runtime private data format%s%s",
+         "of the runtime private data format%s%s%s",
          v->path, version, (unsigned)v->ms, (unsigned)v->ls,
-         known != NULL ? "in" : "not in", known != NULL ? ": " : "",
-         known != NULL ? known->name : "");
+         verified ? "in" : "not in",
+         verified ? ": " : family ? ", same family as " : "",
+         ref != NULL ? ref->name : "",
+         family ? " (only the revision differs)" : "");
    } else {
       snprintf(version, sizeof(version), "unknown");
       d3d12_log_first(

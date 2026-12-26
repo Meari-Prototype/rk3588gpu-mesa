@@ -69,11 +69,11 @@
 /* 解码位：D3D11_DDI_BIND_DECODER 的原值 [SDK: um/d3d10umddi.h]，与 d3d10umd
  * UmdPolicy.h 的 DDI_BIND_DECODER、D3D9VideoState.h 的 BIND_DECODER 同值。
  * RKG_SURF_PRIV.BindFlags 带这一位时 NV12 的色度起点按 align(Height, 64) 排
- * （VideoFormat.h 的 vfmtComputeLayout），否则按 Height 排。 */
+ * （VideoFormatLayout.h 的 vfmtComputeLayout），否则按 Height 排。 */
 #define PAN_RESOURCE_EXT_MEM_WIN32_BIND_DECODER 0x00000200u
 
 /* 解码表面的对齐高度：VDPU381 的色度起点按 64 行对齐
- * （VideoFormat.h 的 vfmtComputeLayout 与 driver/surfdesc.h 的
+ * （VideoFormatLayout.h 的 vfmtComputeLayout 与 driver/surfdesc.h 的
  * RkgSurfYuvLayout 同值） */
 #define PAN_RESOURCE_EXT_MEM_WIN32_NV12_HEIGHT_ALIGN 64u
 
@@ -349,7 +349,7 @@ pan_resource_ext_mem_win32_check_texture(uint32_t dxgi_format, uint32_t width,
  * 自己管；色度平面的起点写进布局的起点，不另开一份分配。
  *
  * 色度起点 = 行距 × 对齐高度。对齐高度在 BindFlags 带解码位时为
- * align(Height, 64)，否则为 Height——与 VideoFormat.h 的 vfmtComputeLayout 和
+ * align(Height, 64)，否则为 Height——与 VideoFormatLayout.h 的 vfmtComputeLayout 和
  * driver/surfdesc.h 的 RkgSurfYuvLayout 同一条规则。行距取私有数据的 Pitch，
  * 不按宽度重算。
  */
@@ -659,7 +659,7 @@ pan_resource_ext_mem_win32_check_desc_layout(uint32_t stride, uint64_t offset,
  * （src/panfrost/vulkan/panvk_ext_mem_win32.h 的
  * panvk_ext_mem_win32_pack_export）：除专用的线性二维图像外头部 56 字节全 0
  * （kmod 打开回来 struct pan_wddm_shared_import 的 head_valid 为假，见
- * src/panfrost/lib/kmod/pan_wddm_xport.h 的 pan_wddm_shared_import），资源类型、
+ * src/panfrost/lib/kmod/pan_wddm_shared_import.h 的 pan_wddm_shared_import），资源类型、
  * 缓冲的真实字节数、格式、宽高、层数、mip 级数与布局全在描述块里
  * （src/panfrost/lib/kmod/pan_wddm_shared_desc.h 的 struct
  * pan_wddm_shared_desc，第 2 版 152 字节）。panfrost_resource_from_handle 在
@@ -1150,7 +1150,7 @@ pan_resource_ext_mem_win32_gl_target_name(uint32_t target)
 
 /* ---- 拒绝时的原因行 ------------------------------------------------------
  *
- * 实现在 pan_resource.c（要一把锁与计数）。一个结构传全部相关取值，不适用的项
+ * 实现在 pan_resource_wddm.c（要一把锁与计数）。一个结构传全部相关取值，不适用的项
  * 为 0；同一个原因第一次写全，之后只计数。
  */
 struct pan_resource_ext_mem_win32_reject {
@@ -1183,7 +1183,7 @@ void pan_resource_ext_mem_win32_log_reject(
 /* ---- 没有表面描述时的原因行 ----------------------------------------------
  *
  * 这一支的取值比上面多：修饰符、深与层数、级数、偏移，所以单列一个结构与一行
- * 日志。实现在 pan_resource.c，同一个原因第一次写全、之后每 1000 次补一行计数。
+ * 日志。实现在 pan_resource_wddm.c，同一个原因第一次写全、之后每 1000 次补一行计数。
  */
 struct pan_resource_ext_mem_win32_gl_reject {
    const char *object;  /* 谁拒绝的，例如 "resource_from_handle" */
@@ -1212,7 +1212,7 @@ void pan_resource_ext_mem_win32_log_reject_gl(
  *
  * 这一支的取值与前两支都不同：描述块记的资源（格式、宽高、层数、级数、采样数、
  * 布局类别、修饰符、行距、层距、总长）与模板都要写，描述块核不过时另写它交回的
- * 字段名、原值与原因短语。实现在 pan_resource.c，同一个原因第一次写全、之后每
+ * 字段名、原值与原因短语。实现在 pan_resource_wddm.c，同一个原因第一次写全、之后每
  * 1000 次补一行计数（与上面两支同口径）。
  */
 struct pan_resource_ext_mem_win32_vk_reject {

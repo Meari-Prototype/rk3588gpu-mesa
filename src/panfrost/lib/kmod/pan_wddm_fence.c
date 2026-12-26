@@ -771,14 +771,14 @@ pan_wddm_fence_create(struct pan_kmod_dev *dev, uint64_t initial_value,
 /* 共享栅栏的三个入口不在传输表里（pan_wddm_xport.h 的改动范围之外），只在 KMT
  * 传输下可用。回调传输是 D3D 用户态驱动的路，运行时没有导出/打开同步对象的回调，
  * 拒绝了写一行原因；同一条原因只写第一次，之后只计数，避免每个信号量刷一行。
- * 按"不是回调传输"判，不按"等于 KMT 表"判：单测的假表走的是 KMT 那条直调路 */
+ * 按传输表的 NO_SHARED_FENCE 位判（只有回调传输 pan_wddm_xport_d3dddi 填它）；
+ * 单测的假表不填这一位，走 KMT 那条直调路 */
 static bool
 fence_share_supported(struct pan_wddm_kmod_dev *wdev, const char *what)
 {
-#ifdef _WIN32
    static uint32_t refused;
 
-   if (wdev->xport != &pan_wddm_xport_d3dddi)
+   if (!(wdev->xport->caps & PAN_WDDM_XPORT_CAP_NO_SHARED_FENCE))
       return true;
 
    /* 多个线程可以同时建、开、导出：计数用原子加，"只写第一次"才不重不漏 */
@@ -787,13 +787,6 @@ fence_share_supported(struct pan_wddm_kmod_dev *wdev, const char *what)
                 "(the callback transport has no sync-object export/open "
                 "callback); count follows", what);
    return false;
-#else
-   /* Linux 来宾档不编回调传输，也没有 D3D 运行时；共享栅栏的打开与导出
-    * （D3D 互操作）不在这里用。创建共享栅栏仍可走传输表。 */
-   (void)wdev;
-   (void)what;
-   return true;
-#endif
 }
 
 /* CreateSynchronizationObject2：与 pan_wddm_fence_create 同填法，多两位：

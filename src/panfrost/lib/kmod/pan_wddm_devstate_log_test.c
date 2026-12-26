@@ -5,7 +5,7 @@
 
 /*
  * 设备置错之后补读 D3DKMT 设备状态的日志拼行（pan_wddm_devstate_log.h）的主机
- * 单测。pan_wddm_kmod.c 的 pan_wddm_kmod_note_nt 在收到 0xC01E0200 的那一次调
+ * 单测。pan_wddm_kmod_util.c 的 pan_wddm_kmod_note_nt 在收到 0xC01E0200 的那一次调
  * pan_wddm_devstate_log_line 拼行后写出，测试核对行里每个字段的写法：
  *
  *   - 执行状态按 SDK 枚举（d3dkmthk.h 的 D3DKMT_DEVICEEXECUTION_STATE）的每个

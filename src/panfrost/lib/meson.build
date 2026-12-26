@@ -114,13 +114,41 @@ if with_tests
 
   # rk3588gpu-win：资源最小细节级别的换算（pan_min_lod.h：资源
   # 空间换视图 mip 空间、视图空间过描述符的编码域）纯逻辑单测。只
-  # include 头文件不链库，注册原因同 kmod 的 d3d10umd_*（PC 上运行、
+  # include 头文件不链库，注册原因同 d3d10umd/hosttest 的 d3d10umd_*（PC 上运行、
   # 不碰设备）。
   test(
     'panfrost_min_lod',
     executable(
       'panfrost_min_lod_test',
       files('tests/test-min-lod.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      include_directories : [inc_include, inc_src, inc_panfrost],
+    ),
+    suite : ['panfrost'],
+  )
+
+  # rk3588gpu-win：D3D 64 KiB 标准块形状表与首个打包 mip 判据
+  # （pan_d3d_tile_shape.h，d3d10umd 的 TileLayout.h 与 d3d12 的 d3d12_tile_rules.h
+  # 共用）纯逻辑单测。只 include 头文件不链库，注册原因同上一项。
+  test(
+    'pan_d3d_tile_shape',
+    executable(
+      'pan_d3d_tile_shape_test',
+      files('tests/pan_d3d_tile_shape_test.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      include_directories : [inc_include, inc_src, inc_panfrost],
+    ),
+    suite : ['panfrost'],
+  )
+
+  # rk3588gpu-win：几何着色器直接绘制的光栅化段数量与 32 位判定
+  # （pan_gs_draw.h，gallium 的 pan_gs.c 与 PanVK 的 panvk_cmd_gs_params.h 共用）
+  # 纯逻辑单测。头文件带进 poly/geometry.h（要 inc_src），不链 panfrost 的库。
+  test(
+    'pan_gs_draw',
+    executable(
+      'pan_gs_draw_test',
+      files('tests/pan_gs_draw_test.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       include_directories : [inc_include, inc_src, inc_panfrost],
     ),

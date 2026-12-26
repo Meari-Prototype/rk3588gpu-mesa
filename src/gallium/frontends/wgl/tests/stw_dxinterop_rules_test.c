@@ -532,7 +532,7 @@ test_dxgi_formats(void)
 }
 
 /* D3DFORMAT 经 D3D9Alloc.h 的 format_to_dxgi 再走同一张表。期望值照
- * src/gallium/frontends/d3d10umd/D3D9Alloc.h 第 123～140 行抄写。 */
+ * src/gallium/frontends/d3d10umd/d3d9/D3D9Alloc.h 第 123～140 行抄写。 */
 static void
 test_d3d9_formats(void)
 {

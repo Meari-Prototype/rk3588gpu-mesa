@@ -255,7 +255,7 @@ blitter_restore_vs(struct blitter_context *b, void **bound_vs)
  * 保存槽重置成占位值，前者的入口检查当场失败（开发板实测 Tropics 的调用栈：
  * D3D9Clear → panfrost_clear_render_target → util_blitter_clear_render_target →
  * blitter_check_saved_vertex_states）。前端凡调用 pipe 的入口都进锁，两条
- * 线程交叠的回归测试在 frontends/d3d10umd/D3D9PipeLock_test.cpp。本条按 u_blitter
+ * 线程交叠的回归测试在 frontends/d3d10umd/d3d9/D3D9PipeLock_test.cpp。本条按 u_blitter
  * 自身的行为断言交叠的后果，不随前端的修改而改。 */
 static void
 test_nested_save_restore_reaches_board_assert(void)

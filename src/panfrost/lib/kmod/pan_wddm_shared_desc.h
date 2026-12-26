@@ -13,8 +13,8 @@
  * 纯函数，只依赖标准头，C 与 C++ 都能包含。不包含 Windows、DDI、gallium 与主仓库
  * 契约头：头部按 RKG_SURF_PRIV 的布局另写一个结构（PAN_WDDM_SHARED_HEAD_BYTES
  * 与各字段偏移用编译期断言定下），包含方用 static_assert 与 driver/rk3588gpu_wddm.h
- * RKG_SURF_PRIV 核对（d3d12_shared_rules.h 与单测各核一次）用到的 DDI 数值
- * 写成常量并注明出处。
+ * RKG_SURF_PRIV 逐字段核对（d3d12_shared_rules.h 与单测各核一次）；用到的 DDI
+ * 数值写成常量并注明出处。
  *
  * 一、两段私有数据
  *   资源级私有数据 = 头部（56 字节）+ 描述块（struct pan_wddm_shared_desc）。头部
@@ -72,14 +72,21 @@ extern "C" {
 /* ---- 一、头部（与 RKG_SURF_PRIV 同一布局） ------------------------------- */
 
 /* 头部的字节数：内核按 sizeof(RKG_SURF_PRIV) 取，D3D 用户态驱动按同一个数判
- * （主仓库 driver/rk3588gpu_wddm.h 的）。 */
+ * （主仓库契约头 driver/rk3588gpu_wddm.h 第 15 节 RKG_SURF_PRIV）。 */
 #define PAN_WDDM_SHARED_HEAD_BYTES 56u
 
-/* 头部与 D3D10 DDI 的数值 [SDK: 主仓库 driver/rk3588gpu_wddm.h 第 1181～1188 行；
- * SDK: um/d3d10umddi.h 的 D3D10_DDI_BIND_* 与 D3D10_DDI_RESOURCE_MISC_*]。包含方
- * 用 static_assert 与契约头、DDI 头核对。 */
+/* 头部与 D3D10 DDI 的数值 [SDK: 主仓库 driver/rk3588gpu_wddm.h 第 15 节
+ * RKG_SURF_PRIV 的 RKG_SURF_PRIV_MAGIC、RKG_SURF_PRIV_VERSION 与
+ * RKG_SURF_PRIV_F_STEREO；SDK: um/d3d10umddi.h 的 D3D10_DDI_BIND_* 与
+ * D3D10_DDI_RESOURCE_MISC_*]。包含方用 static_assert 与契约头、DDI 头核对。 */
 #define PAN_WDDM_SHARED_HEAD_MAGIC 0x544B4752u /* 'TKGR'，RKG_SURF_PRIV_MAGIC */
 #define PAN_WDDM_SHARED_HEAD_VERSION 1u
+/* flags 的 bit0：立体主表面（RKG_SURF_PRIV_F_STEREO），此时偏移 44 是右视图的
+ * 字节偏移（契约头的 RightOffset）。D3D 用户态驱动的立体主表面
+ * （d3d10umd/d3d11/StereoPrimary.h）直接按契约头的 RKG_SURF_PRIV 写，不经本结构；
+ * 本结构的写者不写立体头部，D3D12 不收立体，打开侧按 d3d12_shared_rules.h 拒收
+ * flags 或 reserved 非 0 的头部。定义在这里让包含方断言它与契约头同值。 */
+#define PAN_WDDM_SHARED_HEAD_F_STEREO 0x1u
 
 /* [参考: include/drm-uapi/drm_fourcc.h 的 DRM_FORMAT_MOD_ARM_CODE 与
  * DRM_FORMAT_MOD_ARM_TYPE_*]：ARM 修饰符的厂商号 0x08 在第 56～63 位，类别在
@@ -128,7 +135,9 @@ extern "C" {
 struct pan_wddm_shared_head {
    uint32_t magic;        /*  0 PAN_WDDM_SHARED_HEAD_MAGIC */
    uint16_t version;      /*  4 PAN_WDDM_SHARED_HEAD_VERSION */
-   uint16_t flags;        /*  6 0 */
+   uint16_t flags;        /*  6 立体含义见契约头 RKG_SURF_PRIV（Flags bit0，
+                           * PAN_WDDM_SHARED_HEAD_F_STEREO）；D3D12 不收立体，
+                           * 打开侧按 d3d12_shared_rules.h 拒收非 0 */
    uint32_t width;        /*  8 像素 */
    uint32_t height;       /* 12 像素 */
    uint32_t pitch;        /* 16 字节：WSI 行距（口径见可共享布局表）内核只收
@@ -139,20 +148,42 @@ struct pan_wddm_shared_head {
    uint32_t mip_levels;   /* 32 */
    uint32_t array_size;   /* 36 */
    uint32_t sample_count; /* 40 1 */
-   uint32_t reserved;     /* 44 0 */
+   uint32_t reserved;     /* 44 立体含义见契约头 RKG_SURF_PRIV（RightOffset，
+                           * 右视图的字节偏移）；D3D12 不收立体，打开侧按
+                           * d3d12_shared_rules.h 拒收非 0 */
    uint64_t modifier;     /* 48 线性、u-interleaved 或 AFBC 0x51 */
 };
 
+/* 14 个字段的偏移逐个钉住（与契约头的逐字段对照在 d3d12_shared_rules.h 与单测）。 */
 PAN_WDDM_SHARED_STATIC_ASSERT(sizeof(struct pan_wddm_shared_head) == 56,
                               "the shared head is 56 bytes");
+PAN_WDDM_SHARED_STATIC_ASSERT(sizeof(struct pan_wddm_shared_head) ==
+                                 PAN_WDDM_SHARED_HEAD_BYTES,
+                              "PAN_WDDM_SHARED_HEAD_BYTES is the head size");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, magic) == 0,
+                              "shared head magic at 0");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, version) == 4,
+                              "shared head version at 4");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, flags) == 6,
+                              "shared head flags at 6");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, width) == 8,
                               "shared head width at 8");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, height) == 12,
+                              "shared head height at 12");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, pitch) == 16,
                               "shared head pitch at 16");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, format) == 20,
                               "shared head format at 20");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, bind_flags) == 24,
+                              "shared head bind flags at 24");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, misc_flags) == 28,
+                              "shared head misc flags at 28");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, mip_levels) == 32,
                               "shared head mip levels at 32");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, array_size) == 36,
+                              "shared head array size at 36");
+PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, sample_count) == 40,
+                              "shared head sample count at 40");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, reserved) == 44,
                               "shared head reserved at 44");
 PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, modifier) == 48,
@@ -240,7 +271,16 @@ PAN_WDDM_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, modifier) ==
  *   - 16x16 交错 4：交错块行字节按 64 字节对齐，除以 16 后只剩 4 字节对齐（宽 100
  *     R8 是 1792 / 16 = 112）
  *   - AFBC 16：超级块列数 × 16 × 每像素字节数，DXGI 格式的每像素字节数是整数（宽
- *     100 的 R8G8B8 是 7 × 16 × 3 = 336）。 */
+ *     100 的 R8G8B8 是 7 × 16 × 3 = 336）。
+ * 线性行距的创建口径与各导入路径的容忍值（契约头 §15 的两种口径）：
+ *   - 创建口径 256：D3D10/11/9 建共享与主表面（契约头 RKG_SURF_PITCH_ALIGN）；
+ *   - D3D 打开带描述块：64（pan_wddm_bo.c 的 D3D 打开分支，按
+ *     PAN_WDDM_SHARED_PITCH_ALIGN = 契约头 RKG_SURF_IMPORT_PITCH_ALIGN）；
+ *   - VK 导入只有头部、无描述块：256（同一函数的 VK 导入分支）；
+ *   - PanVK 按句柄类型：D3D11 纹理 256、D3D12 资源 64（panvk_image_mod_rules.h）；
+ *     panvk_ext_mem_win32.h 核 64；
+ *   - vcore 打开视频表面：16（VideoFormatLayout.h 的 vfmtLayoutWithPitch）；
+ *   - 内核：不核对齐，只核下界（driver/surfdesc.h 的 RkgSurfValidate）。 */
 struct pan_wddm_shared_mod_row {
    uint64_t modifier;     /* DRM 修饰符原值 */
    uint32_t layout_class; /* PAN_WDDM_SHARED_LAYOUT_*（视频线性另按平面数定） */
@@ -370,7 +410,7 @@ pan_wddm_shared_layout_class_of(uint64_t modifier)
 #define PAN_WDDM_SHARED_MAX_ARRAY_SIZE 2048u
 #define PAN_WDDM_SHARED_MAX_BUFFER_SIZE 0xFFFFFFFFull
 #define PAN_WDDM_SHARED_MAX_PITCH (16384ull * 16ull)
-#define PAN_WDDM_SHARED_PITCH_ALIGN 64u
+#define PAN_WDDM_SHARED_PITCH_ALIGN 64u   /* = 契约头 RKG_SURF_IMPORT_PITCH_ALIGN，d3d12_shared_rules.h 核 */
 
 struct pan_wddm_shared_desc {
    /* 标识。size 是本结构的字节数，两端的 struct 不同版本时据此分辨。 */

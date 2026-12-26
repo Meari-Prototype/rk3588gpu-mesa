@@ -711,6 +711,13 @@ main(void)
                           pfnCreateHwQueueCb) == 16 * sizeof(void *),
                  "pfnCreateHwQueueCb 在核心层回调表里的位置不对");
 
+   /* ---- 0. 传输表尾四项：kind 是 D3D12，caps 为 0（不开驻留、共享栅栏允许），
+    *    拆设备时没有要摘的登记（dev_destroyed 不填），组号经本传输的入口查 ---- */
+   CHECK(pan_wddm_xport_d3d12.kind == PAN_WDDM_KMOD_XPORT_D3D12);
+   CHECK(pan_wddm_xport_d3d12.caps == 0);
+   CHECK(pan_wddm_xport_d3d12.dev_destroyed == NULL);
+   CHECK(pan_wddm_xport_d3d12.ctx_lookup == pan_wddm_xport_d3d12_ctx_lookup);
+
    /* ---- 1. 三个可用的协商版本各输入一遍：设备建成、版本记下、必备四项逐个对上；
     *    0022 版没有建硬件队列一项，表里给 FAKE_ABSENT_CB 也不读 ---- */
    for (unsigned i = 0; i < ARRAY_SIZE(versions); i++) {
@@ -1065,10 +1072,13 @@ main(void)
                xctx, (uint32_t)hctx + PAN_WDDM_RT_MAX_CONTEXTS) == NULL);
       CHECK(pan_wddm_xport_d3d12_ctx_lookup(NULL, (uint32_t)hctx) == NULL);
 
-      /* kmod 的组句柄查询对 D3D12 传输取同一个值；硬件队列没有记录（kmod 的组
-       * 记录只在建组路径里写）时查询回假 */
+      /* kmod 的组句柄查询对 D3D12 传输取同一个值（经表的 ctx_lookup 槽）；硬件
+       * 队列没有记录（kmod 的组记录只在建组路径里写）时查询回假 */
       CHECK((uintptr_t)pan_wddm_kmod_group_runtime_handle(dev, (uint32_t)hctx) ==
             FAKE_RT_CONTEXT);
+      /* 设备的传输种类按表的 kind 报 D3D12；caps 为 0，不开驻留管理 */
+      CHECK(pan_wddm_kmod_dev_xport_kind(dev) == PAN_WDDM_KMOD_XPORT_D3D12);
+      CHECK(!to_wddm_dev(dev)->resid_enabled);
       {
          uint64_t hwqueue = 0xdeadbeefull;
 

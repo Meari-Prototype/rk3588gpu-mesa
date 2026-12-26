@@ -36,6 +36,7 @@
 #include "UmdPolicy.h"        /* 运行时着色器缓存会话的状态与切换（纯逻辑） */
 #include "FlLimitCheck.h"     /* 适配器的功能等级结论（LevelDecision） */
 #include "ShaderTGSI_uav.h"   /* 计数器映射表的项数与未用标记 */
+#include "SharedSync.h"       /* 每设备的 DONOTWAIT 排包状态与屏障累计（Device 的成员） */
 #include "util/u_hash_table.h"
 #include "cso_cache/cso_context.h"
 
@@ -393,6 +394,11 @@ struct Device
     * QueryBegin 记基线、QueryEnd 取差值（Query.cpp）。
     * 间接派发的三组数由驱动从参数缓冲读，前端看不到，不计（详见模块文档）。 */
    UINT64 cs_invocations;
+   /* 每设备的 DONOTWAIT 排包状态（SharedSync.h 的 NowaitBarrier）与共享资源屏障的
+    * 累计（SyncStats），只由 SharedSync.cpp 读写，归属说明在那里。CreateDevice
+    * 整块清零即初值：没有未到点的包、累计全 0。 */
+   d3d10umd_sync::NowaitBarrier nowait;
+   d3d10umd_sync::SyncStats sync_stats;
 };
 
 

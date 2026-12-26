@@ -43,14 +43,17 @@
  *    按点图元交给驱动时的点大小相同 [推断]（D3D9 文档没有单独写点填充的点大小）；
  *  - 线与点图元的正反面硬件一律给正面，所以像素着色器读 SV_IsFrontFace（D3D9 的
  *    VFACE）时键的 facing 为真，各输出顶点另写原三角形的朝向（pan_gs.h 的
- *    PAN_POLYGON_FACING_SLOT），片段着色器改读这一项；面积为 0 的三角形给背面。
+ *    PAN_POLYGON_FACING_SLOT），片段着色器改读这一项；面积为 0 的三角形给背面；
+ *  - 键开了深度偏移时，偏移为 0 仍按式子搬 z（PanVK 原样搬 z），由
+ *    pan_nir_pm_biased_position 的 keep_z_when_o_is_zero 区分（这里传假）。
+ * 朝向与深度偏移的三个算式与 PanVK 共用 pan_nir_poly.c 的 pan_nir_pm_screen_area_sign、
+ * pan_nir_pm_depth_bias、pan_nir_pm_biased_position，键的取值以 nir_imm_* 常量传入。
  */
 // 文档：D3D-PIPE-STATE
 
 #include "pan_gs.h"
 #include "pan_sidefx.h"
 
-#include <float.h>
 #include <math.h>
 
 #include "compiler/nir/nir_builder.h"
@@ -58,134 +61,6 @@
 #include "util/format/u_format.h"
 #include "util/u_dynarray.h"
 #include "util/u_prim.h"
-
-/* 屏幕上有向面积的符号（PanVK 的 screen_area_sign 同一算式）：小于 0 是屏幕上的
- * 逆时针（帧缓冲坐标 y 向下），大于 0 是顺时针。不除 w，直接用裁剪坐标算：
- *   sign(屏幕有向面积) = sign(D) · sign(w1)·sign(w2) · sign(sx·sy)
- * 其中 D = (x1·w0 − x0·w1)·(y2·w0 − y0·w2) − (y1·w0 − y0·w1)·(x2·w0 − x0·w2)。 */
-static nir_def *
-pm_screen_area_sign(nir_builder *b, nir_def *const pos[3], nir_def *scale)
-{
-   nir_def *x[3], *y[3], *w[3];
-
-   for (unsigned i = 0; i < 3; i++) {
-      x[i] = nir_channel(b, pos[i], 0);
-      y[i] = nir_channel(b, pos[i], 1);
-      w[i] = nir_channel(b, pos[i], 3);
-   }
-
-   nir_def *dx01 = nir_fsub(b, nir_fmul(b, x[1], w[0]), nir_fmul(b, x[0], w[1]));
-   nir_def *dy02 = nir_fsub(b, nir_fmul(b, y[2], w[0]), nir_fmul(b, y[0], w[2]));
-   nir_def *dy01 = nir_fsub(b, nir_fmul(b, y[1], w[0]), nir_fmul(b, y[0], w[1]));
-   nir_def *dx02 = nir_fsub(b, nir_fmul(b, x[2], w[0]), nir_fmul(b, x[0], w[2]));
-
-   nir_def *d = nir_fsub(b, nir_fmul(b, dx01, dy02), nir_fmul(b, dy01, dx02));
-   nir_def *w_sign = nir_fmul(b, nir_fsign(b, w[1]), nir_fsign(b, w[2]));
-   nir_def *vp_sign = nir_fmul(b, nir_fsign(b, nir_channel(b, scale, 0)),
-                               nir_fsign(b, nir_channel(b, scale, 1)));
-
-   return nir_fmul(b, d, nir_fmul(b, w_sign, vp_sign));
-}
-
-/* 有限值原样返回，无穷与 NaN 换成 0（顶点在 w = 0 上或三角形退化时） */
-static nir_def *
-pm_finite_or_zero(nir_builder *b, nir_def *v)
-{
-   return nir_bcsel(b, nir_flt(b, nir_fabs(b, v), nir_imm_float(b, FLT_MAX)), v,
-                    nir_imm_float(b, 0.0f));
-}
-
-/* 原三角形的深度偏移，单位是窗口深度（PanVK 的 depth_bias_offset 同一算式）：
- * o = m × slope + r × units，clamp 大于 0 时不超过它、小于 0 时不低于它。m 取窗口
- * 深度对窗口 x、y 的偏导数绝对值的较大者（功能规范允许的近似）。 */
-static nir_def *
-pm_depth_bias(nir_builder *b, nir_def *const pos[3], nir_def *scale,
-              nir_def *offset, const struct panfrost_polygon_mode_key *key)
-{
-   nir_def *x[3], *y[3], *z[3];
-
-   for (unsigned i = 0; i < 3; i++) {
-      nir_def *inv_w = nir_frcp(b, nir_channel(b, pos[i], 3));
-
-      x[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 0), inv_w),
-                      nir_channel(b, scale, 0));
-      y[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 1), inv_w),
-                      nir_channel(b, scale, 1));
-      z[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 2), inv_w),
-                      nir_channel(b, scale, 2));
-   }
-
-   nir_def *x1 = nir_fsub(b, x[1], x[0]), *x2 = nir_fsub(b, x[2], x[0]);
-   nir_def *y1 = nir_fsub(b, y[1], y[0]), *y2 = nir_fsub(b, y[2], y[0]);
-   nir_def *z1 = nir_fsub(b, z[1], z[0]), *z2 = nir_fsub(b, z[2], z[0]);
-
-   nir_def *det = nir_fsub(b, nir_fmul(b, x1, y2), nir_fmul(b, y1, x2));
-   nir_def *dzdx = nir_fdiv(
-      b, nir_fsub(b, nir_fmul(b, z1, y2), nir_fmul(b, z2, y1)), det);
-   nir_def *dzdy = nir_fdiv(
-      b, nir_fsub(b, nir_fmul(b, z2, x1), nir_fmul(b, z1, x2)), det);
-
-   nir_def *m =
-      pm_finite_or_zero(b, nir_fmax(b, nir_fabs(b, dzdx), nir_fabs(b, dzdy)));
-
-   nir_def *constant = nir_imm_float(b, key->constant);
-
-   if (key->float_r) {
-      /* 浮点深度：r = 2^(e − 23)，e 是三个顶点里最大窗口深度的指数，由位形构造
-       *（指数域减 23，最小取 1，即最小的规格化数） */
-      nir_def *z_max = nir_imm_float(b, 0.0f);
-
-      for (unsigned i = 0; i < 3; i++) {
-         z_max = nir_fmax(b, z_max,
-                          pm_finite_or_zero(
-                             b, nir_fabs(b, nir_fadd(b, z[i],
-                                                    nir_channel(b, offset, 2)))));
-      }
-
-      nir_def *exponent = nir_ushr_imm(b, z_max, 23);
-      nir_def *r = nir_ishl_imm(
-         b, nir_imax(b, nir_iadd_imm(b, exponent, -23), nir_imm_int(b, 1)), 23);
-
-      constant = nir_fmul(b, constant, r);
-   }
-
-   nir_def *o = nir_fadd(b, nir_fmul_imm(b, m, key->slope), constant);
-
-   if (key->clamp > 0.0f)
-      o = nir_fmin(b, o, nir_imm_float(b, key->clamp));
-   else if (key->clamp < 0.0f)
-      o = nir_fmax(b, o, nir_imm_float(b, key->clamp));
-
-   return o;
-}
-
-/* 位置加上深度偏移 o 之后的裁剪坐标（PanVK 的 biased_position 同一写法）：窗口深度
- * 加 o 等于裁剪坐标的 z 加 (o / 缩放 z) × w。偏移前在裁剪体深度范围内的顶点偏移后仍夹
- * 在范围内（功能规范的深度偏移在裁剪之后，不会让片元被近、远平面裁掉）。缩放 z 为 0
- *（视口 MinDepth 等于 MaxDepth）时偏移无法经裁剪坐标表达，按原样搬。 */
-static nir_def *
-pm_biased_position(nir_builder *b, nir_def *pos, nir_def *o, nir_def *scale,
-                   float ndc_min)
-{
-   nir_def *z = nir_channel(b, pos, 2);
-   nir_def *w = nir_channel(b, pos, 3);
-   nir_def *fzero = nir_imm_float(b, 0.0f);
-   nir_def *scale_z = nir_channel(b, scale, 2);
-
-   nir_def *moved = nir_fadd(b, z, nir_fmul(b, nir_fdiv(b, o, scale_z), w));
-
-   nir_def *z_low = nir_fmul_imm(b, w, ndc_min);
-   nir_def *inside = nir_iand(b, nir_flt(b, fzero, w),
-                              nir_iand(b, nir_fge(b, z, z_low), nir_fge(b, w, z)));
-
-   moved = nir_bcsel(b, inside, nir_fmin(b, nir_fmax(b, moved, z_low), w),
-                     moved);
-
-   nir_def *apply = nir_fneu(b, scale_z, fzero);
-
-   return nir_vec4(b, nir_channel(b, pos, 0), nir_channel(b, pos, 1),
-                   nir_bcsel(b, apply, moved, z), w);
-}
 
 /* 写一个输出顶点的全部输出：v 是三角形里的第几个顶点（0、1、2），pos 是要写的位置
  *（已加深度偏移）。两种生成器各给一份。 */
@@ -212,7 +87,10 @@ pm_emit_triangle_polygon(nir_builder *b, nir_def *const pos[3],
 {
    nir_def *scale = nir_load_viewport_scale(b);
    nir_def *offset = nir_load_viewport_offset(b);
-   nir_def *sign = pm_screen_area_sign(b, pos, scale);
+   /* 屏幕上有向面积的符号（pan_nir_poly.c 的 pan_nir_pm_screen_area_sign）：小于 0
+    * 是屏幕上的逆时针（帧缓冲坐标 y 向下），大于 0 是顺时针 */
+   nir_def *sign = pan_nir_pm_screen_area_sign(b, pos, nir_channel(b, scale, 0),
+                                               nir_channel(b, scale, 1));
    nir_def *fzero = nir_imm_float(b, 0.0f);
 
    /* 屏幕上逆时针的有向面积小于 0。FrontCounterClockwise 为真时逆时针是正面。
@@ -228,14 +106,35 @@ pm_emit_triangle_polygon(nir_builder *b, nir_def *const pos[3],
 
    nir_push_if(b, nir_inot(b, culled));
    {
-      nir_def *o = key->bias ? pm_depth_bias(b, pos, scale, offset, key)
-                             : fzero;
+      /* 原三角形的深度偏移（pan_nir_poly.c 的 pan_nir_pm_depth_bias）：
+       * o = m × slope + r × units，再按 clamp 夹；键的四项按常量传，float_r、clamp 的
+       * 运行期选择折叠成按键的编译期分支 */
+      nir_def *o = fzero;
+
+      if (key->bias) {
+         const struct pan_nir_pm_depth_bias_params bias = {
+            .scale_x = nir_channel(b, scale, 0),
+            .scale_y = nir_channel(b, scale, 1),
+            .scale_z = nir_channel(b, scale, 2),
+            .offset_z = nir_channel(b, offset, 2),
+            .constant = nir_imm_float(b, key->constant),
+            .slope = nir_imm_float(b, key->slope),
+            .clamp = nir_imm_float(b, key->clamp),
+            .float_r = nir_imm_int(b, key->float_r ? 1 : 0),
+         };
+
+         o = pan_nir_pm_depth_bias(b, pos, &bias);
+      }
 
       for (unsigned i = 0; i < pm_vertices_per_triangle(key); i++) {
          const unsigned v = i % 3;
+         /* 位置加上深度偏移之后的裁剪坐标（pan_nir_poly.c 的
+          * pan_nir_pm_biased_position）；偏移为 0 仍按式子算（文件头最后一条差别） */
          nir_def *p = key->bias
-                         ? pm_biased_position(b, pos[v], o, scale,
-                                              key->clip_halfz ? 0.0f : -1.0f)
+                         ? pan_nir_pm_biased_position(
+                              b, pos[v], o, nir_channel(b, scale, 2),
+                              nir_imm_float(b, key->clip_halfz ? 0.0f : -1.0f),
+                              false)
                          : pos[v];
 
          write_vertex(b, v, p, data);

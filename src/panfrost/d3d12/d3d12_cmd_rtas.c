@@ -14,8 +14,8 @@
  * 否则第一次一行），之后按 d3d12_rt_rules.h 核对构建输入与四个地址的对齐（目标
  * 与草稿 256、实例描述 16、AABB 数组 8；3×4 变换的 16 字节在核对输入之内），把
  * 目标、源（更新时）、草稿与内联构建后信息的目标地址经设备的地址查找表
- * （d3d12_va_map.h）换出"堆的缓冲 + 偏移"，调后端表（d3d12_device.h 光线追踪
- * 一节）的 cmd_rt_build 录制。顶点、索引、AABB 与实例数组的地址保持 GPU 地址
+ * （d3d12_va_map.h）换出"堆的缓冲 + 偏移"，调后端表 rt 子表（d3d12_rt_backend.h 光线
+ * 追踪一节）的 cmd_rt_build 录制。顶点、索引、AABB 与实例数组的地址保持 GPU 地址
  * 原值交后端（后端表按同一约定取数）。核对或查找不通过时写一行原因（字段、
  * 原值与原因短语）、不录命令；后端失败经 d3d12_cmd_list_backend_failed 进入
  * 出错态。
@@ -72,13 +72,14 @@
 #include "d3d12_cmd_list.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_rt_batch.h"
 #include "d3d12_rt_rules.h"
 #include "d3d12_va_map.h"
 
 /* 待建批（d3d12_rt_batch.h）：RK_D3D12_RT_BATCH 为 1 时构建不再是每份各调
  * 一次后端，而是攒进命令列表持有的这一份，下一次别的写命令缓冲的命令或
- * Close 一次交出（冲刷点与日志行见 d3d12_cmd_list.c 的
+ * Close 一次交出（冲刷点与日志行见 d3d12_cmd_list_state.c 的
  * d3d12_cmd_list_rt_batch_flush）。三段地址区间是从地址起到所在堆末尾的字节
  * 数（前端只知道堆的大小，见头文件的说明），纯函数按 64 位饱和加法判相交。 */
 
@@ -524,7 +525,7 @@ rtas_build_omm(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    if (cmd_list == NULL)
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_rt_omm_build == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_rt_omm_build == NULL) {
       D3D12_LOG_ONCE("no rt omm build backend",
                      "%s: command list %p: this build has no opacity micromap "
                      "backend, the call is not recorded, report E_FAIL "
@@ -638,7 +639,7 @@ rtas_build_omm(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          goto out_free;
    }
 
-   hr = dev->backend->cmd_rt_omm_build(dev, cmdbuf, &info);
+   hr = dev->backend->rt->cmd_rt_omm_build(dev, cmdbuf, &info);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend omm build failed",
                      "%s: command list %p: backend cmd_rt_omm_build returned "
@@ -803,7 +804,7 @@ d3d12_cmd_rtas_build(
       return;
 
    /* 后端缺失：本表只回答返回码，写一行原因、按录制的失败处理。 */
-   if (dev->backend == NULL || dev->backend->cmd_rt_build == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_rt_build == NULL) {
       D3D12_LOG_ONCE("no rt build backend",
                      "%s: command list %p: this build has no raytracing "
                      "backend, the call is not recorded, report E_FAIL "
@@ -971,7 +972,7 @@ d3d12_cmd_rtas_build(
    }
 
    /* 旋钮为 0：照起点立即录，每次构建一次后端调用。 */
-   hr = dev->backend->cmd_rt_build(dev, cmdbuf, 1, &info);
+   hr = dev->backend->rt->cmd_rt_build(dev, cmdbuf, 1, &info);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend build failed",
                      "%s: command list %p: backend cmd_rt_build returned "
@@ -1064,7 +1065,7 @@ d3d12_cmd_rtas_emit_postbuild_info(
    if (!d3d12_cmd_list_recording_target(hCommandList, entry, &dev, &cmdbuf))
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_rt_postbuild_info == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_rt_postbuild_info == NULL) {
       D3D12_LOG_ONCE("no rt postbuild backend",
                      "%s: command list %p: this build has no raytracing "
                      "backend, the call is not recorded, report E_FAIL "
@@ -1142,7 +1143,7 @@ d3d12_cmd_rtas_emit_postbuild_info(
       info.source_count = 1;
       info.sources = &sources[i];
 
-      hr = dev->backend->cmd_rt_postbuild_info(dev, cmdbuf, &info);
+      hr = dev->backend->rt->cmd_rt_postbuild_info(dev, cmdbuf, &info);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("backend postbuild failed",
                         "%s: command list %p: backend cmd_rt_postbuild_info "
@@ -1190,7 +1191,7 @@ d3d12_cmd_rtas_copy(
    if (!d3d12_cmd_list_recording_target(hCommandList, entry, &dev, &cmdbuf))
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_rt_copy == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_rt_copy == NULL) {
       D3D12_LOG_ONCE("no rt copy backend",
                      "%s: command list %p: this build has no raytracing "
                      "backend, the call is not recorded, report E_FAIL "
@@ -1293,7 +1294,7 @@ d3d12_cmd_rtas_copy(
       return;
    }
 
-   hr = dev->backend->cmd_rt_copy(dev, cmdbuf, &info);
+   hr = dev->backend->rt->cmd_rt_copy(dev, cmdbuf, &info);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend copy failed",
                      "%s: command list %p: backend cmd_rt_copy returned HRESULT "

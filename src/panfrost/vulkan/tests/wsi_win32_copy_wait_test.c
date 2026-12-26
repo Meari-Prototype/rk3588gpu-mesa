@@ -9,7 +9,8 @@
  * wsi_win32_copy_wait_judge 与 wsi_win32_copy_wait_sleep_us（事件查询轮询一路，
  * 建不出栅栏时的退路）、wsi_win32_copy_wait_fence_judge 与
  * wsi_win32_copy_wait_fence_slice_ms（栅栏事件一路，改法之后正常走的一路）都是
- * static inline 的纯函数（声明在 wsi_common.h），主机上不需要 D3D11 设备与窗口。
+ * static inline 的纯函数（声明在 wsi_common_win32_rules.h，经 wsi_common.h 包含），
+ * 主机上不需要 D3D11 设备与窗口。
  * 轮询一路逐项传入：
  *
  *   GetData 的返回值：S_OK、S_FALSE、设备移除类的四个 DXGI 错误码、

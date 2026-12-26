@@ -788,6 +788,35 @@ panvk_physical_device_init(struct panvk_physical_device *device,
                    "a system scope sync add (the default is the CSG scope)");
 #endif
       device->csf.tiler.max_chunks = PANVK_CSF_TILER_MAX_CHUNKS;
+#ifdef PAN_WDDM
+      /* 一次性探针 heap_max<N>（ISS-VK-CMD-GFX-T560；kmod 的 PAN_WDDM_COHERENCY_DIAG，
+       * 见 pan_wddm_kmod.h）：块上限改为 N。环境变量没设时不读、不写，与没有这一项
+       * 时相同；内核不另截块上限，上限 127 不超出它的内核对象预留区 */
+      {
+         const char *diag_env = os_get_option(PAN_WDDM_COHERENCY_DIAG_ENV);
+
+         if (diag_env != NULL) {
+            bool diag_bad = false;
+            const unsigned diag_max =
+               pan_wddm_coherency_diag_heap_max(diag_env, &diag_bad);
+
+            if (diag_bad)
+               mesa_logw("panvk: coherency diag: %s=\"%s\" has a heap_max "
+                         "name outside heap_max%u..heap_max%u or without a "
+                         "number; it is ignored",
+                         PAN_WDDM_COHERENCY_DIAG_ENV, diag_env,
+                         (unsigned)PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MIN,
+                         (unsigned)PAN_WDDM_COHERENCY_DIAG_HEAP_MAX_MAX);
+            if (diag_max != 0) {
+               device->csf.tiler.max_chunks = diag_max;
+               mesa_logi("panvk: coherency diag heap_max%u: tiler heap max "
+                         "chunks %u instead of %u",
+                         diag_max, diag_max,
+                         (unsigned)PANVK_CSF_TILER_MAX_CHUNKS);
+            }
+         }
+      }
+#endif
    }
 
    if (arch != 10)

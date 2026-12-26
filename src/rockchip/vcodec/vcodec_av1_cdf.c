@@ -27,81 +27,7 @@
 #include <string.h>
 
 #include "vcodec_av1.h"
-
-/* 生成的数据表。维数与 vcodec_av1.h 的结构体字段逐项相同；带 [4] 的是四档
- * 系数表，按 base_q_idx 的档取其中的一份。 */
-extern const uint16_t vcodec_av1_cdf_data_partition[13][16];
-extern const uint16_t vcodec_av1_cdf_data_kf_y_mode[5][5][12];
-extern const uint16_t vcodec_av1_cdf_data_segment_pred[3];
-extern const uint16_t vcodec_av1_cdf_data_spatial_pred_seg_tree[3][7];
-extern const uint16_t vcodec_av1_cdf_data_mbskip[3];
-extern const uint16_t vcodec_av1_cdf_data_delta_q[3];
-extern const uint16_t vcodec_av1_cdf_data_delta_lf_multi[4][3];
-extern const uint16_t vcodec_av1_cdf_data_delta_lf[3];
-extern const uint16_t vcodec_av1_cdf_data_skip_mode[3];
-extern const uint16_t vcodec_av1_cdf_data_vartx_part[22][1];
-extern const uint16_t vcodec_av1_cdf_data_tx_size[4][3][2];
-extern const uint16_t vcodec_av1_cdf_data_if_y_mode[4][12];
-extern const uint16_t vcodec_av1_cdf_data_uv_mode[2][13][13];
-extern const uint16_t vcodec_av1_cdf_data_intra_inter[4];
-extern const uint16_t vcodec_av1_cdf_data_comp_inter[5];
-extern const uint16_t vcodec_av1_cdf_data_single_ref[3][6];
-extern const uint16_t vcodec_av1_cdf_data_comp_ref_type[5][1];
-extern const uint16_t vcodec_av1_cdf_data_uni_comp_ref[3][3][1];
-extern const uint16_t vcodec_av1_cdf_data_comp_ref[3][3];
-extern const uint16_t vcodec_av1_cdf_data_comp_bwdref[3][2];
-extern const uint16_t vcodec_av1_cdf_data_newmv[6];
-extern const uint16_t vcodec_av1_cdf_data_zeromv[2];
-extern const uint16_t vcodec_av1_cdf_data_refmv[9];
-extern const uint16_t vcodec_av1_cdf_data_drl[3];
-extern const uint16_t vcodec_av1_cdf_data_interp_filter[16][2];
-extern const uint16_t vcodec_av1_cdf_data_mv_joint[3];
-extern const uint16_t vcodec_av1_cdf_data_mv_class[2][10];
-extern const uint16_t vcodec_av1_cdf_data_mv_class0_fp[2][2][3];
-extern const uint16_t vcodec_av1_cdf_data_mv_fp[2][3];
-extern const uint16_t vcodec_av1_cdf_data_mv_sign[2];
-extern const uint16_t vcodec_av1_cdf_data_mv_class0_hp[2];
-extern const uint16_t vcodec_av1_cdf_data_mv_hp[2];
-extern const uint16_t vcodec_av1_cdf_data_mv_class0[2];
-extern const uint16_t vcodec_av1_cdf_data_mv_bits[2][10];
-extern const uint16_t vcodec_av1_cdf_data_obmc[22];
-extern const uint16_t vcodec_av1_cdf_data_motion_mode[22][2];
-extern const uint16_t vcodec_av1_cdf_data_inter_compound_mode[15][7];
-extern const uint16_t vcodec_av1_cdf_data_compound_type[22][1];
-extern const uint16_t vcodec_av1_cdf_data_interintra[4];
-extern const uint16_t vcodec_av1_cdf_data_interintra_mode[4][3];
-extern const uint16_t vcodec_av1_cdf_data_wedge_interintra[22];
-extern const uint16_t vcodec_av1_cdf_data_wedge_idx[22][15];
-extern const uint16_t vcodec_av1_cdf_data_palette_y_mode[7][3][1];
-extern const uint16_t vcodec_av1_cdf_data_palette_uv_mode[2][1];
-extern const uint16_t vcodec_av1_cdf_data_palette_y_size[7][6];
-extern const uint16_t vcodec_av1_cdf_data_palette_uv_size[7][6];
-extern const uint16_t vcodec_av1_cdf_data_cfl_sign[7];
-extern const uint16_t vcodec_av1_cdf_data_cfl_alpha[6][15];
-extern const uint16_t vcodec_av1_cdf_data_intrabc[1];
-extern const uint16_t vcodec_av1_cdf_data_angle_delta[8][6];
-extern const uint16_t vcodec_av1_cdf_data_filter_intra_mode[4];
-extern const uint16_t vcodec_av1_cdf_data_filter_intra[22];
-extern const uint16_t vcodec_av1_cdf_data_comp_group_idx[7][1];
-extern const uint16_t vcodec_av1_cdf_data_compound_idx[6][1];
-extern const uint16_t vcodec_av1_cdf_data_palette_y_color_index[18][8];
-extern const uint16_t vcodec_av1_cdf_data_palette_uv_color_index[18][8];
-extern const uint16_t vcodec_av1_cdf_data_tx_type_intra0[4][13][8];
-extern const uint16_t vcodec_av1_cdf_data_tx_type_intra1[4][13][4];
-extern const uint16_t vcodec_av1_cdf_data_tx_type_inter[2][4][16];
-extern const uint16_t vcodec_av1_cdf_data_txb_skip[4][5][13][1];
-extern const uint16_t vcodec_av1_cdf_data_eob_extra[4][5][2][9][1];
-extern const uint16_t vcodec_av1_cdf_data_eob16[4][2][2][4];
-extern const uint16_t vcodec_av1_cdf_data_eob32[4][2][2][8];
-extern const uint16_t vcodec_av1_cdf_data_eob64[4][2][2][8];
-extern const uint16_t vcodec_av1_cdf_data_eob128[4][2][2][8];
-extern const uint16_t vcodec_av1_cdf_data_eob256[4][2][2][8];
-extern const uint16_t vcodec_av1_cdf_data_eob512[4][2][2][16];
-extern const uint16_t vcodec_av1_cdf_data_eob1024[4][2][2][16];
-extern const uint16_t vcodec_av1_cdf_data_coeff_base_eob[4][5][2][4][2];
-extern const uint16_t vcodec_av1_cdf_data_coeff_base[4][5][2][42][4];
-extern const uint16_t vcodec_av1_cdf_data_dc_sign[4][2][3][1];
-extern const uint16_t vcodec_av1_cdf_data_coeff_br[4][5][2][21][4];
+#include "vcodec_av1_cdf_data.h"
 
 /*
  * 结构体的大小与 MV 区的偏移是硬件的约定；单测另按字节核对。
@@ -124,6 +50,147 @@ _Static_assert(VCODEC_AV1_CDF_COPY_DATA_SIZE ==
                "copy data size must cover both MV groups");
 _Static_assert(VCODEC_AV1_CDF_COPY_SIZE >= VCODEC_AV1_CDF_COPY_DATA_SIZE,
                "copy allocation must hold the data size");
+
+/* 生成表与硬件布局字段逐个对大小（表的声明在生成的 vcodec_av1_cdf_data.h）。四档系数表按一档对字段，
+ * 另核第一维是 VCODEC_AV1_CDF_Q_CTX_COUNT。生成脚本的维数与 vcodec_av1.h 不一致时这里编译失败。 */
+#define CDF_MAIN_FIELD_SIZE(f) sizeof(((VCODEC_AV1_CDF_MAIN *)0)->f)
+#define CDF_MV_FIELD_SIZE(f)   sizeof(((VCODEC_AV1_MV_CDF *)0)->f)
+_Static_assert(sizeof(vcodec_av1_cdf_data_partition) ==
+               CDF_MAIN_FIELD_SIZE(Partition), "partition");
+_Static_assert(sizeof(vcodec_av1_cdf_data_kf_y_mode) == CDF_MAIN_FIELD_SIZE(KfYMode), "kf_y_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_segment_pred) ==
+               CDF_MAIN_FIELD_SIZE(SegmentPred), "segment_pred");
+_Static_assert(sizeof(vcodec_av1_cdf_data_spatial_pred_seg_tree) ==
+               CDF_MAIN_FIELD_SIZE(SegmentTree), "spatial_pred_seg_tree");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mbskip) == CDF_MAIN_FIELD_SIZE(Mbskip), "mbskip");
+_Static_assert(sizeof(vcodec_av1_cdf_data_delta_q) == CDF_MAIN_FIELD_SIZE(DeltaQ), "delta_q");
+_Static_assert(sizeof(vcodec_av1_cdf_data_delta_lf_multi) ==
+               CDF_MAIN_FIELD_SIZE(DeltaLfMulti), "delta_lf_multi");
+_Static_assert(sizeof(vcodec_av1_cdf_data_delta_lf) == CDF_MAIN_FIELD_SIZE(DeltaLf), "delta_lf");
+_Static_assert(sizeof(vcodec_av1_cdf_data_skip_mode) == CDF_MAIN_FIELD_SIZE(SkipMode), "skip_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_vartx_part) ==
+               CDF_MAIN_FIELD_SIZE(VarTxPart), "vartx_part");
+_Static_assert(sizeof(vcodec_av1_cdf_data_tx_size) == CDF_MAIN_FIELD_SIZE(TxSize), "tx_size");
+_Static_assert(sizeof(vcodec_av1_cdf_data_if_y_mode) == CDF_MAIN_FIELD_SIZE(IfYMode), "if_y_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_uv_mode) == CDF_MAIN_FIELD_SIZE(UvMode), "uv_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_intra_inter) ==
+               CDF_MAIN_FIELD_SIZE(IntraInter), "intra_inter");
+_Static_assert(sizeof(vcodec_av1_cdf_data_comp_inter) ==
+               CDF_MAIN_FIELD_SIZE(CompInter), "comp_inter");
+_Static_assert(sizeof(vcodec_av1_cdf_data_single_ref) ==
+               CDF_MAIN_FIELD_SIZE(SingleRef), "single_ref");
+_Static_assert(sizeof(vcodec_av1_cdf_data_comp_ref_type) ==
+               CDF_MAIN_FIELD_SIZE(CompRefType), "comp_ref_type");
+_Static_assert(sizeof(vcodec_av1_cdf_data_uni_comp_ref) ==
+               CDF_MAIN_FIELD_SIZE(UniCompRef), "uni_comp_ref");
+_Static_assert(sizeof(vcodec_av1_cdf_data_comp_ref) == CDF_MAIN_FIELD_SIZE(CompRef), "comp_ref");
+_Static_assert(sizeof(vcodec_av1_cdf_data_comp_bwdref) ==
+               CDF_MAIN_FIELD_SIZE(CompBwdRef), "comp_bwdref");
+_Static_assert(sizeof(vcodec_av1_cdf_data_newmv) == CDF_MAIN_FIELD_SIZE(NewMv), "newmv");
+_Static_assert(sizeof(vcodec_av1_cdf_data_zeromv) == CDF_MAIN_FIELD_SIZE(ZeroMv), "zeromv");
+_Static_assert(sizeof(vcodec_av1_cdf_data_refmv) == CDF_MAIN_FIELD_SIZE(RefMv), "refmv");
+_Static_assert(sizeof(vcodec_av1_cdf_data_drl) == CDF_MAIN_FIELD_SIZE(Drl), "drl");
+_Static_assert(sizeof(vcodec_av1_cdf_data_interp_filter) ==
+               CDF_MAIN_FIELD_SIZE(InterpFilter), "interp_filter");
+_Static_assert(sizeof(vcodec_av1_cdf_data_obmc) == CDF_MAIN_FIELD_SIZE(Obmc), "obmc");
+_Static_assert(sizeof(vcodec_av1_cdf_data_motion_mode) ==
+               CDF_MAIN_FIELD_SIZE(MotionMode), "motion_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_inter_compound_mode) ==
+               CDF_MAIN_FIELD_SIZE(InterCompoundMode), "inter_compound_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_compound_type) ==
+               CDF_MAIN_FIELD_SIZE(CompoundType), "compound_type");
+_Static_assert(sizeof(vcodec_av1_cdf_data_interintra) ==
+               CDF_MAIN_FIELD_SIZE(InterIntra), "interintra");
+_Static_assert(sizeof(vcodec_av1_cdf_data_interintra_mode) ==
+               CDF_MAIN_FIELD_SIZE(InterIntraMode), "interintra_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_wedge_interintra) ==
+               CDF_MAIN_FIELD_SIZE(WedgeInterIntra), "wedge_interintra");
+_Static_assert(sizeof(vcodec_av1_cdf_data_wedge_idx) == CDF_MAIN_FIELD_SIZE(WedgeIdx), "wedge_idx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_y_mode) ==
+               CDF_MAIN_FIELD_SIZE(PaletteYMode), "palette_y_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_uv_mode) ==
+               CDF_MAIN_FIELD_SIZE(PaletteUvMode), "palette_uv_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_y_size) ==
+               CDF_MAIN_FIELD_SIZE(PaletteYSize), "palette_y_size");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_uv_size) ==
+               CDF_MAIN_FIELD_SIZE(PaletteUvSize), "palette_uv_size");
+_Static_assert(sizeof(vcodec_av1_cdf_data_cfl_sign) == CDF_MAIN_FIELD_SIZE(CflSign), "cfl_sign");
+_Static_assert(sizeof(vcodec_av1_cdf_data_cfl_alpha) == CDF_MAIN_FIELD_SIZE(CflAlpha), "cfl_alpha");
+_Static_assert(sizeof(vcodec_av1_cdf_data_intrabc) == CDF_MAIN_FIELD_SIZE(IntraBc), "intrabc");
+_Static_assert(sizeof(vcodec_av1_cdf_data_angle_delta) ==
+               CDF_MAIN_FIELD_SIZE(AngleDelta), "angle_delta");
+_Static_assert(sizeof(vcodec_av1_cdf_data_filter_intra_mode) ==
+               CDF_MAIN_FIELD_SIZE(FilterIntraMode), "filter_intra_mode");
+_Static_assert(sizeof(vcodec_av1_cdf_data_filter_intra) ==
+               CDF_MAIN_FIELD_SIZE(FilterIntra), "filter_intra");
+_Static_assert(sizeof(vcodec_av1_cdf_data_comp_group_idx) ==
+               CDF_MAIN_FIELD_SIZE(CompGroupIdx), "comp_group_idx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_compound_idx) ==
+               CDF_MAIN_FIELD_SIZE(CompoundIdx), "compound_idx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_y_color_index) ==
+               CDF_MAIN_FIELD_SIZE(PaletteYColorIndex), "palette_y_color_index");
+_Static_assert(sizeof(vcodec_av1_cdf_data_palette_uv_color_index) ==
+               CDF_MAIN_FIELD_SIZE(PaletteUvColorIndex), "palette_uv_color_index");
+_Static_assert(sizeof(vcodec_av1_cdf_data_tx_type_intra0) ==
+               CDF_MAIN_FIELD_SIZE(TxTypeIntra0), "tx_type_intra0");
+_Static_assert(sizeof(vcodec_av1_cdf_data_tx_type_intra1) ==
+               CDF_MAIN_FIELD_SIZE(TxTypeIntra1), "tx_type_intra1");
+_Static_assert(sizeof(vcodec_av1_cdf_data_tx_type_inter) ==
+               CDF_MAIN_FIELD_SIZE(TxTypeInter), "tx_type_inter");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_joint) == CDF_MV_FIELD_SIZE(Joint), "mv_joint");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_sign) == CDF_MV_FIELD_SIZE(Sign), "mv_sign");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_class) == CDF_MV_FIELD_SIZE(Class), "mv_class");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_class0_fp) ==
+               CDF_MV_FIELD_SIZE(Class0Fp), "mv_class0_fp");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_fp) == CDF_MV_FIELD_SIZE(Fp), "mv_fp");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_class0_hp) ==
+               CDF_MV_FIELD_SIZE(Class0Hp), "mv_class0_hp");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_hp) == CDF_MV_FIELD_SIZE(Hp), "mv_hp");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_class0) == CDF_MV_FIELD_SIZE(Class0), "mv_class0");
+_Static_assert(sizeof(vcodec_av1_cdf_data_mv_bits) == CDF_MV_FIELD_SIZE(Bits), "mv_bits");
+_Static_assert(sizeof(vcodec_av1_cdf_data_txb_skip[0]) == CDF_MAIN_FIELD_SIZE(TxbSkip), "txb_skip");
+_Static_assert(sizeof(vcodec_av1_cdf_data_txb_skip) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_txb_skip[0]), "txb_skip q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob_extra[0]) ==
+               CDF_MAIN_FIELD_SIZE(EobExtra), "eob_extra");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob_extra) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob_extra[0]), "eob_extra q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob16[0]) == CDF_MAIN_FIELD_SIZE(EobFlag16), "eob16");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob16) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob16[0]), "eob16 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob32[0]) == CDF_MAIN_FIELD_SIZE(EobFlag32), "eob32");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob32) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob32[0]), "eob32 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob64[0]) == CDF_MAIN_FIELD_SIZE(EobFlag64), "eob64");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob64) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob64[0]), "eob64 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob128[0]) == CDF_MAIN_FIELD_SIZE(EobFlag128), "eob128");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob128) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob128[0]), "eob128 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob256[0]) == CDF_MAIN_FIELD_SIZE(EobFlag256), "eob256");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob256) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob256[0]), "eob256 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob512[0]) == CDF_MAIN_FIELD_SIZE(EobFlag512), "eob512");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob512) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob512[0]), "eob512 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob1024[0]) ==
+               CDF_MAIN_FIELD_SIZE(EobFlag1024), "eob1024");
+_Static_assert(sizeof(vcodec_av1_cdf_data_eob1024) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_eob1024[0]), "eob1024 q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_base_eob[0]) ==
+               CDF_MAIN_FIELD_SIZE(CoeffBaseEob), "coeff_base_eob");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_base_eob) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_coeff_base_eob[0]), "coeff_base_eob q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_base[0]) ==
+               CDF_MAIN_FIELD_SIZE(CoeffBase), "coeff_base");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_base) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_coeff_base[0]), "coeff_base q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_dc_sign[0]) == CDF_MAIN_FIELD_SIZE(DcSign), "dc_sign");
+_Static_assert(sizeof(vcodec_av1_cdf_data_dc_sign) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_dc_sign[0]), "dc_sign q ctx");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_br[0]) == CDF_MAIN_FIELD_SIZE(CoeffBr), "coeff_br");
+_Static_assert(sizeof(vcodec_av1_cdf_data_coeff_br) ==
+               VCODEC_AV1_CDF_Q_CTX_COUNT * sizeof(vcodec_av1_cdf_data_coeff_br[0]), "coeff_br q ctx");
 
 uint32_t
 vcodec_av1_cdf_q_ctx (uint32_t BaseQIndex)

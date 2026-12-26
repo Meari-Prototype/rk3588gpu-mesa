@@ -11,7 +11,7 @@
  *
  * pfnClearUnorderedAccessViewUint（下标 5）与
  * pfnClearUnorderedAccessViewFloat（下标 6）共用 d3d12_cmd_clear_run：录制态的
- * 核对与设备、命令缓冲的取用经 d3d12_cmd_list.c 的派发入口；视图参数由 CPU
+ * 核对与设备、命令缓冲的取用经 d3d12_cmd_list_state.c 的派发入口；视图参数由 CPU
  * 句柄经描述符堆查询取回；视图的核对、元素的图案、矩形的换算与"填充还是内部
  * 计算着色器"的判定在 d3d12_uav_clear_rules.h（纯函数）；资源的核对用
  * d3d12_resource.h 的只读查询；录制经设备后端表的 cmd_fill_buffer 或
@@ -60,6 +60,7 @@
 
 #include "d3d12_cmd_clear.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_predicate.h"
@@ -291,7 +292,7 @@ d3d12_cmd_clear_feedback(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    range.base_array_layer = 0;
    range.layer_count = layers;
 
-   if (dev->backend == NULL || dev->backend->cmd_clear_color_image == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_clear_color_image == NULL) {
       D3D12_LOG_ONCE("uav clear feedback no color image backend",
                      "%s: command list %p: descriptor index %u: this build has "
                      "no clear color image backend, the feedback clear is not "
@@ -300,7 +301,7 @@ d3d12_cmd_clear_feedback(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_clear_color_image(
+   hr = dev->backend->cmd->cmd_clear_color_image(
       dev, cmdbuf, resource->texture.image, D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
       zero, &range);
    if (FAILED(hr)) {
@@ -440,7 +441,7 @@ d3d12_cmd_clear_texture(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       }
 
       if (dev->backend == NULL ||
-          dev->backend->cmd_clear_color_image == NULL) {
+          dev->backend->cmd->cmd_clear_color_image == NULL) {
          D3D12_LOG_ONCE("uav clear no color image backend",
                         "%s: command list %p: descriptor index %u: this build "
                         "has no clear color image backend, the clear is not "
@@ -449,7 +450,7 @@ d3d12_cmd_clear_texture(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_clear_color_image(
+      hr = dev->backend->cmd->cmd_clear_color_image(
          dev, cmdbuf, resource->texture.image, D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
          value.bits, &range);
       if (FAILED(hr)) {
@@ -580,7 +581,7 @@ d3d12_cmd_clear_texture(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       return;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_clear_attachments == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_clear_attachments == NULL) {
       D3D12_LOG_ONCE("uav clear no clear attachments backend",
                      "%s: command list %p: descriptor index %u: this build has "
                      "no clear attachments backend, the clear is not recorded, "
@@ -591,7 +592,7 @@ d3d12_cmd_clear_texture(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       free(rects);
       return;
    }
-   hr = dev->backend->cmd_clear_attachments(dev, cmdbuf, 1, &attachment,
+   hr = dev->backend->cmd->cmd_clear_attachments(dev, cmdbuf, 1, &attachment,
                                             rect_count, rects);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("uav clear texture attachments failed",
@@ -775,7 +776,7 @@ d3d12_cmd_clear_run(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          continue;
 
       if (plan.path == D3D12_UAV_CLEAR_PATH_FILL) {
-         if (dev->backend == NULL || dev->backend->cmd_fill_buffer == NULL) {
+         if (dev->backend == NULL || dev->backend->cmd->cmd_fill_buffer == NULL) {
             D3D12_LOG_ONCE("uav clear no fill backend",
                            "%s: command list %p: descriptor index %u: this build "
                            "has no fill backend, the clear is not recorded",
@@ -785,7 +786,7 @@ d3d12_cmd_clear_run(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
             return;
          }
          /* 计划里的偏移相对资源；交给后端的是堆的 VkBuffer 里的偏移。 */
-         hr = dev->backend->cmd_fill_buffer(dev, cmdbuf, buffer,
+         hr = dev->backend->cmd->cmd_fill_buffer(dev, cmdbuf, buffer,
                                             buffer_base + plan.offset,
                                             plan.size, plan.pattern[0]);
          if (FAILED(hr)) {

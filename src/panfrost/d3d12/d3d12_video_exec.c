@@ -35,8 +35,7 @@
  *
  * 队列对象对外不透明，本文件要读它的设备、在它的提交锁内执行、取下一个段号、记
  * 一次视频提交，以及取各上下文已等到的初始化点记录序号；这六项由 d3d12_queue.c
- * 实现，只由本文件调用，声明因此放在本文件（与 d3d12_video_area.c 把三张列表表的
- * 成员声明放在自己的文件里同一做法）。
+ * 实现，声明在 d3d12_queue_internal.h（块映射与视频解码核心也用其中几项）。
  */
 
 #include "d3d12_video_exec.h"
@@ -49,37 +48,12 @@
 #include "d3d12_device.h"
 #include "d3d12_log.h"
 #include "d3d12_queue.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_queue_rules.h"
 #include "d3d12_removed_rules.h"
 #include "d3d12_reserved.h"
 #include "d3d12_video_deferred.h"
 #include "d3d12_video_list.h"
-
-/* 队列模块交出的六项（d3d12_queue.c 实现，理由见文件头）。 */
-struct d3d12_device *
-d3d12_queue_device(const struct d3d12_queue *queue);
-
-uint64_t *
-d3d12_queue_video_init_seen(struct d3d12_queue *queue,
-                            enum d3d12_video_role role);
-
-void
-d3d12_queue_lock_submit(struct d3d12_queue *queue);
-
-void
-d3d12_queue_unlock_submit(struct d3d12_queue *queue);
-
-uint32_t
-d3d12_queue_next_video_segment(struct d3d12_queue *queue);
-
-void
-d3d12_queue_note_video_submission(struct d3d12_queue *queue, uint64_t point);
-
-/* 延后段的一份入口（d3d12_video_deferred.c 实现）：入队失败时先读 X 的当前值，再
- * 决定是否信号到段号，与工作线程同一套做法，X 不会倒退。 */
-HRESULT
-d3d12_video_exec_signal_deferred_done(struct d3d12_video_exec *ex,
-                                      uint64_t segment);
 
 /* 一批之内可用的后端视频子表；设备、后端表或视频子表不在时返回 NULL。 */
 static const struct d3d12_video_backend *

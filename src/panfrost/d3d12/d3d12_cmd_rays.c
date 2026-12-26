@@ -52,6 +52,7 @@
 #include "d3d12_cmd_root.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_rt_state_object.h"
 
 #include <stdint.h>
@@ -333,7 +334,7 @@ d3d12_cmd_rays_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    /* 重绑：当前命令缓冲里绑着的不是这条光追管线时绑一次。 */
    rebind = d3d12_cmd_list_rt_bound(list) != target->pipeline;
    if (rebind) {
-      if (dev->backend == NULL || dev->backend->cmd_bind_rt_pipeline == NULL) {
+      if (dev->backend == NULL || dev->backend->rt->cmd_bind_rt_pipeline == NULL) {
          d3d12_log_once(entry, "no ray tracing pipeline bind backend",
                         "%s: command list %p: this build has no ray tracing "
                         "pipeline bind backend, the ray dispatch is not "
@@ -342,7 +343,7 @@ d3d12_cmd_rays_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = dev->backend->cmd_bind_rt_pipeline(dev, cmdbuf, target->pipeline);
+      hr = dev->backend->rt->cmd_bind_rt_pipeline(dev, cmdbuf, target->pipeline);
       if (FAILED(hr)) {
          d3d12_log_once(entry, "ray tracing pipeline bind failed",
                         "%s: command list %p: backend cmd_bind_rt_pipeline "
@@ -359,7 +360,7 @@ d3d12_cmd_rays_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    /* 栈大小：绑了新管线之后必设一次，同一管线下状态对象里的值不同再设一次。 */
    stack_size = d3d12_cmd_list_rt_stack(list);
    if (rebind || stack_size != target->stack_size) {
-      if (dev->backend == NULL || dev->backend->cmd_set_rt_stack_size == NULL) {
+      if (dev->backend == NULL || dev->backend->rt->cmd_set_rt_stack_size == NULL) {
          d3d12_log_once(entry, "no ray tracing stack size backend",
                         "%s: command list %p: this build has no ray tracing "
                         "stack size backend, the ray dispatch is not recorded",
@@ -367,7 +368,7 @@ d3d12_cmd_rays_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = dev->backend->cmd_set_rt_stack_size(dev, cmdbuf, target->stack_size);
+      hr = dev->backend->rt->cmd_set_rt_stack_size(dev, cmdbuf, target->stack_size);
       if (FAILED(hr)) {
          d3d12_log_once(entry, "ray tracing stack size failed",
                         "%s: command list %p: backend cmd_set_rt_stack_size "
@@ -424,7 +425,7 @@ d3d12_cmd_rays_dispatch(D3D12DDI_HCOMMANDLIST hCommandList,
 
    /* 录一次 TraceRays：四块表与三维线程数原样交给后端。 */
    rays_fill_desc(pDesc, &desc);
-   if (dev->backend == NULL || dev->backend->cmd_trace_rays == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_trace_rays == NULL) {
       d3d12_log_once(entry, "no ray tracing dispatch backend",
                      "%s: command list %p: this build has no ray tracing "
                      "dispatch backend, the ray dispatch is not recorded",
@@ -432,7 +433,7 @@ d3d12_cmd_rays_dispatch(D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_trace_rays(dev, cmdbuf, &desc);
+   hr = dev->backend->rt->cmd_trace_rays(dev, cmdbuf, &desc);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "trace rays failed",
                      "%s: command list %p: backend cmd_trace_rays returned "

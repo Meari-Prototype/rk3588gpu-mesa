@@ -14,14 +14,39 @@
 #include "util/list.h"
 #include "util/simple_mtx.h"
 
+#ifdef PAN_WDDM
+/* rk3588gpu-win：带栅栏快照的缓存条目（每个缓存块一条，块从 free_bos 借出或
+ * 缓存清理时摘除）。panvk_priv_bo 由别的任务在改，快照存在这里、不改它。 */
+struct panvk_bo_pool_entry {
+   struct list_head node;
+   struct panvk_priv_bo *bo;
+   unsigned n_points;
+   struct panvk_retire_point points[PANVK_RETIRE_MAX_POINTS];
+};
+#endif
+
 struct panvk_bo_pool {
+   /* 空闲块链表（struct panvk_priv_bo 经自己的 node 挂在这里）。借出前按
+    * panvk_bo_pool_entry 的快照判定栅栏点是否都已到（见 mempool.c）。 */
    struct list_head free_bos;
+#ifdef PAN_WDDM
+   struct list_head cached_meta;
+#endif
+   /* rk3588gpu-win：缓存高水位，0 表示不按该项限量（slab 池沿用原行为）。
+    * 设备级无主池与 big_bo 池用它们防止把抖动换成显存/VA 只涨不落。 */
+   uint32_t max_bos;
+   uint64_t max_bytes;
 };
 
 static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
+#ifdef PAN_WDDM
+   list_inithead(&bo_pool->cached_meta);
+#endif
+   bo_pool->max_bos = 0;
+   bo_pool->max_bytes = 0;
 }
 
 void panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool);
@@ -44,6 +69,12 @@ struct panvk_pool_properties {
    bool needs_locking;
 
    bool prealloc;
+
+   /* rk3588gpu-win：设备级无主共享池（rw/rw_nc/exec）的缓存模式。池自己为每块
+    * 持一份引用、活块挂 pool->live_bos；最后一个使用者 free 后（引用只剩池这
+    * 一份）把块按栅栏快照收进 bo_pool，借出前判定到点才复用。为 false 时
+    * owns_bos=false 的老语义不变（给单测替身池用）。 */
+   bool cache_unowned;
 };
 
 /* Represents grow-only memory. It may be owned by the batch (OpenGL), or may
@@ -72,6 +103,8 @@ struct panvk_pool {
    /* BOs allocated by this pool */
    struct list_head bos;
    struct list_head big_bos;
+   /* rk3588gpu-win：cache_unowned 池持有的活块（每块含池自己的一份引用）。 */
+   struct list_head live_bos;
    unsigned bo_count;
 
    /* Lock used to protect allocation when the pool is shared. */
@@ -112,7 +145,23 @@ void panvk_pool_invalidate_maps(struct panvk_pool *pool);
 
 enum panvk_priv_mem_flags {
    PANVK_PRIV_MEM_OWNED_BY_POOL = BITFIELD_BIT(0),
+   /* rk3588gpu-win：第 1~2 位存 cache_unowned 设备池的池号（见
+    * enum panvk_priv_mem_pool_index），free_mem 据此把块还给该池。0 = 不是这类
+    * 句柄（自有池或无主老语义池）。 */
+   PANVK_PRIV_MEM_POOL_INDEX_SHIFT = 1,
+   PANVK_PRIV_MEM_POOL_INDEX_MASK = 0x6,
 };
+
+enum panvk_priv_mem_pool_index {
+   PANVK_DEV_MEMPOOL_NONE = 0,
+   PANVK_DEV_MEMPOOL_RW = 1,
+   PANVK_DEV_MEMPOOL_RW_NC = 2,
+   PANVK_DEV_MEMPOOL_EXEC = 3,
+};
+
+/* rk3588gpu-win：cache_unowned 设备池的句柄释放：扣掉使用者引用，若只剩池那
+ * 一份引用则按栅栏快照把块收回该池的 bo_pool 缓存。实现在 mempool.c。 */
+void panvk_pool_free_cached_mem(struct panvk_priv_bo *bo, unsigned pool_index);
 
 struct panvk_priv_mem {
    uintptr_t bo;
@@ -268,7 +317,11 @@ panvk_pool_free_mem(struct panvk_priv_mem *mem)
    uint32_t flags = panvk_priv_mem_flags(*mem);
 
    if (bo) {
-      if (likely(!(flags & PANVK_PRIV_MEM_OWNED_BY_POOL)))
+      if (unlikely(flags & PANVK_PRIV_MEM_POOL_INDEX_MASK))
+         panvk_pool_free_cached_mem(
+            bo, (flags & PANVK_PRIV_MEM_POOL_INDEX_MASK) >>
+                   PANVK_PRIV_MEM_POOL_INDEX_SHIFT);
+      else if (likely(!(flags & PANVK_PRIV_MEM_OWNED_BY_POOL)))
          panvk_priv_bo_unref(bo);
 
       memset(mem, 0, sizeof(*mem));

@@ -30,6 +30,11 @@
  *   9. 关闭插件：编译设备拆掉，离线传输未归还分配数 0、前端主机分配表为空。
  *  10. LoadLibrary 加载构建出的 rk3588gpu_d3d12plugin.dll，取 D3D12OpenCompilerDDI
  *      并重复协商与族枚举；DLL 自己写的 %TEMP%\d3d12plugin-<进程号>.log 出现。
+ *  11. 插件日志的进程号复用：同名旧文件截断重写，插件重新装载时追加
+ *      （case_log_pid_reuse）。
+ *  12. 插件日志写满之后（单测上限 1024、余量 512）：上限说明行恰好一次、其后
+ *      关键行丢弃；新原因的错误行走余量写出；运行中打开详细开关后关键行恢复
+ *      写入，关掉后按原上限仍丢弃；余量用尽时写余量说明行（case_log_cap_recover）。
  *
  * 开关原文固定成空（d3d12_caps_set_test_switches），两台机器上的能力回答一致。
  * 日志走输出钩子，不写真实日志文件（DLL 那一条除外，见上）。
@@ -133,6 +138,21 @@ static bool
 plugin_log_contains(const char *sub)
 {
    return strstr(plugin_log_buf, sub) != NULL;
+}
+
+/* 插件一侧日志里子串出现的次数，断言"恰好一次"用。 */
+static int
+plugin_log_count(const char *sub)
+{
+   const char *p = plugin_log_buf;
+   size_t n = strlen(sub);
+   int c = 0;
+
+   while ((p = strstr(p, sub)) != NULL) {
+      c++;
+      p += n;
+   }
+   return c;
 }
 
 /* ---- 对照基准：假 kmod 设备上的用户态一侧 -------------------------------- */
@@ -1427,6 +1447,84 @@ first_line_has(const char *text, const char *sub)
    return p != NULL && (nl == NULL || p < nl);
 }
 
+/* 用例 12：插件日志写满之后（与 d3d12_log_test.c 的 case_cap、
+ * case_cap_verbose_recover 同一口径）。log_begin 清掉两路日志之后设单测上限 1024、
+ * 余量 512（reset 会清它们），用普通关键行写满：上限说明行恰好一次（原文核对），
+ * 其后关键行丢弃；新原因的错误行走余量写出。运行中打开详细开关（环境变量，复核
+ * 拨到已到期）：开关行写出、上限回到真实的 64 MiB，关键行恢复写入；关掉开关后
+ * 开关行（走余量）写出、上限回到 1024，关键行仍丢弃，上限说明行全程只写一次。
+ * 最后一个个新原因写下去直到余量用尽，余量说明行（1536 字节）恰好一次，其后的
+ * 原因行与开关行同样丢弃（开关行在余量用尽之前测：用尽之后同一上限下它也丢）。
+ * 以前写满即永久丢弃（ISS-D12-LOAD-LOG-T557）。 */
+static void
+case_log_cap_recover(void)
+{
+   size_t before;
+   unsigned i;
+
+   printf("case: plugin log cap, reserve and verbose switch recovery\n");
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", NULL);
+   log_begin();
+   d3d12_plugin_log_set_test_cap_for_test(1024, 512);
+   for (i = 0; i < 40; i++)
+      d3d12_plugin_log("plugin filler line to consume the cap budget, index=%u", i);
+   CHECK(plugin_log_count(" K log cap reached (1024 bytes), further key and "
+                          "verbose lines dropped\n") == 1,
+         "the plugin log writes the cap note exactly once when a key line no "
+         "longer fits under the 1024-byte test cap");
+   before = plugin_log_len;
+   d3d12_plugin_log("after cap, plugin key line must be dropped");
+   CHECK(plugin_log_len == before &&
+            !plugin_log_contains("plugin key line must be dropped"),
+         "key lines after the cap note are dropped");
+
+   d3d12_plugin_log_reason(D3D12_PLUGIN_REASON_COMPILE_FLAGS,
+                           "after cap, plugin reason line is kept");
+   CHECK(plugin_log_contains(" E after cap, plugin reason line is kept\n"),
+         "a new reason after the cap is written as an E line from the reserve");
+
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", "1");
+   d3d12_plugin_log_expire_recheck_for_test();
+   d3d12_plugin_log("after switch on, plugin key line is written");
+   CHECK(plugin_log_count(" K verbose switch on (source env), cap=67108864\n") ==
+            1,
+         "turning the verbose switch on at run time writes the switch line "
+         "with the 64 MiB cap");
+   CHECK(plugin_log_contains(" K after switch on, plugin key line is written\n"),
+         "key lines are written again after the cap is raised");
+
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", NULL);
+   d3d12_plugin_log_expire_recheck_for_test();
+   d3d12_plugin_log("after switch off, plugin key line must be dropped");
+   CHECK(plugin_log_count(" K verbose switch off (source none), cap=1024\n") == 1,
+         "turning the verbose switch off writes the switch line with the "
+         "1024-byte test cap");
+   CHECK(!plugin_log_contains("after switch off, plugin key line must be "
+                              "dropped") &&
+            plugin_log_count("log cap reached") == 1,
+         "key lines are dropped again under the old cap and the cap note is "
+         "not written a second time");
+
+   for (i = 0; i < (unsigned)D3D12_PLUGIN_REASON_COUNT; i++) {
+      if (i == (unsigned)D3D12_PLUGIN_REASON_COMPILE_FLAGS)
+         continue;
+      d3d12_plugin_log_reason((enum d3d12_plugin_reason)i,
+                              "plugin reserve filler reason %u", i);
+   }
+   CHECK(plugin_log_count(" K log reserve reached (1536 bytes), further lines "
+                          "dropped\n") == 1,
+         "the reserve note (cap 1024 + reserve 512 = 1536 bytes) is written "
+         "exactly once when the reason lines use up the reserve");
+   CHECK(plugin_log_contains("plugin reserve filler reason") &&
+            !plugin_log_contains("plugin reserve filler reason 40\n"),
+         "reason lines are written until the reserve is used up and dropped "
+         "after it");
+
+   d3d12_plugin_log_set_test_cap_for_test(0, 0);
+   d3d12_plugin_log_reset_for_test();
+   SetEnvironmentVariableA("RK_D3D12_VERBOSE", NULL);
+}
+
 /* 用例 11：插件日志的进程号复用（与 d3d12_log_test.c 的 case_pid_reuse 同一口径）。
  * %TEMP%\d3d12plugin-<本进程号>.log 先写成同进程号旧进程留下的样子：旧版插件的
  * open 行（没有 start=）与几行原因行、汇总行（行格式照 d3d12_plugin.c）。摘掉输出
@@ -1607,6 +1705,7 @@ main(void)
 
    /* 在 case_dll 之前：DLL 卸载时不关它的日志句柄（只放行读），之后本进程的
     * 同名文件再也开不出写句柄。 */
+   case_log_cap_recover();
    case_log_pid_reuse();
    case_dll();
 

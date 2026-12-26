@@ -11,7 +11,7 @@
  * src/panfrost/compiler 的 pan_nir_poly.c，与 gallium 共用。本文件的差别：
  *   - 键里的流输出信息自己拷一遍，不问调用方的着色器结构；
  *   - 键的哈希与比较按 output_count 推出的实际字节数来算，不含结构体尾部的填充。
- * 本文件不依赖 PAN_ARCH，也不碰 Vulkan 对象：编译在 panvk_vX_device.c 里。
+ * 本文件不依赖 PAN_ARCH，也不碰 Vulkan 对象：编译在 panvk_vX_internal_gs.c 里。
  */
 // 文档：VK-GTS-XFB
 

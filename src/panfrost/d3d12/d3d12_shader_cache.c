@@ -8,7 +8,7 @@
  *
  * 缓存值 = d3d12_cache_rules.h 的条目头（魔数 D2K1、格式版本、键长、键的完整
  * 副本与配对记录，1904 字节）+ PanVK 着色器的序列化字节。查的两步与失败处理照 D3D11 前端
- * （src/gallium/frontends/d3d10umd/ShaderCache.cpp 的 PanfrostCacheGet）：先传
+ * （src/gallium/frontends/d3d10umd/d3d11/ShaderCache.cpp 的 PanfrostCacheGet）：先传
  * 空指针问长度，再传缓冲取值。运行时对没有的键返回 DXGI_ERROR_NOT_FOUND
  * （0x887A0002），这是普通的未命中：计进 misses，不写原因行；其余失败码、两次
  * 之间长度变了、头校验不过、多余长度越界、反序列化失败，都按未命中处理、计进
@@ -51,9 +51,9 @@
  * 远超一个着色器的序列化字节（本驱动的 Mali 二进制在几 KB 量级），只用来挡住
  * 损坏或回绕的长度。
  *
- * 前端不包含 Vulkan 头：PanVK 一侧的两个入口只在下面按调用的
- * 形状声明一次——句柄与缓冲按 void * 传，返回码按 32 位有符号整数收（VkResult
- * 是 32 位枚举，x64 与 ARM64 的调用约定都按整数返回）。
+ * 前端不包含 Vulkan 头，也不点名调 PanVK 一侧的入口：序列化与读回经后端表的
+ * shader_serialize 与 shader_deserialize 两项（d3d12_shader_backend.h，返回 HRESULT）。
+ * 表项为空（不带 PanVK 的档）时查与存各走"没有 PanVK 一侧"的失败行。
  *
  * 文档：D12-CACH-SHC
  */
@@ -67,30 +67,19 @@
 #include "d3d12_background.h"
 #include "d3d12_asd.h"
 #include "d3d12_device.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_log.h"
 
 #include "util/blob.h"
 #include "util/u_atomic.h"
 
-/* PanVK 一侧的两个序列化入口（src/panfrost/vulkan/panvk_d3d12.h 的着色器缓存一
- * 节）。前端不包含 Vulkan 头，按调用形状另声明一次：
- *   - 两个入口的指针参数与定义的声明逐个同宽（struct panvk_device *、
- *     struct panvk_shader * 与 struct blob *），这里按 void * 传；
- *   - 返回码是 VkResult（32 位枚举），这里按 int32_t 收，成功是 0。
- * 失败时两个入口不打印，原因由本文件按对象与字段写。
+/* 序列化与读回经后端表的两项（d3d12_shader_backend.h 的 shader_serialize 与
+ * shader_deserialize，PanVK 一侧的实现在 d3d12_shader_panvk.c）。失败时 PanVK
+ * 一侧不打印，原因由本文件按对象与字段写；返回码按 HRESULT 写进原因行。
  *
- * 没有编 Vulkan 驱动时（-Dvulkan-drivers 不含 panfrost，meson.build 的
- * D3D12_WITH_PANVK_DEVICE 为假）两个入口不存在：不声明，查与存各走"没有 PanVK
- * 一侧"的失败行，本文件因此不引 PanVK 的符号，DLL 在不带 Vulkan 驱动的档也能
- * 链接。 */
-#ifdef D3D12_WITH_PANVK_DEVICE
-int32_t
-panvk_d3d12_shader_serialize(void *device, void *shader, void *out);
-
-int32_t
-panvk_d3d12_shader_deserialize(void *device, const void *data, size_t size,
-                               void **out_shader);
-#endif
+ * 没有编 Vulkan 驱动时（-Dvulkan-drivers 不含 panfrost）后端表不装这两项：查与存
+ * 各走"没有 PanVK 一侧"的失败行。本文件不引 PanVK 的符号，DLL 在不带 Vulkan 驱动
+ * 的档也能链接。 */
 
 /* 缓存值的长度上限：条目头加上 16 MiB 的序列化字节。超过按未命中处理并写一行
  * 原因（数据来自进程外，长度可以是任意的 64 位数）。 */
@@ -436,7 +425,8 @@ d3d12_shader_cache_lookup_0118(struct d3d12_device *dev,
    enum d3d12_cache_check check;
    void *shader = NULL;
    HRESULT hr;
-   int32_t result;
+   HRESULT result;
+   bool no_backend;
 
    hRTObject = d3d12_shader_cache_rt_object_0118(hRTPipelineState);
    memset(&object, 0, sizeof(object));
@@ -583,33 +573,38 @@ d3d12_shader_cache_lookup_0118(struct d3d12_device *dev,
       d3d12_cache_header_read_pair(metadata_buf, (size_t)metadata.ValueSize,
                                    out_record);
 
-#ifdef D3D12_WITH_PANVK_DEVICE
-   result = panvk_d3d12_shader_deserialize(dev->logical_device, object_buf,
-                                           (size_t)object.ValueSize, &shader);
-#else
-   result = 1; /* 本档没有 PanVK 一侧，与反序列化失败同样处理 */
-#endif
+   /* 读回经后端表的 shader_deserialize；表项为空（不带 PanVK 的档）时与反序列化
+    * 失败同样按未命中处理，写"没有 PanVK 一侧"的原因行。 */
+   no_backend =
+      dev->backend == NULL || dev->backend->shader->shader_deserialize == NULL;
+   if (no_backend)
+      result = E_FAIL;
+   else
+      result = dev->backend->shader->shader_deserialize(
+         dev, object_buf, (size_t)object.ValueSize, &shader);
    free(object_buf);
    free(metadata_buf);
-   if (result != 0 || shader == NULL) {
+   if (FAILED(result) || shader == NULL) {
       d3d12_shader_cache_count_inc(
          dev, D3D12_SHADER_CACHE_COUNT_LOOKUP_FAILURES, false);
-#ifdef D3D12_WITH_PANVK_DEVICE
-      D3D12_SHADER_CACHE_LOG_0118("shader cache 0118: deserialize failed",
-                     "d3d12_shader_cache_lookup: shader cache 0118: the serialized "
-                     "shader (%llu bytes) did not deserialize (VkResult %d), "
-                     "device %p, key %llu bytes: miss, the shader is compiled",
-                     (unsigned long long)object_capacity, (int)result, (void *)dev,
-                     (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#else
-      D3D12_SHADER_CACHE_LOG_0118("shader cache 0118: no PanVK backend",
-                     "d3d12_shader_cache_lookup: shader cache 0118: this build has "
-                     "no PanVK device backend (the DLL links no Vulkan driver), "
-                     "object code %llu bytes, device %p, key %llu bytes: miss, "
-                     "the shader is compiled",
-                     (unsigned long long)object_capacity, (void *)dev,
-                     (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#endif
+      if (!no_backend) {
+         D3D12_SHADER_CACHE_LOG_0118("shader cache 0118: deserialize failed",
+                        "d3d12_shader_cache_lookup: shader cache 0118: the "
+                        "serialized shader (%llu bytes) did not deserialize "
+                        "(HRESULT 0x%08lx), device %p, key %llu bytes: miss, the "
+                        "shader is compiled",
+                        (unsigned long long)object_capacity,
+                        (unsigned long)result, (void *)dev,
+                        (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      } else {
+         D3D12_SHADER_CACHE_LOG_0118("shader cache 0118: no PanVK backend",
+                        "d3d12_shader_cache_lookup: shader cache 0118: this build "
+                        "has no PanVK device backend (the DLL links no Vulkan "
+                        "driver), object code %llu bytes, device %p, key %llu "
+                        "bytes: miss, the shader is compiled",
+                        (unsigned long long)object_capacity, (void *)dev,
+                        (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      }
       d3d12_shader_cache_unused_0118(dev, hRTObject, key);
       return false;
    }
@@ -679,7 +674,8 @@ d3d12_shader_cache_lookup_paired(struct d3d12_device *dev,
    void *shader = NULL;
    enum d3d12_cache_check check;
    HRESULT hr;
-   int32_t result;
+   HRESULT result;
+   bool no_backend;
 
    if (out_shader != NULL)
       *out_shader = NULL;
@@ -845,38 +841,43 @@ d3d12_shader_cache_lookup_paired(struct d3d12_device *dev,
    if (out_record != NULL)
       d3d12_cache_header_read_pair(value, (size_t)value_len, out_record);
 
-#ifdef D3D12_WITH_PANVK_DEVICE
-   result = panvk_d3d12_shader_deserialize(
-      dev->logical_device, value + D3D12_CACHE_HEADER_BYTES,
-      (size_t)(value_len - D3D12_CACHE_HEADER_BYTES), &shader);
-#else
-   result = 1; /* 本档没有 PanVK 一侧，与反序列化失败同样处理 */
-#endif
+   /* 读回经后端表的 shader_deserialize；表项为空（不带 PanVK 的档）时与反序列化
+    * 失败同样按未命中处理，写"没有 PanVK 一侧"的原因行。 */
+   no_backend =
+      dev->backend == NULL || dev->backend->shader->shader_deserialize == NULL;
+   if (no_backend)
+      result = E_FAIL;
+   else
+      result = dev->backend->shader->shader_deserialize(
+         dev, value + D3D12_CACHE_HEADER_BYTES,
+         (size_t)(value_len - D3D12_CACHE_HEADER_BYTES), &shader);
    free(value);
-   if (result != 0 || shader == NULL) {
+   if (FAILED(result) || shader == NULL) {
       d3d12_shader_cache_count_inc(
          dev, D3D12_SHADER_CACHE_COUNT_LOOKUP_FAILURES, false);
-#ifndef D3D12_WITH_PANVK_DEVICE
-      d3d12_log_once("d3d12_shader_cache_lookup", "no PanVK backend",
-                     "d3d12_shader_cache_lookup: this build has no PanVK device "
-                     "backend (the DLL links no Vulkan driver), the value is %llu "
-                     "bytes after the %llu-byte header, device %p, key %llu "
-                     "bytes: the cache is treated as a miss and the shader is "
-                     "compiled",
-                     (unsigned long long)(value_len - D3D12_CACHE_HEADER_BYTES),
-                     (unsigned long long)D3D12_CACHE_HEADER_BYTES, (void *)dev,
-                     (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#else
-      d3d12_log_once("d3d12_shader_cache_lookup", "deserialize failed",
-                     "d3d12_shader_cache_lookup: the serialized shader (%llu "
-                     "bytes after the %llu-byte header) did not deserialize "
-                     "(VkResult %d), device %p, key %llu bytes: the cache is "
-                     "treated as a miss and the shader is compiled",
-                     (unsigned long long)(value_len -
-                                          D3D12_CACHE_HEADER_BYTES),
-                     (unsigned long long)D3D12_CACHE_HEADER_BYTES, (int)result,
-                     (void *)dev, (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#endif
+      if (no_backend) {
+         d3d12_log_once("d3d12_shader_cache_lookup", "no PanVK backend",
+                        "d3d12_shader_cache_lookup: this build has no PanVK "
+                        "device backend (the DLL links no Vulkan driver), the "
+                        "value is %llu bytes after the %llu-byte header, device "
+                        "%p, key %llu bytes: the cache is treated as a miss and "
+                        "the shader is compiled",
+                        (unsigned long long)(value_len -
+                                             D3D12_CACHE_HEADER_BYTES),
+                        (unsigned long long)D3D12_CACHE_HEADER_BYTES,
+                        (void *)dev, (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      } else {
+         d3d12_log_once("d3d12_shader_cache_lookup", "deserialize failed",
+                        "d3d12_shader_cache_lookup: the serialized shader (%llu "
+                        "bytes after the %llu-byte header) did not deserialize "
+                        "(HRESULT 0x%08lx), device %p, key %llu bytes: the cache "
+                        "is treated as a miss and the shader is compiled",
+                        (unsigned long long)(value_len -
+                                             D3D12_CACHE_HEADER_BYTES),
+                        (unsigned long long)D3D12_CACHE_HEADER_BYTES,
+                        (unsigned long)result, (void *)dev,
+                        (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      }
       return false;
    }
 
@@ -958,36 +959,40 @@ d3d12_shader_cache_prepare(struct d3d12_device *dev,
    struct blob payload;
    unsigned char *value = NULL;
    size_t total;
-   int32_t result;
+   HRESULT result;
+   bool no_backend;
 
    memset(out, 0, sizeof(*out));
    out->hRTPipelineState = hRTPipelineState;
    blob_init(&payload);
-#ifdef D3D12_WITH_PANVK_DEVICE
-   result = panvk_d3d12_shader_serialize(dev->logical_device, shader, &payload);
-#else
-   result = 1; /* 本档没有 PanVK 一侧，与序列化失败同样处理 */
-#endif
-   if (result != 0 || payload.size == 0) {
+   /* 序列化经后端表的 shader_serialize；表项为空（不带 PanVK 的档）时与序列化
+    * 失败同样不存，写"没有 PanVK 一侧"的原因行。 */
+   no_backend = dev->backend == NULL || dev->backend->shader->shader_serialize == NULL;
+   if (no_backend)
+      result = E_FAIL;
+   else
+      result = dev->backend->shader->shader_serialize(dev, shader, &payload);
+   if (FAILED(result) || payload.size == 0) {
       d3d12_shader_cache_count_inc(dev, D3D12_SHADER_CACHE_COUNT_STORE_FAILURES,
                                    true);
-#ifndef D3D12_WITH_PANVK_DEVICE
-      d3d12_log_once("d3d12_shader_cache_store", "no PanVK backend",
-                     "d3d12_shader_cache_store: this build has no PanVK device "
-                     "backend (the DLL links no Vulkan driver), inline, shader "
-                     "%p, device %p, key %llu bytes: nothing is stored and the "
-                     "compiled shader is still used",
-                     shader, (void *)dev,
-                     (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#else
-      d3d12_log_once("d3d12_shader_cache_store", "serialize failed",
-                     "d3d12_shader_cache_store: the shader %p did not serialize "
-                     "(VkResult %d, %llu bytes), inline, device %p, key %llu "
-                     "bytes: nothing is stored and the compiled shader is still "
-                     "used",
-                     shader, (int)result, (unsigned long long)payload.size,
-                     (void *)dev, (unsigned long long)D3D12_CACHE_KEY_BYTES);
-#endif
+      if (no_backend) {
+         d3d12_log_once("d3d12_shader_cache_store", "no PanVK backend",
+                        "d3d12_shader_cache_store: this build has no PanVK "
+                        "device backend (the DLL links no Vulkan driver), "
+                        "inline, shader %p, device %p, key %llu bytes: nothing "
+                        "is stored and the compiled shader is still used",
+                        shader, (void *)dev,
+                        (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      } else {
+         d3d12_log_once("d3d12_shader_cache_store", "serialize failed",
+                        "d3d12_shader_cache_store: the shader %p did not "
+                        "serialize (HRESULT 0x%08lx, %llu bytes), inline, device "
+                        "%p, key %llu bytes: nothing is stored and the compiled "
+                        "shader is still used",
+                        shader, (unsigned long)result,
+                        (unsigned long long)payload.size, (void *)dev,
+                        (unsigned long long)D3D12_CACHE_KEY_BYTES);
+      }
       blob_finish(&payload);
       return false;
    }

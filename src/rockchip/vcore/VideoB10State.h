@@ -9,7 +9,7 @@
  *    与行距、紧凑区转 P010 时每层两次绘制的矩形与源尺寸、CPU 参照拆包。
  *
  *    VDPU381 的 10 位输出只有 RK 紧凑 10 位，P010 解码纹理每层在两个 P010 平面
- *    之后另有紧凑区（布局在 VideoFormat.h 的 vfmtComputeLayout）。解码单元写
+ *    之后另有紧凑区（布局在 VideoFormatLayout.h 的 vfmtComputeLayout）。解码单元写
  *    紧凑区，每帧解完由公共层的 VideoCoreB10Convert 在 3D 上下文上画两次（亮度、色度）转成
  *    P010。着色器的整数拆包与本头的 b10Sample 逐位相同：两者都按下面同一条
  *    规则取样本，单测按本头核对手算字节，着色器按同一算式写。

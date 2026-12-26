@@ -26,7 +26,7 @@
  * PAN_ARCH。生成后不做驱动的预处理：调用方编译前要对它运行一次 preprocess_nir。
  *
  * 按驱动的方式编出来之后，着色器只读一个 8 字节的推常量字：图形 sysval 里
- * mesh.heap_cell 那一个（panvk_vX_shader.c 的 panvk_mesh_load_sysval）。派发时只需
+ * mesh.heap_cell 那一个（panvk_vX_shader_variants.c 的 panvk_mesh_load_sysval）。派发时只需
  * 写这 8 字节，取值是 heap 描述符单元的地址。
  *
  * 返回生成的 NIR；内存不够时为 NULL（nir_builder 无法创建着色器）。

@@ -7,7 +7,9 @@
  * 假 kmod 设备的队列与同步部分（模块文档 rk3588gpu-win/docs/d3d12/testing/unit-harness/）。
  * 只供单测：把建拆上下文、提交、监视栅栏、GPU/CPU 信号与等待、tiler heap 与组
  * 状态的 Escape 补进一张假传输表，并把分配与 Lock2 包一层，让每块分配有自己的
- * 内存。硬件队列五项不补：本模块只走关闭硬件调度的路径。
+ * 内存。提交另把 RKG_SUB_PRIV 深拷贝进记录表，映射 GPU 虚拟地址也包一层记下
+ * 分配句柄与起点，用例据此按地址读回各子队列的流。硬件队列五项不补：本模块只走
+ * 关闭硬件调度的路径。
  *
  * 单线程用，不加锁。计数、复位与失败注入的入口见同名头文件。
  */
@@ -38,6 +40,8 @@ static NTSTATUS (*orig_destroy_allocation2)(void *ctx,
                                             D3DKMT_DESTROYALLOCATION2 *args,
                                             uint64_t h_rt_resource);
 static NTSTATUS (*orig_lock2)(void *ctx, D3DKMT_LOCK2 *args);
+static NTSTATUS (*orig_map_gpu_va)(void *ctx,
+                                   D3DDDI_MAPGPUVIRTUALADDRESS *args);
 
 struct fake_alloc {
    uint32_t handle;
@@ -47,6 +51,22 @@ struct fake_alloc {
 
 static struct fake_alloc allocs[D3D12_FAKE_KMOD_QUEUE_ALLOCS];
 static uint32_t alloc_count;
+
+/* 一次映射：分配句柄、映射起点（GPU 虚拟地址）、分配内的起始页与页数 */
+struct fake_map {
+   uint32_t handle;
+   uint64_t va;
+   uint64_t offset_pages;
+   uint64_t size_pages;
+};
+
+static struct fake_map maps[D3D12_FAKE_KMOD_QUEUE_MAPS];
+static uint32_t map_count;
+
+/* 提交的 RKG_SUB_PRIV 记录 */
+static struct d3d12_fake_kmod_queue_submit_rec
+   submit_recs[D3D12_FAKE_KMOD_QUEUE_SUBMIT_RECS];
+static uint32_t submit_rec_count;
 
 struct fake_fence {
    bool used;
@@ -86,6 +106,18 @@ static void
 alloc_release(uint32_t handle)
 {
    struct fake_alloc *a = alloc_find(handle);
+
+   /* 这块分配的映射一并去掉（表满时没登记内存的分配也有映射记录）。删除时保持
+    * 其余记录的先后：按地址查时新的映射优先。 */
+   for (uint32_t i = 0; i < map_count;) {
+      if (maps[i].handle == handle) {
+         memmove(&maps[i], &maps[i + 1],
+                 (map_count - i - 1) * sizeof(maps[0]));
+         map_count--;
+      } else {
+         i++;
+      }
+   }
 
    if (a == NULL)
       return;
@@ -154,15 +186,46 @@ event_add(uint8_t kind, uint64_t hcontext, uint32_t object, uint64_t value)
    };
 }
 
-/* 提交只计数，另记一次提交事件（等待与提交的次序由用例核对） */
+/* 深拷贝一次提交的 RKG_SUB_PRIV（原结构在传输返回后失效）。私有数据不是
+ * RKG_SUB_PRIV 时只记上下文，has_priv 为假。表满之后不记。 */
+static void
+submit_rec_add(const D3DKMT_SUBMITCOMMAND *args, uint64_t hcontext)
+{
+   struct d3d12_fake_kmod_queue_submit_rec *rec;
+
+   if (submit_rec_count >= D3D12_FAKE_KMOD_QUEUE_SUBMIT_RECS)
+      return;
+   rec = &submit_recs[submit_rec_count++];
+   memset(rec, 0, sizeof(*rec));
+   rec->hcontext = hcontext;
+   if (args == NULL || args->pPrivateDriverData == NULL ||
+       args->PrivateDriverDataSize < sizeof(RKG_SUB_PRIV))
+      return;
+
+   const RKG_SUB_PRIV *priv = args->pPrivateDriverData;
+
+   if (priv->Magic != RKG_SUB_PRIV_MAGIC)
+      return;
+   rec->has_priv = true;
+   rec->flags = priv->Flags;
+   rec->queue_count = priv->QueueCount;
+   for (uint32_t i = 0;
+        i < priv->QueueCount && i < D3D12_FAKE_KMOD_QUEUE_SUB_QUEUES; i++) {
+      rec->queues[i].queue_index = priv->Queues[i].QueueIndex;
+      rec->queues[i].stream_addr = priv->Queues[i].StreamAddr;
+      rec->queues[i].stream_size = priv->Queues[i].StreamSize;
+   }
+}
+
+/* 提交计数，另记一次提交事件（等待与提交的次序由用例核对）与 RKG_SUB_PRIV */
 static NTSTATUS
 fake_submit_command(void *ctx, D3DKMT_SUBMITCOMMAND *args, uint64_t hcontext)
 {
    (void)ctx;
-   (void)args;
 
    if (fail_submit != 0)
       return fail_submit;
+   submit_rec_add(args, hcontext);
    event_add(D3D12_FAKE_KMOD_QUEUE_EVENT_SUBMIT, hcontext, 0u, 0u);
    stats.submits++;
    return 0;
@@ -177,10 +240,10 @@ fake_submit_command_markers(void *ctx, D3DKMT_SUBMITCOMMAND *args,
                             const struct pan_wddm_submit_markers *markers)
 {
    (void)ctx;
-   (void)args;
 
    if (fail_submit != 0)
       return fail_submit;
+   submit_rec_add(args, hcontext);
 
    if (markers != NULL) {
       if (marker_call_count < D3D12_FAKE_KMOD_QUEUE_MARKER_CALLS) {
@@ -465,6 +528,29 @@ fake_wrap_destroy_allocation2(void *ctx, D3DKMT_DESTROYALLOCATION2 *args,
    return nt;
 }
 
+/* 映射 GPU 虚拟地址：原表项仍然调用（它定映射起点），成功后记下分配句柄、
+ * 起点与页数。同一分配重复映射时各记一条；表满时丢最旧的一条。 */
+static NTSTATUS
+fake_wrap_map_gpu_va(void *ctx, D3DDDI_MAPGPUVIRTUALADDRESS *args)
+{
+   NTSTATUS nt = orig_map_gpu_va != NULL ? orig_map_gpu_va(ctx, args) : 0;
+
+   if (nt == 0 && args != NULL) {
+      /* 表满时丢最旧的一条：按地址查只关心最近的映射。 */
+      if (map_count == ARRAY_SIZE(maps)) {
+         memmove(&maps[0], &maps[1], (map_count - 1) * sizeof(maps[0]));
+         map_count--;
+      }
+      maps[map_count++] = (struct fake_map){
+         .handle = args->hAllocation,
+         .va = args->VirtualAddress,
+         .offset_pages = args->OffsetInPages,
+         .size_pages = args->SizeInPages,
+      };
+   }
+   return nt;
+}
+
 /* Lock2：原表项仍然调用，成功后把 pData 换成这块分配自己的内存 */
 static NTSTATUS
 fake_wrap_lock2(void *ctx, D3DKMT_LOCK2 *args)
@@ -495,6 +581,8 @@ d3d12_fake_kmod_queue_fill(struct pan_wddm_xport *xport)
       orig_destroy_allocation2 = xport->destroy_allocation2;
    if (xport->lock2 != fake_wrap_lock2)
       orig_lock2 = xport->lock2;
+   if (xport->map_gpu_virtual_address != fake_wrap_map_gpu_va)
+      orig_map_gpu_va = xport->map_gpu_virtual_address;
 
    xport->create_context_virtual = fake_create_context_virtual;
    xport->destroy_context = fake_destroy_context;
@@ -513,6 +601,7 @@ d3d12_fake_kmod_queue_fill(struct pan_wddm_xport *xport)
    xport->create_allocation2 = fake_wrap_create_allocation2;
    xport->destroy_allocation2 = fake_wrap_destroy_allocation2;
    xport->lock2 = fake_wrap_lock2;
+   xport->map_gpu_virtual_address = fake_wrap_map_gpu_va;
 
    /* 硬件队列五项保持空：建、拆、提交、提交等待与提交信号，关闭硬件调度的路径 */
    xport->create_hw_queue = NULL;
@@ -600,6 +689,10 @@ d3d12_fake_kmod_queue_reset(void)
    event_count = 0;
    memset(marker_calls, 0, sizeof(marker_calls));
    marker_call_count = 0;
+   memset(maps, 0, sizeof(maps));
+   map_count = 0;
+   memset(submit_recs, 0, sizeof(submit_recs));
+   submit_rec_count = 0;
 
    next_context = 1;
    next_tiler_heap = 1;
@@ -661,4 +754,54 @@ const struct d3d12_fake_kmod_queue_marker_call *
 d3d12_fake_kmod_queue_marker_call(int i)
 {
    return i >= 0 && (uint32_t)i < marker_call_count ? &marker_calls[i] : NULL;
+}
+
+int
+d3d12_fake_kmod_queue_submit_rec_count(void)
+{
+   return (int)submit_rec_count;
+}
+
+const struct d3d12_fake_kmod_queue_submit_rec *
+d3d12_fake_kmod_queue_submit_rec(int i)
+{
+   return i >= 0 && (uint32_t)i < submit_rec_count ? &submit_recs[i] : NULL;
+}
+
+void
+d3d12_fake_kmod_queue_submit_recs_reset(void)
+{
+   memset(submit_recs, 0, sizeof(submit_recs));
+   submit_rec_count = 0;
+}
+
+const void *
+d3d12_fake_kmod_queue_va_to_host(uint64_t va, uint64_t *out_avail)
+{
+   if (out_avail != NULL)
+      *out_avail = 0;
+
+   /* 新的映射优先：同一段地址先后映射过不同的分配时（前一台设备拆掉之后地址
+    * 窗口复用），取最后一次。映射的分配已经没有自己的内存时接着往前找。 */
+   for (uint32_t k = map_count; k > 0; k--) {
+      const struct fake_map *m = &maps[k - 1];
+      const uint64_t span = m->size_pages * 4096ull;
+
+      if (va < m->va || va - m->va >= span)
+         continue;
+
+      const struct fake_alloc *a = alloc_find(m->handle);
+      const uint64_t offset = m->offset_pages * 4096ull + (va - m->va);
+
+      if (a == NULL || a->mem == NULL || offset >= a->size)
+         continue;
+      if (out_avail != NULL) {
+         const uint64_t to_map_end = span - (va - m->va);
+         const uint64_t to_alloc_end = a->size - offset;
+
+         *out_avail = to_map_end < to_alloc_end ? to_map_end : to_alloc_end;
+      }
+      return (const uint8_t *)a->mem + offset;
+   }
+   return NULL;
 }

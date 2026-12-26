@@ -1604,7 +1604,7 @@ static int panfrost_wait_context_fence_point(struct panfrost_context *ctx,
  * 重建（panfrost_context_reinit）由调用方在收尾之后做：重建走建上下文的 init 批，重建
  * 失败按上下文丢失收尾。
  * 限制：第 0 步只覆盖本上下文记着的等待（fence_server_sync 排的跨进程等待）。作业被
- * 另一类永不满足的等待扣住时——提交前排在组上的等别的上下文栅栏（pan_csf.c 的
+ * 另一类永不满足的等待扣住时——提交前排在组上的等别的上下文栅栏（pan_csf_wddm.c 的
  * csf_submit_gpu_wait，等待集合不在这里的表里）与分页点——没有可推的对象，销毁组是
  * 作废这些等待后返回还是一直等它们，仍未在开发板验证；若是一直等，调用线程在 CPU
  * 等待超时之后仍停在销毁组这一步 [推断]，上板判据见
@@ -2046,6 +2046,13 @@ panfrost_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    panfrost_resource_context_init(gallium);
    panfrost_shader_context_init(gallium);
+   /* 紧接着着色器钩子装几何着色器模拟（pan_gs.c）与细分（pan_tess.c）的钩子，次序
+    * 不变。pan_shader.c 经 ctx->sw_geom_ops 调几何着色器一侧，不直接依赖这两个文件 */
+   panfrost_gs_context_init(gallium); /* GS 默认打开（v10+），RK_GS=0 时不挂 GS 钩子 */
+
+   /* 外壳与域两个阶段的钩子。与 GS 同一个开关（v10 且 RK_GS 不
+    * 为 0），关时七个钩子都不挂，前端判空后拒绝建这两个阶段的着色器 */
+   panfrost_tess_context_init(gallium);
    panfrost_afbc_context_init(ctx);
 
    gallium->stream_uploader = u_upload_create_default(gallium);
@@ -2119,7 +2126,7 @@ panfrost_wait_context_fence_point(struct panfrost_context *ctx, uint64_t point,
 
    /* CPU 等待返回 0 不等于读数到点。pan_wddm_fence_wait_from_cpu 只复核
     * TDR 饱和值，不复核读数；pan_fence_wait_test 的 pending_cases 里就有"等待返回 0
-    * 而读数落后于点"这一组。读回路径（pan_resource.c 的 panfrost_ptr_map_wait_readback）
+    * 而读数落后于点"这一组。读回路径（pan_resource_wddm.c 的 panfrost_ptr_map_wait_readback）
     * 拿这里的返回值决定交不交出映射，只看返回码就会在作业写完之前读，读到 CTS 预填
     * 的 0xffffdead / 0xacdcacdc。因此按 pan_fence_wait.h 的判定收尾：到点才算完成，
     * 读数落后就再等一轮，设备丢失 / 提交失败 / 超时按失败返回。 */
@@ -2507,7 +2514,7 @@ panfrost_context_reinit(struct panfrost_context *ctx)
     * 组、tiler heap 句柄清零（pan_csf.c 的 csf_release_context_objects），
     * is_init 保持 false，建批与交批入口见它早退。
     * 故障注入：PAN_WDDM_TEST_FAIL_REINIT=1 时重建第一步就按失败处理，复现
-    * 上下文丢失；触发点见 pan_csf.c 的 csf_test_fail_reinit_fire。 */
+    * 上下文丢失；触发点见 pan_csf_wddm.c 的 csf_test_fail_reinit_fire。 */
    const char *inject = debug_get_option("PAN_WDDM_TEST_FAIL_REINIT", NULL);
    int ret;
 

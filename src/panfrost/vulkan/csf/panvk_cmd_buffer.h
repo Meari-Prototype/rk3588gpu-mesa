@@ -250,18 +250,22 @@ struct panvk_cs_subqueue_context {
       /* 描述符数组里的层数：多视图时是启用的视图个数，不是最高视图号加一。 */
       uint32_t layer_count;
       /* 增量渲染的诊断记录（PANVK_DEBUG=tiler_oom_diag，布局见
-       * panvk_tiler_oom_diag.h）。只在片元子队列的上下文里有效；开关关闭时四项
-       * 都是 0，处理程序不读写它们。
-       *   diag_rounds_left：还能记录的轮数，处理程序每记一轮减一；
+       * panvk_tiler_oom_diag.h，64 轮的环）。只在片元子队列的上下文里有效；开关
+       * 关闭时五项都是 0，处理程序与发片元作业的命令流不读写它们。五项合计 32 字节，
+       * 与改成环之前相同：其后 debug、cond_render_flag、poly_heap_* 的偏移由普通命令流
+       * 按 offsetof 读，不许变（下面的 static_assert）。
+       *   diag_slots_left：到回绕还剩几格，处理程序每记一轮减一，为 0 时下一轮写回
+       *   diag_base；
+       *   diag_seq：下一轮的轮序号（从 1 起，单调递增）；
        *   diag_next：下一轮记录的地址；
        *   diag_release：本轮第二段（交还之前的完成块指针）的写入位置，处理程序
-       *   入口写，轮数用完时等于 diag_trash；
-       *   diag_trash：丢弃区的地址。 */
-      uint32_t diag_rounds_left;
-      uint32_t diag_pad;
+       *   入口写；时间戳按它的负偏移写（PANVK_TILER_OOM_DIAG_REL）；
+       *   diag_base：诊断缓冲的起点（环的第 0 格；通道末尾小环在它之后固定偏移）。 */
+      uint32_t diag_slots_left;
+      uint32_t diag_seq;
       uint64_t diag_next;
       uint64_t diag_release;
-      uint64_t diag_trash;
+      uint64_t diag_base;
    } tiler_oom_ctx;
    struct {
       struct {
@@ -297,6 +301,21 @@ static_assert(offsetof(struct panvk_cs_subqueue_context, poly_heap_state) >
               "poly heap addresses must follow cond_render_flag");
 static_assert(sizeof(struct panvk_cs_subqueue_context) % 64 == 0,
               "subqueue context must stay 64-byte aligned");
+/* tiler_oom_ctx 的诊断字段改成环时总大小不变（ISS-VK-CMD-GFX-T560）：其后各字段的
+ * 偏移与整个结构的大小锁在改之前的值上，不带诊断的普通命令流逐字节不变。 */
+static_assert(offsetof(struct panvk_cs_subqueue_context, tiler_oom_ctx.diag_base) +
+                 sizeof(uint64_t) ==
+              offsetof(struct panvk_cs_subqueue_context, debug),
+              "the tiler OOM diag fields must end where debug starts");
+static_assert(offsetof(struct panvk_cs_subqueue_context, debug) == 0xe0,
+              "debug must stay at +0xe0");
+static_assert(offsetof(struct panvk_cs_subqueue_context, cond_render_flag) == 0xe8,
+              "cond_render_flag must stay at +0xe8");
+static_assert(offsetof(struct panvk_cs_subqueue_context, poly_heap_state) == 0xf0 &&
+                 offsetof(struct panvk_cs_subqueue_context, poly_heap_buffer) == 0xf8,
+              "poly_heap_state / poly_heap_buffer must stay at +0xf0 / +0xf8");
+static_assert(sizeof(struct panvk_cs_subqueue_context) == 0x100,
+              "the subqueue context must stay 256 bytes");
 
 /* 堆描述符单元（各命令缓冲自己的 struct poly_heap，内核经它的 base/bottom/size
  * 分块）的 CPU 侧初值：base 录制期填 0，执行时由清零命令流从子队列上下文的
@@ -330,6 +349,11 @@ struct panvk_cs_deps {
       struct cs_index cond_value;
    } dst[PANVK_SUBQUEUE_COUNT];
    bool needs_layout_transitions;
+
+   /* rk3588gpu-win：emit_barrier 不把空着的 VT/FRAG 当成休眠（不推迟、不从源侧
+    * 去掉）。事件复位用：要等的 WaitEvents 可能在更早的命令缓冲里，空流上的
+    * 进度号加法排在那条流之前的工作之后，仍是有效的等待对象。 */
+   bool keep_all_streams;
 };
 
 enum panvk_sb_ids {
@@ -845,6 +869,15 @@ struct panvk_cmd_buffer {
        * 流。随 state 一起由命令缓冲的复位与开始清零。 */
       bool has_gfx_work;
 
+      /* rk3588gpu-win：三流模式。置上之后这张命令缓冲回到"每个命令缓冲固定三条
+       * 流"的录法：屏障源侧不收窄、不把空的 VT/FRAG 当成可推迟的目标或排除出等待
+       * 源、结尾三条流都写进度号并发结束指令（见 panvk_cmd_query_ts.h 三个判据的
+       * force 参数）。置上的那一刻 VT/FRAG 上已推迟的等待当场落地。D3D12 的 Blt
+       * 呈现置它（panvk_d3d12_internal_cmd_present_order）：内核把 Blt 挂在子队列 0
+       * 的环上、排在这次提交的 VT 流之后，关闭时的全屏障必须真正落到 VT 上，让它等齐
+       * 计算与片元两条子队列。只增不减，随 state 一起由复位与开始清零。 */
+      bool force_all_streams;
+
       /* rk3588gpu-win：本命令缓冲（含它执行的次级命令缓冲）实际写过时间戳的子队列
        * 掩码（bit = enum panvk_subqueue_id）。收尾的等待（finish_queries）只对这个
        * 掩码里非信息子队列的那些子队列发同步：没写过时间戳的子队列上等它的进度号
@@ -1114,6 +1147,13 @@ void panvk_per_arch(cmd_fb_barrier)(struct panvk_cmd_buffer *cmdbuf);
 void panvk_per_arch(cmd_flush_pending_sync)(struct panvk_cmd_buffer *cmdbuf,
                                             enum panvk_subqueue_id subqueue);
 
+/* rk3588gpu-win：emit_barrier 与 cmd_flush_pending_sync 共用的两个发射助手，实现在 panvk_vX_cmd_sync.c。 */
+void panvk_per_arch(emit_pending_progress_sync)(struct panvk_cmd_buffer *cmdbuf,
+                                                uint32_t subqueue);
+void panvk_per_arch(emit_cache_flush)(struct panvk_cmd_buffer *cmdbuf,
+                                      uint32_t subqueue, struct cs_builder *b,
+                                      struct panvk_cache_flush_info cache_flush);
+
 /* rk3588gpu-win：flush_sync_points 的导出入口（命令缓冲末尾、执行次级命令缓冲前
  * 以及主机单测直接调用）：把相对的进度号增量写进各条活跃流的进度号寄存器，空流
  * 的增量攒到 pending_progress_sync。 */
@@ -1137,6 +1177,13 @@ VkResult panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf,
  * 分配失败返回 0，调用方按原因丢弃这次绘制；地址为 0 之后不会再用，下一次调用
  * 重新分配。 */
 uint64_t panvk_per_arch(cmd_poly_heap_cell)(struct panvk_cmd_buffer *cmdbuf);
+
+/* rk3588gpu-win：把一个堆描述符单元的 base 补写成执行队列堆的起点、bottom 清零，
+ * 录在顶点/分块子队列上（说明见定义处）。cmd_init_poly_heap 第一次用单元时调，
+ * CmdExecuteCommands 为次级命令缓冲补发清零时也调。这三个函数定义在
+ * csf/panvk_vX_cmd_poly_heap.c。 */
+void panvk_per_arch(cmd_reset_poly_heap_cell)(struct panvk_cmd_buffer *cmdbuf,
+                                              uint64_t cell);
 
 /* rk3588gpu-win：在当前录制点切段——三个子队列同时结束当前命令流、换上新的根块，结束
  * 的部分记进段表，提交时每段单独一个包。只能在主命令缓冲的顶层录制点调用，且不在
@@ -1516,16 +1563,40 @@ void panvk_per_arch(cs_copy_ir_fbd)(
 
 struct drm_panthor_csif_info;
 
+/* tiler OOM 异常处理程序交接时的次序（ISS-VK-CMD-GFX-T560；各自防什么见
+ * cs_emit_tiler_oom_handler 里交接循环上方的注释）。B 是缺省；A 与 OLD 只供开发板
+ * 对照，由 PAN_WDDM_COHERENCY_DIAG 的 oom_order_a、oom_order_old 选
+ * （lib/kmod/pan_wddm_kmod.h，取值与那里的 PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_*
+ * 相同）。 */
+enum panvk_tiler_oom_order {
+   PANVK_TILER_OOM_ORDER_B = 0,
+   PANVK_TILER_OOM_ORDER_A = 1,
+   PANVK_TILER_OOM_ORDER_OLD = 2,
+};
+
+static inline const char *
+panvk_tiler_oom_order_name(enum panvk_tiler_oom_order order)
+{
+   switch (order) {
+   case PANVK_TILER_OOM_ORDER_A:
+      return "a";
+   case PANVK_TILER_OOM_ORDER_OLD:
+      return "old";
+   default:
+      return "b";
+   }
+}
+
 /* 生成一个 tiler OOM 异常处理程序（片元子队列在平铺器堆用满时执行的增量渲染）。
  * 只用命令流接口的寄存器数与迭代记分板掩码，不读设备的其余状态，单测可以在主机
  * 内存里生成同一份程序。返回程序的字节数；超出 handler_mem 的容量时构造器无效，
  * 由调用方判定。diag_enabled 为真时程序多出两段写诊断记录的指令
- * （panvk_tiler_oom_diag.h），为假时程序里没有它们。 */
+ * （panvk_tiler_oom_diag.h），为假时程序里没有它们。order 选交接时的次序。 */
 size_t panvk_per_arch(cs_emit_tiler_oom_handler)(
    const struct drm_panthor_csif_info *csif_info, uint16_t all_iters_mask,
    struct cs_buffer handler_mem, bool has_zs_ext, uint32_t rt_count,
-   bool tracing_enabled, bool diag_enabled, bool *valid,
-   uint32_t *dump_region_size);
+   bool tracing_enabled, bool diag_enabled, enum panvk_tiler_oom_order order,
+   bool *valid, uint32_t *dump_region_size);
 #endif /* PAN_ARCH >= 10 */
 
 #endif /* PANVK_CMD_BUFFER_H */

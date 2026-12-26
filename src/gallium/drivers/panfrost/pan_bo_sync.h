@@ -26,11 +26,11 @@
  *   - 栅栏读数饱和（TDR 值）表示设备丢失：这一项永远不算完成，等待按失败返回。
  *
  * 记录的容量固定为 PAN_BO_SYNC_SLOTS 项。放新的一项之前先去掉已经完成的项；仍然
- * 放不下时调用方先在 CPU 上等任一项完成再放（pan_bo.c 的 panfrost_bo_note_access），
+ * 放不下时调用方先在 CPU 上等任一项完成再放（pan_bo_wddm.c 的 panfrost_bo_note_access），
  * 不丢记录。
  *
  * 纯函数，只依赖标准头。栅栏持有者只当不透明指针比较，引用计数由调用方管：
- * pan_bo.c 与主机单测 pan_bo_sync_test.c 调用同一份。
+ * pan_bo_wddm.c 与主机单测 pan_bo_sync_test.c 调用同一份。
  */
 // 文档：D3D-GAL-FLUSH、UMC-KMOD-SYNC
 
@@ -223,8 +223,8 @@ pan_bo_sync_wait_set_merge(struct pan_bo_sync_wait_item *items, uint32_t count,
 
 /* ------------------------------------------------------------------------
  * 驱动循环一层：去掉已完成项、CPU 等待、记一次访问、收 GPU 等待集合与 GPU 等待
- * 分批。pan_bo.c（panfrost_bo_wait、panfrost_bo_note_access、
- * panfrost_bo_collect_gpu_waits）与 pan_csf.c（csf_submit_gpu_wait）调这一层，
+ * 分批。pan_bo.c（panfrost_bo_wait）、pan_bo_wddm.c（panfrost_bo_note_access、
+ * panfrost_bo_collect_gpu_waits）与 pan_csf_wddm.c（csf_submit_gpu_wait）调这一层，
  * 主机单测 pan_bo_sync_test.c 用假栅栏与假持有者驱动同一份。锁、栅栏读数、引用
  * 计数与等待原语经 struct pan_bo_sync_ops 传入。
  *

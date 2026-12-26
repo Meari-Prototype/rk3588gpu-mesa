@@ -108,6 +108,13 @@ if host_machine.system() == 'windows' and (with_gallium_panfrost or with_panfros
 endif
 if with_gallium_panfrost or with_gallium_lima or with_panfrost_vk or with_tools.contains('panfrost')
   subdir('panfrost')
+  # rk3588gpu-win：d3d10umd 与 gallium panfrost 不链各自前端库的纯逻辑单测登记在这两个 hosttest 目录。
+  # 主档（-Dgallium-drivers= 为空）不进 src/gallium，所以从这里进；要在 src/panfrost 之后（用到它定义的变量），
+  # 条件与 src/panfrost/lib/kmod/meson.build 的测试段相同（处理过 kmod 目录、x64 主机、开了单测）。
+  if with_tests and host_machine.cpu_family() == 'x86_64' and is_variable('libpankmod_lib')
+    subdir('gallium/frontends/d3d10umd/hosttest')
+    subdir('gallium/drivers/panfrost/hosttest')
+  endif
 endif
 if with_microsoft_clc or with_gallium_d3d12 or with_spirv_to_dxil or with_microsoft_vk
   subdir('microsoft')

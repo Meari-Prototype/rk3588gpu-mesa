@@ -22,6 +22,7 @@
 
 #include "rk3588gpu_wddm.h"
 #include "vcodec_layout.h"
+#include "vcodec_wtab.h"
 
 /* 位深：Main 为 8 位，Main10 为 10 位；10 位是 RK 紧凑 10 位（每 4 像素
  * 5 字节），不是 P010。 */
@@ -389,12 +390,22 @@ typedef struct VCODEC_HEVC_ERROR {
  * 库内部用：把写表层的出错结果（vcodec_wtab.h 的 VCODEC_WTAB_ERROR）转成
  * VCODEC_HEVC_ERROR：Code 为 VCODEC_HEVC_REJ_WTAB，Field、Value、Reg 原样带回，
  * SubCode 取写表层的原因码。返回 VCODEC_HEVC_REJ_WTAB；Err 可省（NULL）。
- * 入口与参考层共用这一份。
+ * 入口与参考层共用这一份，写成头里的 static inline：两个 .c 不再互调（rockchip
+ * 零环）。
  */
-struct VCODEC_WTAB_ERROR;
-uint32_t
+static inline uint32_t
 vcodec_hevc_reject_wtab (VCODEC_HEVC_ERROR *Err,
-                         const struct VCODEC_WTAB_ERROR *W);
+                         const struct VCODEC_WTAB_ERROR *W)
+{
+   if (Err != NULL) {
+      Err->Code    = VCODEC_HEVC_REJ_WTAB;
+      Err->Field   = W->Field;
+      Err->Value   = W->Value;
+      Err->Reg     = W->Reg;
+      Err->SubCode = W->Code;
+   }
+   return VCODEC_HEVC_REJ_WTAB;
+}
 
 /*
  * 写私有表的静态部分：按规范 9.3.2.2 把导入的 initValue 生成 CABAC 表，写到

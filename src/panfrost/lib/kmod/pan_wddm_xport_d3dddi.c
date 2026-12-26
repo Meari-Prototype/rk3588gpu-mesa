@@ -1847,6 +1847,13 @@ const struct pan_wddm_xport pan_wddm_xport_d3dddi = {
     * 退路记录改用运行时适配器句柄作键，见 pan_wddm_xport.h 的 va_share_key */
    .va_share_key = pan_wddm_xport_d3dddi_rt_adapter_key,
    .update_gpu_virtual_address = rt_update_gpu_virtual_address,
+   /* 前端收得到 pfnTrimResidencySet，设备开驻留管理；运行时没有导出/打开同步
+    * 对象的回调，共享栅栏拒绝。拆设备时摘呈现登记表，组号经本传输的表查运行时
+    * 上下文 */
+   .kind = PAN_WDDM_KMOD_XPORT_D3DDDI,
+   .caps = PAN_WDDM_XPORT_CAP_RESIDENCY | PAN_WDDM_XPORT_CAP_NO_SHARED_FENCE,
+   .dev_destroyed = pan_wddm_xport_d3dddi_dev_destroyed,
+   .ctx_lookup = pan_wddm_xport_d3dddi_ctx_lookup,
 };
 
 void *

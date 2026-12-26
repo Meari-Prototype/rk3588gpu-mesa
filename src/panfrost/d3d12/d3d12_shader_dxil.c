@@ -65,6 +65,17 @@
 
 #include "dxil_spirv_c.h"
 
+/* 缓存键的编译器标识取生成头的三个版本号（d3d12_cache_rules.h）：构建时由
+ * d3d12/meson.build 从上面这份翻译库头取出。本文件在前端库里，每个 d3d12 构建都编，
+ * 而且本来就包含完整的翻译库头，因此在这里核对两者一致；升级翻译库而构建目录没有
+ * 重新配置时在这里编译失败，不让缓存键带着旧版本号。 */
+#include "d3d12_dxil_spirv_version.h"
+
+_Static_assert(D3D12_DXIL_SPV_API_VERSION_MAJOR == DXIL_SPV_API_VERSION_MAJOR &&
+                  D3D12_DXIL_SPV_API_VERSION_MINOR == DXIL_SPV_API_VERSION_MINOR &&
+                  D3D12_DXIL_SPV_API_VERSION_PATCH == DXIL_SPV_API_VERSION_PATCH,
+               "d3d12_dxil_spirv_version.h does not match dxil_spirv_c.h; reconfigure the build directory");
+
 /* 补丁输入的几何段（InputPatch<T, N>）要用打过本项目补丁的翻译库：补丁在
  * dxil_spirv_c.h 里定义下面的宏。源码树 subprojects 里的拷贝没打补丁时在编译期
  * 报错，不编出一个运行时拒绝补丁输入的驱动。 */

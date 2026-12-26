@@ -24,7 +24,7 @@
  * hAdapter/hDevice）。D3DKMT 调用全部改走传输表 struct pan_wddm_xport
  * （pan_wddm_xport.h；Windows 档 KMT 传输 pan_wddm_xport_kmt，Linux 来宾档
  * dxcore 传输 pan_wddm_xport_dxcore）Escape
- * 信封助手合一为 pan_wddm_kmod_esc_send（pan_wddm_kmod.c，priv.h 声明）——
+ * 信封助手合一为 pan_wddm_kmod_esc_send（pan_wddm_kmod_util.c，priv.h 声明）——
  * 0xC0A 的组按 D3DKMT_ESCAPE.hContext 定位（driver/escape.c 核
  * RKG_CONTEXT 的 Magic/Device 后取 C->Group，wddm.h；不带 hContext
  * 驱动收到 NULL、回 EINVAL），hContext 是 uint64_t 中立句柄由传输填
@@ -783,29 +783,19 @@ pan_wddm_kmod_group_destroy(struct pan_kmod_dev *dev, uint32_t hcontext)
  * 传输的组句柄本身就是内核句柄，没有运行时那一层）。两条回调路线各有一张组句柄
  * 表：回调传输的表在它自己的上下文里（D3D10/11 用它），D3D12 的回调传输把核心层
  * 回调交出的运行时上下文登记进内嵌的那张回调传输表，因此按组号查的是同一张表。
- * 其余（NULL / 非 wddm 后端 / KMT 传输）一律 NULL。 */
+ * 查法经传输表的 ctx_lookup 槽：两条回调路线各填自己的入口，没有运行时这一层的
+ * 传输（KMT、dxcore、离线）不填。其余（NULL / 非 wddm 后端 / 表里没填）一律 NULL。 */
 void *
 pan_wddm_kmod_group_runtime_handle(const struct pan_kmod_dev *dev,
                                    uint32_t hcontext)
 {
-#ifdef _WIN32
    const struct pan_wddm_kmod_dev *wdev;
 
    if (!dev || dev->ops != &pan_wddm_kmod_ops)
       return NULL;
    wdev = to_wddm_dev(dev);
-   if (wdev->xport == &pan_wddm_xport_d3dddi)
-      return pan_wddm_xport_d3dddi_ctx_lookup(wdev->xctx, hcontext);
-   if (wdev->xport == &pan_wddm_xport_d3d12)
-      return pan_wddm_xport_d3d12_ctx_lookup(wdev->xctx, hcontext);
-   return NULL;
-#else
-   /* Linux 来宾档不编回调传输（pan_wddm_xport_d3dddi.c），没有运行时
-    * HANDLE 这一层；引用该传输的符号会留下未定义符号，所以这里直接回 NULL。 */
-   (void)dev;
-   (void)hcontext;
-   return NULL;
-#endif
+   return wdev->xport->ctx_lookup ? wdev->xport->ctx_lookup(wdev->xctx, hcontext)
+                                  : NULL;
 }
 
 /* 打开时一条流的队列提交入参：结构、记录里的队列句柄、取到的进度值与系统

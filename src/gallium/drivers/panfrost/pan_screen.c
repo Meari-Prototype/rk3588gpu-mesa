@@ -597,7 +597,7 @@ panfrost_init_shader_caps(struct panfrost_screen *screen)
        *
        * 域与顶点、几何阶段同一待遇：写外部内存的域由绘制选路改走细分链之后
        * 的几何链，域的软件变体作几何链第一步，一个索引一次调用、写每个域点
-       * 一次（pan_cmdstream.c 的 panfrost_tess_draw_vbo 与 pan_sidefx.h）；写
+       * 一次（pan_cmdstream_tess.c 的 panfrost_tess_draw_vbo 与 pan_sidefx.h）；写
        * 内存的顶点阶段同样改走几何链。外壳改写成计算程序，与计算同一待遇。
        * 几何着色器模拟关着时三段都报 0：那时没有几何链可走。
        *

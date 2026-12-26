@@ -6,8 +6,10 @@
 /*
  * VideoFormat_test.cpp --
  *    rk3588gpu-win 布局与换算的逐值单测。
- *    编译：仅标准头 + Windows SDK（DXGI_FORMAT 来自 <windows.h> 间接的
- *    <dxgiformat.h>）。meson test 名 d3d10umd_video_format。
+ *    编译：标准头 + Windows SDK（DXGI_FORMAT 来自 <windows.h> 间接的
+ *    <dxgiformat.h>），另含主仓库 driver/ 的 rk_yuv420_layout.h、
+ *    rk_yuv420_vectors.h 与契约头（经 VideoFormatLayout.h）。meson test 名
+ *    d3d10umd_video_format。
  * 文档：VID-D11V-FMT
  */
 #include <windows.h>
@@ -16,6 +18,8 @@
 #include <string.h>
 #include <math.h>
 #include "VideoFormat.h"
+#include "VideoFormatLayout.h"
+#include "rk_yuv420_vectors.h"     /* 与内核 test/core/test_mem.c 共用的 NV12、P010 布局向量表 */
 #include "VideoProcessorState.h"   /* 视频处理的格式表（kFormatOutput）：与 CheckFormatSupport 对照 */
 
 static int g_fail = 0;
@@ -857,51 +861,33 @@ static void test_logical_and_aligned_height_320x240(void)
    CHECK(vfmtPlaneExtent(info, 320, 240, 2, &w, &h) == 0 && w == 0 && h == 0);
 }
 
-/* 共享 NV12 与 P010 的两平面布局：与内核 test/hosttest_core.c 的"NV12 与 P010
- * 两平面布局"一表逐行相同（主仓库 driver/surfdesc.h 的 RkgSurfYuvLayout）。本驱动
- * 建资源时把 vfmtComputeLayout 的行距写进 RKG_SURF_PRIV.Pitch，内核按它与
- * BIND_DECODER 位算色度起点与总长；两端算出的色度起点、行距、紧凑行距与总长必须
- * 一致，层大小（按 4 KiB 取整）等于内核表的分配大小。带 BIND_DECODER 的 P010 的
- * 总长含紧凑区。开发板上还没有记下 NV12 与 P010 的 RKG_SURF_PRIV 原值，BindFlags
- * 另按 SDK 输入 0 与全 1。 */
+/* 共享 NV12 与 P010 的两平面布局：向量表是主仓库 driver/rk_yuv420_vectors.h 的
+ * RkgYuv420Vectors，内核 test/core/test_mem.c 的 TestSurfdesc 用同一张表核
+ * driver/surfdesc.h 的 RkgSurfYuvLayout。本驱动建资源时把 vfmtComputeLayout 的行距
+ * 写进 RKG_SURF_PRIV.Pitch，内核按它与 BIND_DECODER 位算色度起点与总长；两端算出
+ * 的色度起点、行距、紧凑行距与总长必须等于表中的值，层大小（按 4 KiB 取整）等于
+ * 表中的分配大小。带 BIND_DECODER 的 P010 的总长含紧凑区。表的字段说明见那份头。 */
 static void test_shared_nv12_layout_matches_kernel(void)
 {
-   static const struct {
-      uint32_t fmt, w, h, bind, pitch, aligned_h;
-      uint64_t chroma, compact, total, alloc;
-   } nv[] = {
-      { 103u, 1920u, 1080u, 0x28u,  2048u, 1080u, 2211840ull, 0u, 3317760ull, 3317760ull },
-      { 103u, 1920u, 1080u, 0x208u, 2048u, 1088u, 2228224ull, 0u, 3342336ull, 3342336ull },
-      { 103u, 1280u, 720u,  0x28u,  1280u, 720u,  921600ull,  0u, 1382400ull, 1384448ull },
-      { 103u, 3840u, 2160u, 0x200u, 3840u, 2176u, 8355840ull, 0u, 12533760ull, 12533760ull },
-      { 103u, 64u,   64u,   0u,     256u,  64u,   16384ull,   0u, 24576ull,   24576ull },
-      { 103u, 352u,  288u,  0x200u, 512u,  320u,  163840ull,  0u, 245760ull,  245760ull },
-      { 103u, 640u,  360u,  0xFFFFFFFFu, 768u, 384u, 294912ull, 0u, 442368ull, 442368ull },
-      { 104u, 1920u, 1080u, 0x28u,  3840u, 1080u, 4147200ull, 0u,    6220800ull,  6221824ull },
-      { 104u, 1920u, 1080u, 0x208u, 3840u, 1088u, 4177920ull, 2560u, 10444800ull, 10444800ull },
-      { 104u, 1280u, 720u,  0x28u,  2560u, 720u,  1843200ull, 0u,    2764800ull,  2764800ull },
-      { 104u, 3840u, 2160u, 0x200u, 7680u, 2176u, 16711680ull, 4864u, 40943616ull, 40943616ull },
-      { 104u, 64u,   64u,   0u,     256u,  64u,   16384ull,   0u,    24576ull,    24576ull },
-      { 104u, 352u,  288u,  0x200u, 768u,  320u,  245760ull,  512u,  614400ull,   614400ull },
-      { 104u, 640u,  360u,  0xFFFFFFFFu, 1280u, 384u, 491520ull, 1024u, 1327104ull, 1327104ull },
-   };
-   for (size_t i = 0; i < sizeof nv / sizeof nv[0]; ++i) {
-      const struct VfmtInfo *info = vfmtGetInfo(nv[i].fmt);
+   CHECK(RKG_YUV420_VECTOR_COUNT == 14);
+   for (size_t i = 0; i < RKG_YUV420_VECTOR_COUNT; ++i) {
+      const RKG_YUV420_VECTOR *nv = &RkgYuv420Vectors[i];
+      const struct VfmtInfo *info = vfmtGetInfo(nv->Fmt);
       struct VfmtLayout L;
-      const int decoder = (nv[i].bind & 0x200u) != 0u;
-      vfmtComputeLayout(info, nv[i].w, nv[i].h, 1, decoder, &L);
-      CHECK(L.row_pitch == nv[i].pitch);
-      CHECK(L.aligned_height == nv[i].aligned_h);
-      CHECK(L.plane_offset[1] == nv[i].chroma);
-      CHECK(L.compact_pitch == nv[i].compact);
+      const int decoder = (nv->Bind & RKG_YUV420_BIND_DECODER) != 0u;
+      vfmtComputeLayout(info, nv->W, nv->H, 1, decoder, &L);
+      CHECK(L.row_pitch == nv->Pitch);
+      CHECK(L.aligned_height == nv->AlignedH);
+      CHECK(L.plane_offset[1] == nv->Chroma);
+      CHECK(L.compact_pitch == nv->Compact);
       const uint64_t end = L.compact_pitch != 0
          ? L.compact_offset[1] + L.compact_pitch * (L.aligned_height / 2)
          : L.plane_offset[1] + L.row_pitch * (L.aligned_height / 2);
-      CHECK(end == nv[i].total);
-      CHECK(L.slice_size == nv[i].alloc);
+      CHECK(end == nv->Total);
+      CHECK(L.slice_size == nv->Alloc);
       /* 创建方写的就是本驱动的行距：按它重排时布局不变。 */
       struct VfmtLayout K = L;
-      CHECK(vfmtLayoutWithPitch(info, nv[i].w, 1, nv[i].pitch, &K) == 1);
+      CHECK(vfmtLayoutWithPitch(info, nv->W, 1, nv->Pitch, &K) == 1);
       CHECK(memcmp(&K, &L, sizeof K) == 0);
    }
 
@@ -950,6 +936,25 @@ static void test_shared_nv12_layout_matches_kernel(void)
    vfmtComputeLayout(yuy2, 64, 64, 1, 0, &L);
    CHECK(vfmtLayoutWithPitch(yuy2, 64, 1, 512, &L) == 1);
    CHECK(L.row_pitch == 512 && L.plane_offset[1] == 0 && L.slice_size == align4096(512ull * 64ull));
+}
+
+/* 紧凑区一行的字节数：本头留下的 vfmtCompactRowBytes（VideoB10State.h 用它）与主仓库
+ * driver/rk_yuv420_layout.h 的 RkgYuv420CompactRowBytes 是同一条式子，两份在 0～16384
+ * 上逐值相同，另核 32 位宽的上界（64 位乘法不溢出）。紧凑行距也与内核一份逐值相同。 */
+static void test_compact_row_bytes_matches_kernel(void)
+{
+   uint32_t row_bytes_diff = 0, pitch_diff = 0;
+   for (uint32_t w = 0; w <= 16384u; ++w) {
+      if (vfmtCompactRowBytes(w) != RkgYuv420CompactRowBytes(w))
+         ++row_bytes_diff;
+      if (align256(vfmtCompactRowBytes(w)) != RkgYuv420CompactPitch(w))
+         ++pitch_diff;
+   }
+   CHECK(row_bytes_diff == 0);
+   CHECK(pitch_diff == 0);
+   CHECK(vfmtCompactRowBytes(0xFFFFFFFFu) == RkgYuv420CompactRowBytes(0xFFFFFFFFu));
+   CHECK(RkgYuv420CompactRowBytes(0xFFFFFFFFu) == 5368709119ull);
+   CHECK(RkgYuv420CompactRowBytes(1920u) == 2400u && RkgYuv420CompactPitch(1920u) == 2560u);
 }
 
 /* 枚举值逐个与 SDK 的 dxgiformat.h 对照：视图兼容表按运行时交来的真实 DXGI 值
@@ -1364,6 +1369,7 @@ int main(void)
    test_init_data_rejects();
    test_board_decoder_surface_sizes();
    test_shared_nv12_layout_matches_kernel();
+   test_compact_row_bytes_matches_kernel();
    test_cpu_mappable_decoder_layout();
    test_d3d12_layout_table();
    test_d3d12_layout_against_decoder_layout();

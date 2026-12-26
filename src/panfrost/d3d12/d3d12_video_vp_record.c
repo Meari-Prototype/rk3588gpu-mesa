@@ -55,6 +55,7 @@
 #include "d3d12_video_vp.h"
 
 #include "d3d12_adapter.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_cmd_predicate.h"
@@ -67,6 +68,7 @@
 #include "d3d12_resource.h"
 #include "d3d12_texture.h"
 #include "d3d12_texture_rules.h"
+#include "d3d12_video_backend.h"
 #include "d3d12_video_facts.h"
 #include "d3d12_video_queue_rules.h"
 #include "d3d12_video_res.h"
@@ -428,14 +430,14 @@ vp_barrier(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
 {
    HRESULT hr;
 
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("vp no barrier backend",
                      "pfnProcessFrame: this build has no barrier backend, the "
                      "%s barrier is not recorded", what);
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return 0;
    }
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, src_stages, src_access,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, src_stages, src_access,
                                   dst_stages, dst_access);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("vp barrier failed",
@@ -541,7 +543,7 @@ d3d12_video_vp_record_bob(struct d3d12_cmd_list *list,
 
    pool = d3d12_cmd_list_pool(list);
    if (pool == NULL || dev->backend == NULL ||
-       dev->backend->cmd_update_buffer == NULL) {
+       dev->backend->cmd->cmd_update_buffer == NULL) {
       D3D12_LOG_ONCE("vp bob no pool or update backend",
                      "pfnProcessFrame: bob record missing pool %p or backend",
                      (void *)pool);
@@ -638,7 +640,7 @@ d3d12_video_vp_record_bob(struct d3d12_cmd_list *list,
    params_output = params_address + sizeof(layer);
    memcpy(params_cpu, &layer, sizeof(layer));
    memcpy(params_cpu + sizeof(layer), &output, sizeof(output));
-   hr = dev->backend->cmd_update_buffer(dev, cmdbuf, params_buffer,
+   hr = dev->backend->cmd->cmd_update_buffer(dev, cmdbuf, params_buffer,
                                         params_offset, params_size, params_cpu);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("vp bob params update",
@@ -744,14 +746,14 @@ vp_image_copy(struct d3d12_device *dev, void *cmdbuf, int to_buffer,
    region.image_extent[2] = depth;
 
    if (to_buffer) {
-      if (dev->backend->cmd_copy_image_to_buffer == NULL)
+      if (dev->backend->cmd->cmd_copy_image_to_buffer == NULL)
          return E_FAIL;
-      return dev->backend->cmd_copy_image_to_buffer(dev, cmdbuf, image, buffer,
+      return dev->backend->cmd->cmd_copy_image_to_buffer(dev, cmdbuf, image, buffer,
                                                     1u, &region);
    }
-   if (dev->backend->cmd_copy_buffer_to_image == NULL)
+   if (dev->backend->cmd->cmd_copy_buffer_to_image == NULL)
       return E_FAIL;
-   return dev->backend->cmd_copy_buffer_to_image(dev, cmdbuf, buffer, image,
+   return dev->backend->cmd->cmd_copy_buffer_to_image(dev, cmdbuf, buffer, image,
                                                  1u, &region);
 }
 
@@ -1584,8 +1586,17 @@ vp_process_frame_core(
          memset(&eff_in[i].InputStream[0].ReferenceInfo, 0,
                 sizeof(eff_in[i].InputStream[0].ReferenceInfo));
 
-#ifdef D3D12_WITH_PANVK_DEVICE
-         if (deint_plan.base_valid && deint_plan.use_iep2) {
+         /* IEP2 三项（取会话、取资源、开硬件段）的实现在 PanVK 一侧的库里，经视频
+          * 子表调用：三项都在才走这一段，缺一项按无 PanVK 档跳过，由下面按计划的
+          * 退回原因写行、退回 bob。 */
+         const struct d3d12_video_backend *iep2_video =
+            dev != NULL && dev->backend != NULL ? dev->backend->video : NULL;
+         const bool iep2_entries =
+            iep2_video != NULL && iep2_video->iep2_session_get != NULL &&
+            iep2_video->iep2_session_get_resources != NULL &&
+            iep2_video->iep2_seg_begin != NULL;
+
+         if (iep2_entries && deint_plan.base_valid && deint_plan.use_iep2) {
             bool refs_ok =
                deint_plan.past_index <
                   sarg->InputStream[0].ReferenceInfo.NumPastFrames &&
@@ -1614,7 +1625,7 @@ vp_process_frame_core(
                             (in_w & 1u) == 0u && (in_h & 1u) == 0u;
 
             if (can_iep2) {
-               sess = d3d12_vp_iep2_session_get(dev, proc, i, in_w, in_h);
+               sess = iep2_video->iep2_session_get(dev, proc, i, in_w, in_h);
             } else if (!refs_ok ||
                        !d3d12_resource_is_created(past_res) ||
                        !d3d12_resource_is_created(future_res)) {
@@ -1637,8 +1648,8 @@ vp_process_frame_core(
                struct d3d12_video_vp_planes dst_planes;
                void *iep2_fb_cmdbuf = NULL;
 
-               d3d12_vp_iep2_session_get_resources(sess, &dst0, &dst1, NULL,
-                                                   NULL, NULL);
+               iep2_video->iep2_session_get_resources(sess, &dst0, &dst1, NULL,
+                                                      NULL, NULL);
                dst_res = deint_plan.use_dst == 0u ? dst0 : dst1;
                hr = vp_planes_fill(dev, dst_res,
                                    (uint32_t)proc->streams[i].Format, 0u,
@@ -1647,7 +1658,7 @@ vp_process_frame_core(
                   d3d12_cmd_list_backend_failed(hCommandList, hr);
                   return;
                }
-               hr = d3d12_video_vp_iep2_seg_begin(
+               hr = iep2_video->iep2_seg_begin(
                   hCommandList, proc, i, in_w, in_h, sarg,
                   deint_plan.field_order, deint_plan.past_index,
                   deint_plan.future_index, &iep2_fb_cmdbuf);
@@ -1680,7 +1691,6 @@ vp_process_frame_core(
                rec_set = true;
             }
          }
-#endif
          /* 没走成 IEP2 的 CUSTOM 流写一行原因（每处理器每原因一次）：计划给出的
           * 退回原因、基线拒绝与驱动侧的失败都在这里补齐；逐行帧不用去隔行，
           * 计划不给原因，也不写。 */
@@ -2156,14 +2166,14 @@ vp_process_frame_core(
                    sizeof(struct d3d12_video_vp_lut_params),
              &lut_params, sizeof lut_params);
    }
-   if (dev->backend == NULL || dev->backend->cmd_update_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_update_buffer == NULL) {
       D3D12_LOG_ONCE("vp no update backend",
                      "pfnProcessFrame: this build has no update buffer backend, "
                      "the frame is not recorded");
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_update_buffer(dev, cmdbuf, params_buffer,
+   hr = dev->backend->cmd->cmd_update_buffer(dev, cmdbuf, params_buffer,
                                         params_offset, params_size, params_cpu);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("vp parameter update",

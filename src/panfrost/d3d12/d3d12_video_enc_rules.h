@@ -10,7 +10,7 @@
  * 建编码器（pfnCreateVideoEncoder）、建编码器堆（pfnCreateVideoEncoderHeap）与
  * 录制一帧（pfnEncodeFrame）共用本头的同一组原子判定：
  *   - 编码标准与专利开关：类已报出、标准是 H.264 或 HEVC、该标准自己的开关为开；
- *   - profile、level、tier、编解码配置与 GOP：直接调用编码库 venc_d3d12.h 的
+ *   - profile、level、tier、编解码配置与 GOP：直接调用本前端 d3d12_video_enc_map.h 的
  *     换算入口（venc_d3d12_h264_ps、venc_d3d12_hevc_ps、venc_d3d12_*_level_idc），
  *     不另列档位表、标志位表或 CU/TU 尺寸表；
  *   - 输入格式、帧内刷新、子区域方式与运动估计精度：本头仅定义一份常量与判定；
@@ -291,7 +291,7 @@ d3d12_video_enc_rule_codec(int encode_reported, int enc_h264_on,
    return "codec";
 }
 
-/* profile 是否支持：直接调编码库的 venc_d3d12_*_ps 判。 */
+/* profile 是否支持：直接调换算层（d3d12_video_enc_map.c）的 venc_d3d12_*_ps 判。 */
 static inline int
 d3d12_video_enc_rule_profile(unsigned codec, int profile,
                              VENC_D3D12_ERROR *err)

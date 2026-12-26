@@ -68,6 +68,7 @@
 
 #include "d3d12_cmd_rt.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_predicate.h"
@@ -331,7 +332,7 @@ rt_clear_begin_pass(const char *entry, struct d3d12_cmd_pass *pass,
       return false;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_begin_rendering == NULL) {
+       dev->backend->cmd->cmd_begin_rendering == NULL) {
       d3d12_log_once(entry, "clear no begin rendering backend",
                      "%s: this build has no command backend, the clear "
                      "rendering pass on command list %p is not opened, report "
@@ -356,7 +357,7 @@ rt_clear_begin_pass(const char *entry, struct d3d12_cmd_pass *pass,
       memset(pass->binding, 0, sizeof(*pass->binding));
    }
 
-   hr = dev->backend->cmd_begin_rendering(dev, cmdbuf, params);
+   hr = dev->backend->cmd->cmd_begin_rendering(dev, cmdbuf, params);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "clear begin rendering backend failed",
                      "%s: command list %p: backend cmd_begin_rendering "
@@ -392,7 +393,7 @@ rt_clear_attachments(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    HRESULT hr;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_clear_attachments == NULL) {
+       dev->backend->cmd->cmd_clear_attachments == NULL) {
       d3d12_log_once(entry, "clear no clear attachments backend",
                      "%s: this build has no command backend, the clear on "
                      "command list %p is not recorded, report E_FAIL "
@@ -402,7 +403,7 @@ rt_clear_attachments(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       return false;
    }
 
-   hr = dev->backend->cmd_clear_attachments(dev, cmdbuf, count, attachments,
+   hr = dev->backend->cmd->cmd_clear_attachments(dev, cmdbuf, count, attachments,
                                             rect_count, rects);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "clear attachments backend failed",
@@ -1168,7 +1169,7 @@ rt_discard_feedback(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    range.base_array_layer = 0;
    range.layer_count = layers;
 
-   if (dev->backend == NULL || dev->backend->cmd_clear_color_image == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_clear_color_image == NULL) {
       D3D12_LOG_ONCE(
          "discard feedback no color image backend",
          "%s: command list %p: resource %p: no clear color image backend, "
@@ -1177,7 +1178,7 @@ rt_discard_feedback(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_clear_color_image(
+   hr = dev->backend->cmd->cmd_clear_color_image(
       dev, cmdbuf, resource->texture.image, D3D12_DRAW_IMAGE_LAYOUT_GENERAL,
       zero, &range);
    if (FAILED(hr)) {

@@ -60,6 +60,7 @@
 #include "d3d12_residency.h"
 #include "d3d12_resource.h"
 #include "d3d12_shared.h"
+#include "kmod/pan_wddm_keylog.h" /* 建堆失败回滚的释放原因 */
 
 /* ---- 两个入口的入参行 -------------------------------------------------------
  *
@@ -340,6 +341,8 @@ d3d12_memory_create_heap_and_resource(
                      verdict.error.field, verdict.error.value,
                      verdict.error.reason, (unsigned)pHeapDesc->Flags,
                      (unsigned long long)pHeapDesc->ByteSize, hRTHeap.handle);
+      d3d12_heap_set_destroy_reason(hHeap,
+                                    PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK);
       d3d12_heap_destroy(hDevice, hHeap);
       return verdict.error.hr;
    }
@@ -350,8 +353,11 @@ d3d12_memory_create_heap_and_resource(
       if (FAILED(hr)) {
          /* 相反次序：缓冲没建成，刚建的堆由这里拆掉。放置缓冲不改变已有的
           * 堆。堆的拆除行由 d3d12_heap_destroy 写出。 */
-         if (pHeapDesc != NULL)
+         if (pHeapDesc != NULL) {
+            d3d12_heap_set_destroy_reason(hHeap,
+                                          PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK);
             d3d12_heap_destroy(hDevice, hHeap);
+         }
          return hr;
       }
    }

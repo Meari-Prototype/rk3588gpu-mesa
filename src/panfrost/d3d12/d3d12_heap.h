@@ -247,6 +247,13 @@ d3d12_heap_destroy_embedded(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap);
 void
 d3d12_heap_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap);
 
+/* rk3588gpu-win（UMC-KMOD.T564）：给下一次 d3d12_heap_destroy 标上关键级日志的
+ * 释放原因（取值是 pan_wddm_keylog.h 的 enum pan_wddm_keylog_heap_destroy_reason：
+ * 0 自动按 app/device-teardown 判，2 create-rollback，3 address-mismatch）。建堆
+ * 失败回滚的调用点用它；正常拆堆不用调。hHeap 为空或尚未建成时什么都不做。 */
+void
+d3d12_heap_set_destroy_reason(D3D12DDI_HHEAP hHeap, unsigned reason);
+
 /* pfnMapHeap。映射整个堆并交回 CPU 指针。同一个堆可以重复映射：第二次起不再
  * 调后端，只把计数加一并交回第一次的指针；运行时可能从多个线程映射同一个堆，
  * 计数与指针在堆对象的锁里一起改。

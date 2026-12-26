@@ -13,7 +13,7 @@
  * pan_tess.h 的 panfrost_tcs_compile_nir（nir_lower_io → poly_nir_lower_tcs → 计算
  * 程序 → poly 内部指令降低），bifrost 侧走 pan_gs.c 的 panfrost_compile_one_variant 一套；
  * 变体按（外壳，输入控制点数）缓存在状态对象上。编译入口以函数形式就位，单测离线
- * 调的是 NIR 一侧；派发由绘制接线（pan_cmdstream.c）经 pan_csf.c 的
+ * 调的是 NIR 一侧；派发由绘制接线（pan_cmdstream_tess.c）经 pan_csf.c 的
  * csf_launch_tess_vs_hull 做。
  *
  * 开关用 RK_GS，没有另设一个细分开关，理由写在 pan_tess_caps.h 的文件头注与
@@ -95,8 +95,8 @@ pan_tess_factors_enabled(void)
 }
 
 /* 登记这一笔的外壳输出缓冲：它在批内存池里，批次提交后池 BO 会被放回缓存或释放，
- * 所以另持一份池 BO 的引用（同 heap 诊断，panfrost_tess_batch_heap）。持的是缓冲
- * 所在的那块池 BO，按 CPU 地址在池登记的 BO 里找（同 pan_csf.c 的
+ * 所以另持一份池 BO 的引用（同 heap 诊断，pan_gs.c 的 panfrost_tess_batch_heap）。
+ * 持的是缓冲所在的那块池 BO，按 CPU 地址在池登记的 BO 里找（同 pan_csf.c 的
  * csf_oom_report_defer）：分配之后同批的其他分配可能已让池换了一块当前 BO
  *（batch->pool.transient_bo），不能取它。找不到时不登记，写一行原因。 */
 static void
@@ -661,127 +661,9 @@ panfrost_tess_plan_draw(struct panfrost_context *ctx,
    return plan;
 }
 
-/* ---- 细分 heap ---- */
-
-bool
-panfrost_tess_batch_heap(struct panfrost_batch *batch, uint64_t *desc,
-                         uint64_t *base)
-{
-   struct panfrost_context *ctx = batch->ctx;
-
-   *desc = 0;
-   *base = 0;
-
-   if (!batch->tess.heap_desc) {
-      /* 上下文一块只给 GPU 用的缓冲：细分内核在 GPU 上从它分域点与 u32 索引。
-       * 各批共用这一块（每批的描述符把 bottom 归 0），批次先后由下面的写访问记录
-       * 串起来。 */
-      if (!ctx->tess.heap) {
-         ctx->tess.heap =
-            pipe_buffer_create(ctx->base.screen, PIPE_BIND_GLOBAL,
-                               PIPE_USAGE_DEFAULT, PANFROST_TESS_HEAP_SIZE);
-         if (!ctx->tess.heap) {
-            /* 拒绝写原因：对象（细分 heap）、字段与取值（字节数、批次序号） */
-            static unsigned fail_counter;
-            const unsigned nfail = p_atomic_inc_return(&fail_counter);
-            if (nfail <= 16 || (nfail % 64) == 0) {
-               mesa_loge("panfrost: tessellation heap NOT created (failure %u):"
-                         " pipe_buffer_create returned no buffer for %u bytes"
-                         " (batch #%llu); tessellation draws in this context"
-                         " are skipped",
-                         nfail, PANFROST_TESS_HEAP_SIZE,
-                         (unsigned long long)batch->seqnum);
-            }
-            return false;
-         }
-      }
-
-      struct panfrost_bo *heap_bo = pan_resource(ctx->tess.heap)->bo;
-
-      /* 每批一个新的描述符，放在批内存池里：基址为这块缓冲、bottom 归 0、size
-       * 取整块。GPU 从 bottom 往后分，本批的细分绘制共用它。 */
-      struct pan_ptr T =
-         pan_pool_alloc_aligned(&batch->pool.base, sizeof(struct poly_heap), 16);
-      if (!T.cpu) {
-         static unsigned fail_counter;
-         const unsigned nfail = p_atomic_inc_return(&fail_counter);
-         if (nfail <= 16 || (nfail % 64) == 0) {
-            mesa_loge("panfrost: tessellation heap descriptor NOT allocated"
-                      " (failure %u): batch #%llu has no room for the %zu-byte"
-                      " descriptor; tessellation draws in this batch are"
-                      " skipped",
-                      nfail, (unsigned long long)batch->seqnum,
-                      sizeof(struct poly_heap));
-         }
-         return false;
-      }
-
-      const struct poly_heap heap = {
-         .base = heap_bo->ptr.gpu,
-         .bottom = 0,
-         .size = PANFROST_TESS_HEAP_SIZE,
-      };
-      memcpy(T.cpu, &heap, sizeof(heap));
-
-      /* 批次按写访问记这块缓冲：交出本批之前等前一个批次读它的工作完成，之后
-       * 才轮到本批的细分内核往后分。依据见 dispatch-chain/design.md 的"批次先后"
-       * 一节（panfrost_batch_write_bo → 提交时的 BO 同步点）。 */
-      panfrost_batch_write_bo(batch, heap_bo, MESA_SHADER_VERTEX);
-
-      batch->tess.heap_desc = T.gpu;
-      batch->tess.heap_desc_cpu = T.cpu;
-      batch->tess.draws = 0;
-
-      /* 诊断登记：描述符随批次的池一起释放，另持一份池 BO 的引用，flush 交出
-       * 批次之后还能读 bottom 的溢出位。池 BO 拿不到时（调试选项把对象放进单独
-       * 的 BO）不登记，原因写一行。 */
-      if (ctx->tess.debug & PANFROST_TESS_DEBUG_OVERFLOW) {
-         struct panfrost_bo *pool_bo = batch->pool.transient_bo;
-
-         if (pool_bo) {
-            struct pan_tess_heap_diag e = {
-               .bo = pool_bo,
-               .desc = T.cpu,
-               .batch_seqnum = batch->seqnum,
-               .heap_size = PANFROST_TESS_HEAP_SIZE,
-            };
-
-            panfrost_bo_reference(pool_bo);
-            util_dynarray_append(&ctx->tess.diag, e);
-            batch->tess.diag_slot =
-               util_dynarray_num_elements(&ctx->tess.diag,
-                                          struct pan_tess_heap_diag);
-         } else {
-            static unsigned skip_counter;
-            const unsigned nskip = p_atomic_inc_return(&skip_counter);
-            if (nskip <= 16 || (nskip % 64) == 0) {
-               mesa_logw("panfrost: tessellation heap overflow is NOT read back"
-                         " for batch #%llu (failure %u): the descriptor is not"
-                         " in the batch pool's transient BO",
-                         (unsigned long long)batch->seqnum, nskip);
-            }
-         }
-      }
-   }
-
-   batch->tess.draws++;
-
-   /* 诊断行按 flush 时的笔数、补丁数与累计上界写，登记的那一条跟着更新 */
-   if (batch->tess.diag_slot &&
-       batch->tess.diag_slot <=
-          util_dynarray_num_elements(&ctx->tess.diag, struct pan_tess_heap_diag)) {
-      struct pan_tess_heap_diag *e =
-         util_dynarray_element(&ctx->tess.diag, struct pan_tess_heap_diag,
-                               batch->tess.diag_slot - 1);
-      e->draws = batch->tess.draws;
-      e->patches = batch->tess.patches;
-      e->bound = batch->tess.bound_used;
-   }
-
-   *desc = batch->tess.heap_desc;
-   *base = pan_resource(ctx->tess.heap)->bo->ptr.gpu;
-   return true;
-}
+/* ---- 细分 heap ----
+ * 每批 heap 的描述符由 panfrost_tess_batch_heap 建（定义在 pan_gs.c：细分链与动态
+ * 几何绘制共用），这里只有释放与诊断读回。 */
 
 void
 panfrost_tess_context_cleanup(struct panfrost_context *ctx)
@@ -944,7 +826,7 @@ panfrost_tess_alloc_fail(struct panfrost_batch *batch, const char *what,
  * 派发本体在 pan_csf.c：两段是 GENX(csf_launch_tess_vs_hull)，其后的细分器三段是
  * GENX(csf_launch_tess_tessellator)，没有几何着色器时最后还有 rast 段
  * GENX(csf_launch_tess_rast)；后面接几何着色器时几何链按输出绘制参数继续运行
- *（pan_cmdstream.c 的 panfrost_tess_single_draw）。本函数不派发、不碰线程栈。
+ *（pan_cmdstream_tess.c 的 panfrost_tess_single_draw）。本函数不派发、不碰线程栈。
  *
  * 返回假表示这一笔不画（批次装不下或分配失败），原因已按各自的口径写过；*chain 清零
  *（params 为 0），调用方据此跳过后面各段。 */
@@ -967,7 +849,7 @@ panfrost_tess_chain_vs_hull(struct panfrost_batch *batch,
    memset(chain, 0, sizeof(*chain));
 
    /* 后面接几何着色器（细分链后面接几何链）时，统计的 C 两格交给几何链的 pre-GS 去
-    * 数。判据与 pan_cmdstream.c 的分流同源：几何阶段绑着就是接几何链。绕向不按它
+    * 数。判据与 pan_cmdstream_tess.c 的分流同源：几何阶段绑着就是接几何链。绕向不按它
     * 分（见下面的 decl.ccw）。 */
    const bool with_gs = ctx->uncompiled[MESA_SHADER_GEOMETRY] != NULL;
 

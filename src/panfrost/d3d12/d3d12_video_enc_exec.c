@@ -23,9 +23,10 @@
  * 等到的 P 已经含前一段的 Q，等价于"工作线程等输入拷贝完成"。元数据段同理：
  * 它等的 P 排在主上下文"等 X"之后，X 由工作线程写完元数据后 CPU 信号。
  *
- * 本文件编在带 PanVK 包含路径的那份库里（与 d3d12_video_queue_panvk.c 相同）：
- * 0xE0A 要读物理设备持有的 kmod 设备，而 kmod 设备在建出物理设备之后不再挂在前端
- * 设备对象上。
+ * 本文件编在 libd3d12_panvk_dev 那一份静态库（与 d3d12_video_queue_panvk.c 相同）。
+ * 0xE0A 要设备持有的 kmod 设备：建物理设备之前挂在设备的 kmod_device 一项，之后归
+ * 物理设备；经 d3d12_device.h 的 d3d12_panvk_kmod_device 取（单测把假 kmod 设备放进
+ * 前者），本文件不包含 PanVK 的头。
  */
 
 #include "d3d12_video_enc.h"
@@ -46,15 +47,9 @@
 
 #include "lib/kmod/pan_wddm_kmod_video.h"
 
-/* 读物理设备的 kmod 一项（struct panvk_physical_device 的 kmod.dev）：
- * panvk_physical_device.h 不定义 PAN_ARCH 就报错。这里取 10，理由与
- * d3d12_video_queue_panvk.c 相同：本文件编在未定义 PAN_ARCH 的那份库里，要读的
- * 字段在 v10、v12、v13 上相同。 */
-#ifndef PAN_ARCH
-#define PAN_ARCH 10
-#endif
-
-#include "panvk_physical_device.h"
+/* 编码公共层：本帧的码率进度（struct vcore_enc_rc_frame）与 POC 类型 2 改写的主机侧
+ * （与 PanVK 共用）。 */
+#include "rockchip/vcore/vcore_encode.h"
 
 /* CPU 等这一次提交的上限：与内核的软件超时同值（2 秒）。超时之后仍发一次 0xE0A
  * 取结果：内核超时收尾时会往结果环写一项。 */
@@ -85,20 +80,6 @@ struct d3d12_video_enc_exec_job {
    struct d3d12_device *dev;
    uint64_t hcontext;
 };
-
-/* 读设备持有的 kmod 设备：建物理设备之前挂在设备的 kmod_device 一项，之后归物理
- * 设备。单测把假 kmod 设备放进前者。 */
-static struct pan_kmod_dev *
-enc_exec_kmod_dev(struct d3d12_device *dev)
-{
-   if (dev == NULL)
-      return NULL;
-   if (dev->kmod_device != NULL)
-      return dev->kmod_device;
-   if (dev->physical_device == NULL)
-      return NULL;
-   return dev->physical_device->kmod.dev;
-}
 
 /* 资源的 32 位视频地址加子资源的层偏移。缓冲与视频纹理都收；缓冲的子资源为 0。 */
 static int
@@ -147,13 +128,14 @@ enc_exec_frame_qp(const struct d3d12_video_enc_cmd *cmd, int intra)
    return cmd->rc.initial_qp;
 }
 
-/* 一帧的帧开始：CBR、VBR 交给编码器对象上的码率状态（帧开始按记录里的配置重配
- * 并给出本帧的 QP），CQP 不经码率控制。成功返回 1 并写 *qp 与 *enable（假 = Rc 传
- * 空）；失败写一行原因、返回 0，由调用方把元数据置错误位。 */
+/* 一帧的帧开始：CBR、VBR 交给编码器对象上的码率模型（帧开始按记录里的配置重配
+ * 并给出本帧的 QP），CQP 不经码率控制。本帧进度 *frame 在工作线程的栈上，一帧执行
+ * 完即作废。成功返回 1 并写 *qp 与 *enable（假 = Rc 传空）；失败写一行原因、返回 0，
+ * 由调用方把元数据置错误位。 */
 static int
 enc_exec_rc_start(struct d3d12_video_enc *enc,
                   const struct d3d12_video_enc_cmd *cmd, int intra,
-                  VENC_RC_FRAME *frame, uint32_t *qp, int *enable)
+                  struct vcore_enc_rc_frame *frame, uint32_t *qp, int *enable)
 {
    VENC_RC_ERROR err;
 
@@ -181,8 +163,8 @@ enc_exec_rc_start(struct d3d12_video_enc *enc,
 static int
 enc_exec_rc_reencode(struct d3d12_video_enc *enc,
                      const struct d3d12_video_enc_cmd *cmd,
-                     VENC_RC_FRAME *frame, const VENC_RC_RESULT *result,
-                     uint32_t *qp, uint64_t seq)
+                     struct vcore_enc_rc_frame *frame,
+                     const VENC_RC_RESULT *result, uint32_t *qp, uint64_t seq)
 {
    VENC_RC_ERROR err;
    int reencode = 0;
@@ -209,7 +191,7 @@ enc_exec_rc_reencode(struct d3d12_video_enc *enc,
 static void
 enc_exec_rc_end(struct d3d12_video_enc *enc,
                 const struct d3d12_video_enc_cmd *cmd,
-                const VENC_RC_FRAME *frame, const VENC_RC_RESULT *result,
+                struct vcore_enc_rc_frame *frame, const VENC_RC_RESULT *result,
                 uint64_t seq)
 {
    VENC_RC_ERROR err;
@@ -230,7 +212,8 @@ enc_exec_rc_end(struct d3d12_video_enc *enc,
 }
 
 /* 没有走完的帧不进码率模型：帧结束不调，写一行（同一原因只写第一次）。下一帧的
- * 帧开始由此拿到与"上一帧不存在"相同的结果。 */
+ * 帧开始由此拿到与"上一帧不存在"相同的结果。本帧进度在工作线程的栈上、函数返回即
+ * 作废，所以不调 vcore_enc_rc_skip；所有调用点都在帧开始成功之后。 */
 static void
 enc_exec_rc_skip(const struct d3d12_video_enc_cmd *cmd, uint64_t seq,
                  const char *step)
@@ -519,27 +502,23 @@ enc_exec_submit_and_read(struct d3d12_video_worker *w,
    return 1;
 }
 
-/* venc_h264_slice_poc2 在主机内存上做：src、dst 是暂存块的 CPU 映射（写合并、不经
- * 缓存），改写逐位读写，直接在映射上做每字节要多次不经缓存的读。这里把 src 整段拷进
- * 主机内存，改写写进主机内存，通过后把结果整段拷到 dst。主机内存分配失败时退回在
- * 映射上直接改写（结果相同，只是慢）。参数与返回值同 venc_h264_slice_poc2。 */
+/* 片头改写在主机内存上做：src、dst 是暂存块的 CPU 映射（写合并、不经缓存），拷进
+ * 拷出与工作区的上界在 vcore_enc_h264_poc2（理由见 vcore_encode.h 的文件头）。这里只
+ * 按 vcore_enc_h264_poc2_host_bytes 分配工作区（片的副本加改写结果的上界）；分配失败
+ * 时交空工作区，vcore 直接在映射上改写（src、dst 是暂存块的前后两半，不重叠；结果
+ * 相同，只是慢）。参数与返回值同 venc_h264_slice_poc2。 */
 static uint32_t
 enc_exec_poc2_on_host(const VENC_H264_PS *ps, const uint8_t *src,
                       uint32_t src_len, uint8_t *dst, uint32_t dst_cap,
                       uint32_t *dst_len, const VENC_H264_REFMARK *want,
                       VENC_H264_POC2_ERROR *err)
 {
-   uint8_t *host = malloc((size_t)src_len + (size_t)dst_cap);
+   const size_t host_bytes = vcore_enc_h264_poc2_host_bytes(src_len, dst_cap);
+   uint8_t *host = malloc(host_bytes);
    uint32_t code;
 
-   if (host == NULL)
-      return venc_h264_slice_poc2(ps, src, src_len, dst, dst_cap, dst_len, want,
-                                  err);
-   memcpy(host, src, src_len);
-   code = venc_h264_slice_poc2(ps, host, src_len, host + src_len, dst_cap,
-                               dst_len, want, err);
-   if (code == VENC_H264_POC2_OK)
-      memcpy(dst, host + src_len, *dst_len);
+   code = vcore_enc_h264_poc2(ps, src, src_len, dst, dst_cap, dst_len, want, host,
+                              host != NULL ? host_bytes : 0u, err);
    free(host);
    return code;
 }
@@ -565,7 +544,7 @@ enc_exec_h264(struct d3d12_video_worker *w,
    VENC_H264_BUILD_ERROR build_err;
    VENC_H264_FINISH_ERROR finish_err;
    VENC_RC_RESULT rc_result;
-   VENC_RC_FRAME rc_frame;
+   struct vcore_enc_rc_frame rc_frame;
    VENC_H264_STATUS status;
    RKG_VID_SUB_ENC_PRIV priv;
    rkgpu_video_enc_result res;
@@ -755,7 +734,7 @@ enc_exec_h264(struct d3d12_video_worker *w,
       enc.Layout = &layout;
       enc.PsOut = &ps;
       enc.Priv = (VENC_WTAB_PRIV *)&priv.Table;
-      enc.Rc = rc_on ? &rc_frame : NULL;
+      enc.Rc = rc_on ? &rc_frame.decision : NULL;
       enc.Roi = roi_taken ? &roi : NULL;
       enc.RefMark = &cmd->frame.h264.RefMark;
 
@@ -914,7 +893,7 @@ enc_exec_hevc(struct d3d12_video_worker *w,
    VENC_H265_BUILD_ERROR build_err;
    VENC_H265_FINISH_ERROR finish_err;
    VENC_RC_RESULT rc_result;
-   VENC_RC_FRAME rc_frame;
+   struct vcore_enc_rc_frame rc_frame;
    VENC_H265_STATUS status;
    RKG_VID_SUB_ENC_PRIV priv;
    rkgpu_video_enc_result res;
@@ -1102,7 +1081,7 @@ enc_exec_hevc(struct d3d12_video_worker *w,
       enc.Layout = &layout;
       enc.PsOut = &ps;
       enc.Priv = (VENC_WTAB_PRIV *)&priv.Table;
-      enc.Rc = rc_on ? &rc_frame : NULL;
+      enc.Rc = rc_on ? &rc_frame.decision : NULL;
       enc.Roi = roi_taken ? &roi : NULL;
 
       code = venc_h265_build_ext(&enc, &out, &build_err);
@@ -1449,7 +1428,7 @@ enc_exec_run(struct d3d12_video_worker *w, void *payload)
       return S_OK;
    }
 
-   kmod = enc_exec_kmod_dev(job->dev);
+   kmod = d3d12_panvk_kmod_device(job->dev);
    if (kmod == NULL || job->hcontext == 0) {
       d3d12_log_once("pfnEncodeFrame", "no kmod device",
                      "pfnEncodeFrame: encoder %p heap %p user sequence %llu: "

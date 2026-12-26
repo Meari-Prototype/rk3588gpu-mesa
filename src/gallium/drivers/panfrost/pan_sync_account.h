@@ -6,8 +6,8 @@
 /*
  * 跨进程同步与提交收尾在 GPU 等待或信号失败时的记账，以及上下文记过失败之后的收尾
  * （复位状态、拆上下文的次序）。pan_context.c 的 panfrost_fence_server_sync、
- * panfrost_fence_server_signal、panfrost_context_reinit 与 pan_csf.c 的
- * csf_wddm_submit_finish、update_reset_status、get_device_reset_status、
+ * panfrost_fence_server_signal、panfrost_context_reinit，pan_csf_wddm.c 的
+ * csf_wddm_submit_finish 与 pan_csf.c 的 update_reset_status、get_device_reset_status、
  * csf_cleanup_context 调这一份，x64 主机单测 pan_sync_account_test 按各种成败组合
  * 逐组断言。
  *
@@ -159,7 +159,7 @@ pan_server_signal_after_cpu(struct pan_server_signal_account a, int cpu_ret)
 }
 
 /*
- * 一次提交的收尾（pan_csf.c 的 csf_wddm_submit_finish）的记账。
+ * 一次提交的收尾（pan_csf_wddm.c 的 csf_wddm_submit_finish）的记账。
  *
  * 提交之后发两次 GPU 信号：先发 VM 时间线栅栏（点 vm_cur + 1），再发本上下文栅栏
  * （点 ctx_cur + 1，本上下文的等待与 BO 记录的原上下文点）。两次信号都排在这一批之后。
@@ -271,7 +271,7 @@ pan_submit_after_ctx_wait(struct pan_submit_account a, int wait_ret)
  * 在重建成功之后把重建之前记下的状态重新记一遍）。
  *
  * 拆解次序：清理先等本上下文栅栏。记过提交失败时只等有限的时间
- * （pan_csf.c 的 CSF_CLEANUP_FAILED_WAIT_NS），超时之后继续拆，这时在途作业可能
+ * （pan_csf_wddm.h 的 CSF_CLEANUP_FAILED_WAIT_NS），超时之后继续拆，这时在途作业可能
  * 仍在用 tiler heap，所以先销毁组：内核销毁在槽的组时发 TERMINATE 并等固件应答
  * （driver/group.c 的 RkgGroupDestroyWddm → RkgGroupKillLocked），应答之后这个组
  * 不再执行、不再访问 tiler heap（应答超时时组留在槽里等复位）；内核销毁 tiler heap

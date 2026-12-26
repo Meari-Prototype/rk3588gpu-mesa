@@ -18,6 +18,11 @@
  *   延迟写回落盘；详细行不写盘（判定见 d3d12_log_flush_due）。
  * - 详细开关：环境变量 RK_D3D12_VERBOSE 恰为"1"，或 rk_d3d12_verbose.txt 存在
  *   且不是目录。第一次写日志时读，之后每 5 s 复核一次，变化时写一行说明。
+ * - 大小上限与余量：关键行、详细行与汇总行写到上限（缺省 1 MiB，详细开关打开时
+ *   64 MiB）为止，放不下时写一行说明，同一上限下其后的这几类行丢弃；open 行、
+ *   开关变化行、登记表分配失败的说明行、错误行与"只写一次"的首行另有 256 KiB
+ *   余量，余量用尽时再写一行说明。每行按当前上限重新判定：运行中打开详细开关
+ *   抬高上限后恢复写入（以前写满即永久丢弃，ISS-D12-LOAD-LOG-T557）。
  * 写文件、计数器登记与汇总都在同一把 SRWLOCK 下；DllMain 不进本模块。
  *
  * 文档：D12-LOAD-LOG
@@ -32,8 +37,9 @@
 
 #include "d3d12_log_rules.h"
 
-/* 日志文件打不开时的说明行，与 D3D10/11 前端共用同一份文本（纯头文件）。 */
-#include "gallium/frontends/d3d10umd/UmdLogOpen.h"
+/* 日志文件打不开时的说明行，与 D3D10/11 前端共用同一份文本（win32_umd_common 的
+ * 纯头文件）。 */
+#include "panfrost/win32_umd_common/UmdLogOpenText.h"
 
 /* "只写一次再计数"的登记表没有固定上限，按键数增长：DDI 桩与能力回答的原因键
  * 之外，格式支持的答复行每个格式一个键、多重采样质量每个（格式、采样数、标志）
@@ -73,7 +79,10 @@ static unsigned long long d3d12_log_bytes;  /* 已写入文件的字节数（含
 static int d3d12_log_verbose_on;               /* 详细开关当前值 */
 static int d3d12_log_verbose_source;        /* 开关来源（来源编号） */
 static unsigned long d3d12_log_last_check;  /* 上次复核开关的时刻（毫秒计数） */
-static int d3d12_log_cap_line_written;      /* 上限说明行已写过：其后全丢弃 */
+/* 两类行各自的上限说明行标记：写说明行时的上限值，0 表示还没写过
+ * （d3d12_log_rules.h 的 d3d12_log_cap_decide）。 */
+static size_t d3d12_log_cap_marked;         /* 只走上限的行 */
+static size_t d3d12_log_reserve_marked;     /* 走"上限 + 余量"的行 */
 static int d3d12_log_flushed;               /* 本次打开文件后写过盘 */
 static unsigned long d3d12_log_last_flush;  /* 上次写盘的时刻（毫秒计数） */
 static struct d3d12_log_once_entry *d3d12_log_once_tab; /* 按登记次序 */
@@ -84,10 +93,12 @@ static size_t d3d12_log_once_nslots; /* 2 的幂；不少于条目数的两倍 *
 static int d3d12_log_once_oom_written; /* 登记失败的说明行已写过 */
 static int d3d12_log_test_alloc_fail;  /* 单测：登记表的分配一律失败 */
 
-/* 只供单测的四项：输出钩子、大小上限覆盖、日志目录覆盖与旁路文件目录覆盖。 */
+/* 只供单测的五项：输出钩子、大小上限覆盖、余量覆盖、日志目录覆盖与旁路文件
+ * 目录覆盖。 */
 static d3d12_log_sink_fn d3d12_log_sink;
 static void *d3d12_log_sink_user;
 static size_t d3d12_log_test_cap;
+static size_t d3d12_log_test_reserve;
 static const char *d3d12_log_test_dir;
 static const char *d3d12_log_test_side_dir;
 
@@ -122,14 +133,24 @@ d3d12_log_source_name(int source)
    }
 }
 
-/* 当前生效的大小上限：单测覆盖优先，否则按详细开关取（README：缺省 1 MiB，
- * 详细开关打开 64 MiB）。 */
+/* 当前生效的大小上限：按详细开关取（README：缺省 1 MiB，详细开关打开 64 MiB）；
+ * 单测上限只在详细开关关闭时覆盖缺省值，单测因此能验证"运行中打开开关、上限
+ * 抬高后恢复写入"。 */
 static size_t
 d3d12_log_cap_active(void)
 {
-   if (d3d12_log_test_cap != 0)
+   if (d3d12_log_test_cap != 0 && !d3d12_log_verbose_on)
       return d3d12_log_test_cap;
    return d3d12_log_cap_bytes(d3d12_log_verbose_on);
+}
+
+/* 当前生效的余量：单测覆盖非 0 时用它，否则 D3D12_LOG_RESERVE_BYTES。 */
+static size_t
+d3d12_log_reserve_active(void)
+{
+   if (d3d12_log_test_reserve != 0)
+      return d3d12_log_test_reserve;
+   return D3D12_LOG_RESERVE_BYTES;
 }
 
 /* 本进程的创建时刻：GetProcessTimes 的 FILETIME（100 ns 为单位），取不到时为 0。
@@ -306,41 +327,52 @@ d3d12_log_format_line(char *out, size_t out_size, char level, const char *body)
             level, body);
 }
 
-/* 把一行（前缀 + 正文 + 行尾换行）写出去。须持锁。达到上限后只放行那一行
- * 说明，其后的行（含钩子路径与汇总行）全部丢弃。 */
+/* 把一行（前缀 + 正文 + 行尾换行）写出去。须持锁。reserve 非 0 的行（open 行、
+ * 开关变化行、登记表分配失败的说明行、错误行与"只写一次"的首行）可用"上限 +
+ * 余量"，其余行只到上限。每行按当前上限重新判定（d3d12_log_cap_decide）：放不下
+ * 时写一行说明并记下这时的上限值，同一上限下这一类的后续行（含钩子路径与汇总
+ * 行）丢弃；上限变了（详细开关打开或关闭）就按新上限重新判定，抬高后恢复写入。 */
 static void
-d3d12_log_line_out(char level, const char *body)
+d3d12_log_line_out(char level, int reserve, const char *body)
 {
    char line[D3D12_LOG_LINE_MAX + 1];
    char note[D3D12_LOG_BODY_MAX + 1];
-   size_t len, cap;
+   size_t *marked = reserve ? &d3d12_log_reserve_marked : &d3d12_log_cap_marked;
+   size_t len, limit;
    int n;
 
-   if (d3d12_log_cap_line_written)
+   limit = d3d12_log_line_limit(reserve, d3d12_log_cap_active(),
+                                d3d12_log_reserve_active());
+   /* 快路径：这个上限下已写过说明，不再格式化。 */
+   if (*marked == limit)
       return;
 
    d3d12_log_format_line(line, sizeof(line), level, body);
    len = strlen(line);
-   cap = d3d12_log_cap_active();
 
-   if (!d3d12_log_line_fits((size_t)d3d12_log_bytes, len, cap)) {
-      /* 本行放不下：先立标记再写说明行。说明行同样走常规前缀+行尾换行的格
-       * 式（复用 line 缓冲，放不下的原行已丢弃）；标记即对说明行加旁路——
-       * 它允许超出上限，也不再触发上限判定，是最后放行的一行。 */
-      d3d12_log_cap_line_written = 1;
+   switch (d3d12_log_cap_decide((size_t)d3d12_log_bytes, len, limit, *marked)) {
+   case D3D12_LOG_CAP_WRITE:
+      d3d12_log_write(level, line);
+      /* 字节数不分路径记账：上限判定以行为单位，钩子路径同样要能触发上限。 */
+      d3d12_log_bytes += len;
+      return;
+   case D3D12_LOG_CAP_MARK:
+      /* 本行放不下：记下上限值再写说明行。说明行同样走常规前缀+行尾换行的
+       * 格式（复用 line 缓冲，放不下的原行已丢弃），不计字节、可以超出上限，
+       * 是这个上限下这一类最后放行的一行。 */
+      *marked = limit;
       n = snprintf(note, sizeof(note),
-                   "log cap reached (%llu bytes), further lines dropped",
-                   (unsigned long long)cap);
+                   reserve ? D3D12_LOG_RESERVE_NOTE : D3D12_LOG_CAP_NOTE,
+                   (unsigned long long)limit);
       if (n >= 0) {
          d3d12_log_format_line(line, sizeof(line), 'K', note);
          d3d12_log_write('K', line);
       }
       return;
+   case D3D12_LOG_CAP_DROP:
+   default:
+      return;
    }
-
-   d3d12_log_write(level, line);
-   /* 字节数不分路径记账：上限判定以行为单位，钩子路径同样要能触发上限。 */
-   d3d12_log_bytes += len;
 }
 
 /* 第一次写入的初始化：读开关、定上限、开文件、写 open 行。open 行带进程号与
@@ -365,7 +397,7 @@ d3d12_log_start(void)
             D3D12_LOG_OPEN_PREFIX "%lu start=%llu exe=%s verbose=%d cap=%llu",
             pid, start, exe, d3d12_log_verbose_on,
             (unsigned long long)d3d12_log_cap_active());
-   d3d12_log_line_out('K', body);
+   d3d12_log_line_out('K', 1, body);
 }
 
 /* 详细开关每 5 s 复核一次（README"文件与开关"表）；变化时写一行说明并按新
@@ -388,7 +420,7 @@ d3d12_log_recheck(void)
    snprintf(body, sizeof(body), "verbose switch %s (source %s), cap=%llu",
             d3d12_log_verbose_on ? "on" : "off", d3d12_log_source_name(source),
             (unsigned long long)d3d12_log_cap_active());
-   d3d12_log_line_out('K', body);
+   d3d12_log_line_out('K', 1, body);
 }
 
 /* 公共写入口的公共部分：首次初始化、到期复核、写行。 */
@@ -399,7 +431,7 @@ d3d12_log_emit(char level, const char *body)
    if (!d3d12_log_started)
       d3d12_log_start();
    d3d12_log_recheck();
-   d3d12_log_line_out(level, body);
+   d3d12_log_line_out(level, level == 'E', body);
    ReleaseSRWLockExclusive(&d3d12_log_lock);
 }
 
@@ -551,7 +583,7 @@ d3d12_log_once_note_oom(const char *func, const char *key)
             "registered; lines with keys that are not registered are written "
             "every time and not counted",
             func, key, (unsigned long)d3d12_log_once_n);
-   d3d12_log_line_out('K', body);
+   d3d12_log_line_out('K', 1, body);
 }
 
 /* 计数器登记一次：以"调用点 + 原因"的内容为键（不同原因各自计数，README），
@@ -607,7 +639,9 @@ d3d12_log_once_register(const char *func, const char *key)
 
 /* d3d12_log_once 与 d3d12_log_first 的共同实现：登记一次，第一次触发（或登记
  * 失败、只写不记）写关键行；之后 verbose_after 为真且详细开关打开时写详细行，否则只
- * 计数。 */
+ * 计数。d3d12_log_once（verbose_after 为 0）的首行走余量：建堆、导入失败一类的
+ * 首行要在上限写满之后仍能留下；d3d12_log_first 的首行是建成行一类的常规行，不走。
+ * 首行被余量也拦下时不补写（256 KiB 余量足够放下每个原因的首行）。 */
 static void
 d3d12_log_registered(const char *func, const char *key, int verbose_after,
                      const char *fmt, va_list ap)
@@ -623,9 +657,9 @@ d3d12_log_registered(const char *func, const char *key, int verbose_after,
    d3d12_log_recheck();
    count = d3d12_log_once_register(func, key);
    if (count <= 1)
-      d3d12_log_line_out('K', body);
+      d3d12_log_line_out('K', !verbose_after, body);
    else if (verbose_after && d3d12_log_verbose_on)
-      d3d12_log_line_out('V', body);
+      d3d12_log_line_out('V', 0, body);
    ReleaseSRWLockExclusive(&d3d12_log_lock);
 }
 
@@ -664,6 +698,70 @@ d3d12_log_first_wanted(const char *func, const char *key, int *key_line)
    ReleaseSRWLockExclusive(&d3d12_log_lock);
    *key_line = count <= 1;
    return *key_line || verbose;
+}
+
+/* d3d12_log_first_n 的计数行正文（reference.md"日志行"表）：调用点、键、累计次数
+ * 与 N。 */
+#define D3D12_LOG_FIRST_N_COUNT_FMT                                           \
+   "%s:%s x%lu so far, only the first %u are written as key lines (the "      \
+   "verbose switch writes each one)"
+
+/* d3d12_log_first_n 与 d3d12_log_first_n_wanted 的共同部分：登记一次（与
+ * d3d12_log_once 同一张登记表），过了前 N 次、累计次数是 2 的幂时先写一行计数行
+ * （关键行，不走余量）。返回累计次数。须持锁。 */
+static unsigned long
+d3d12_log_first_n_register(const char *func, const char *key)
+{
+   char body[D3D12_LOG_BODY_MAX + 1];
+   unsigned long count = d3d12_log_once_register(func, key);
+
+   if (d3d12_log_first_n_count_line(count)) {
+      snprintf(body, sizeof(body), D3D12_LOG_FIRST_N_COUNT_FMT,
+               func ? func : "", key ? key : "", count, D3D12_LOG_FIRST_N);
+      d3d12_log_line_out('K', 0, body);
+   }
+   return count;
+}
+
+int
+d3d12_log_first_n_wanted(const char *func, const char *key, int *key_line)
+{
+   unsigned long count;
+   int verbose;
+
+   AcquireSRWLockExclusive(&d3d12_log_lock);
+   if (!d3d12_log_started)
+      d3d12_log_start();
+   d3d12_log_recheck();
+   count = d3d12_log_first_n_register(func, key);
+   verbose = d3d12_log_verbose_on;
+   ReleaseSRWLockExclusive(&d3d12_log_lock);
+   *key_line = d3d12_log_first_n_key(count);
+   return *key_line || verbose;
+}
+
+void
+d3d12_log_first_n(const char *func, const char *key, const char *fmt, ...)
+{
+   char body[D3D12_LOG_BODY_MAX + 1];
+   va_list ap;
+   int key_line;
+
+   /* 先判、再格式化：过了前 N 次又没开详细开关时只计数，不组织正文。 */
+   if (!d3d12_log_first_n_wanted(func, key, &key_line))
+      return;
+   va_start(ap, fmt);
+   d3d12_log_body(body, sizeof(body), fmt, ap);
+   va_end(ap);
+
+   AcquireSRWLockExclusive(&d3d12_log_lock);
+   if (!d3d12_log_started)
+      d3d12_log_start();
+   d3d12_log_recheck();
+   /* 两次取锁之间开关可能刚被关掉：详细行照 d3d12_log_verbose 的口径再判一次。 */
+   if (key_line || d3d12_log_verbose_on)
+      d3d12_log_line_out(key_line ? 'K' : 'V', 0, body);
+   ReleaseSRWLockExclusive(&d3d12_log_lock);
 }
 
 unsigned long
@@ -739,7 +837,7 @@ d3d12_log_summary(const char *where)
          continue;
       }
       if (in_line > 0) {
-         d3d12_log_line_out('K', body);
+         d3d12_log_line_out('K', 0, body);
          used = d3d12_log_summary_head(body, sizeof(body), where, 1);
          in_line = 0;
          if (d3d12_log_summary_entry(body, sizeof(body), &used, 1, e)) {
@@ -752,11 +850,11 @@ d3d12_log_summary(const char *where)
       snprintf(body + used, sizeof(body) - used, " %s:%s x%lu", e->func,
                e->key, e->count);
       memcpy(body + sizeof(body) - 4, "...", 4);
-      d3d12_log_line_out('K', body);
+      d3d12_log_line_out('K', 0, body);
       used = d3d12_log_summary_head(body, sizeof(body), where, 1);
    }
    if (in_line > 0)
-      d3d12_log_line_out('K', body);
+      d3d12_log_line_out('K', 0, body);
    ReleaseSRWLockExclusive(&d3d12_log_lock);
 }
 
@@ -814,6 +912,22 @@ d3d12_log_set_test_cap(size_t bytes)
 }
 
 void
+d3d12_log_set_test_reserve(size_t bytes)
+{
+   AcquireSRWLockExclusive(&d3d12_log_lock);
+   d3d12_log_test_reserve = bytes;
+   ReleaseSRWLockExclusive(&d3d12_log_lock);
+}
+
+void
+d3d12_log_expire_recheck_for_test(void)
+{
+   AcquireSRWLockExclusive(&d3d12_log_lock);
+   d3d12_log_last_check = GetTickCount() - (D3D12_LOG_RECHECK_MS + 1000);
+   ReleaseSRWLockExclusive(&d3d12_log_lock);
+}
+
+void
 d3d12_log_set_test_alloc_fail(int fail)
 {
    AcquireSRWLockExclusive(&d3d12_log_lock);
@@ -847,7 +961,8 @@ d3d12_log_release_state(void)
    }
    d3d12_log_started = 0;
    d3d12_log_bytes = 0;
-   d3d12_log_cap_line_written = 0;
+   d3d12_log_cap_marked = 0;
+   d3d12_log_reserve_marked = 0;
    d3d12_log_flushed = 0;
    d3d12_log_last_flush = 0;
 }
@@ -870,5 +985,6 @@ d3d12_log_reset_for_test(void)
     * 的第一次读取立即生效。 */
    d3d12_log_last_check = GetTickCount() - (D3D12_LOG_RECHECK_MS + 1000);
    d3d12_log_test_cap = 0;
+   d3d12_log_test_reserve = 0;
    ReleaseSRWLockExclusive(&d3d12_log_lock);
 }

@@ -14,6 +14,7 @@
 #include <vulkan/vulkan.h>
 
 #include "panfrost/compiler/pan_compiler.h"
+#include "panfrost/lib/pan_gs_draw.h"
 #include "poly/geometry.h"
 #include "util/bitscan.h"
 #include "util/u_math.h"
@@ -59,7 +60,7 @@ enum panvk_gs_direct_status {
    PANVK_GS_DIRECT_ATOMIC_RESULTS,
 
    /* 动态索引形状下主 GS 写的最大索引值不小于 0xffffffff：32 位索引放不下，
-    * 或与重启值相同（见 panvk_gs_index_value_end64） */
+    * 或与重启值相同（见 pan_gs_draw.h 的 pan_gs_index_value_end64） */
    PANVK_GS_DIRECT_INDEX_VALUE,
 
    /* 未细分的补丁作几何着色器的输入：绘制的补丁控制点数（动态状态
@@ -174,90 +175,28 @@ panvk_gs_mul32_checked(uint64_t *acc, uint64_t factor)
    return product <= UINT32_MAX;
 }
 
-static inline uint64_t
-panvk_gs_rast_vertices64(enum poly_gs_shape shape, uint32_t max_indices,
-                         uint32_t prims_per_instance, uint32_t instance_count)
-{
-   switch (shape) {
-   case POLY_GS_SHAPE_DYNAMIC_INDEXED:
-      return (uint64_t)max_indices * prims_per_instance * instance_count;
-   case POLY_GS_SHAPE_STATIC_INDEXED:
-   case POLY_GS_SHAPE_STATIC_PER_PRIM:
-      return max_indices;
-   case POLY_GS_SHAPE_STATIC_PER_INSTANCE:
-      return (uint64_t)max_indices * prims_per_instance;
-   }
-   return 0;
-}
-
-static inline uint64_t
-panvk_gs_rast_instances64(enum poly_gs_shape shape, uint32_t max_indices,
-                          uint32_t prims_per_instance, uint32_t instance_count)
-{
-   switch (shape) {
-   case POLY_GS_SHAPE_DYNAMIC_INDEXED:
-      return 1;
-   case POLY_GS_SHAPE_STATIC_INDEXED:
-   case POLY_GS_SHAPE_STATIC_PER_PRIM:
-      return (uint64_t)prims_per_instance * instance_count;
-   case POLY_GS_SHAPE_STATIC_PER_INSTANCE:
-      return instance_count;
-   }
-   return 0;
-}
-
-/* 动态索引形状下，主 GS 写进输出索引缓冲的索引值的上界（不含）：最大的索引值是
- * 返回值减 1。展开后的图元号是 (实例号 << primitives_log2) + 图元号
- * （src/poly/nir/poly_nir_lower_gs.c 的 calc_unrolled_index_id），每个图元占
- * index_value_stride 个值（poly_gs_info::index_value_stride），primitives_log2 是
- * 每实例图元数取整到 2 的幂的对数（poly_geometry_params_set_draw）。索引是 32 位，
- * 0xffffffff 是重启值，所以返回值不能超过 0xffffffff。其余形状、空绘制返回 0。
- *
- * 调用前 prims_per_instance × instance_count 不超过 32 位，乘积不会超过 64 位。
- * 索引数（panvk_gs_rast_vertices64）放得下时这一项仍可能放不下：每实例图元数与
- * 输出顶点数两次取整到 2 的幂各可放大近一倍，流号的乘数再放大最多 4 倍。 */
-static inline uint64_t
-panvk_gs_index_value_end64(enum poly_gs_shape shape, uint32_t index_value_stride,
-                           uint32_t prims_per_instance, uint32_t instance_count)
-{
-   if (shape != POLY_GS_SHAPE_DYNAMIC_INDEXED || prims_per_instance == 0 ||
-       instance_count == 0)
-      return 0;
-
-   const uint64_t prims_pot =
-      (uint64_t)1 << util_logbase2_ceil(prims_per_instance);
-
-   return ((uint64_t)(instance_count - 1) * prims_pot + prims_per_instance) *
-          index_value_stride;
-}
-
 /* 一次绘制的光栅化段索引放不放得下 32 位：索引数（rast 的绘制数量）与动态索引
- * 形状下的索引值两项。放得下返回 PANVK_GS_DIRECT_OK；放不下返回是哪一项，
- * *fail_value 是那一项的 64 位取值。panvk_gs_fill_direct_params 与多边形模式选路
- * （csf/panvk_vX_cmd_gs.c 的 cmd_gs_bind_polygon_mode，判换法之后的几何着色器还
- * 放不放得下）共用这一个判断。 */
+ * 形状下的索引值两项。判法在 pan_gs_draw.h 的 pan_gs_rast_indices_fit（与 gallium
+ * 共用），这里把结果换成本驱动的原因码。放得下返回 PANVK_GS_DIRECT_OK；放不下返回
+ * 是哪一项，*fail_value 是那一项的 64 位取值。panvk_gs_fill_direct_params 与多边形
+ * 模式选路（csf/panvk_vX_cmd_gs.c 的 cmd_gs_bind_polygon_mode，判换法之后的几何
+ * 着色器还放不放得下）共用这一个判断。 */
 static inline enum panvk_gs_direct_status
 panvk_gs_rast_indices_fit(enum poly_gs_shape shape, uint32_t max_indices,
                           uint32_t index_value_stride,
                           uint32_t prims_per_instance, uint32_t instance_count,
                           uint64_t *fail_value)
 {
-   const uint64_t rast_vertices = panvk_gs_rast_vertices64(
-      shape, max_indices, prims_per_instance, instance_count);
-
-   if (rast_vertices > UINT32_MAX) {
-      *fail_value = rast_vertices;
+   switch (pan_gs_rast_indices_fit(shape, max_indices, index_value_stride,
+                                   prims_per_instance, instance_count,
+                                   fail_value)) {
+   case PAN_GS_INDEX_FIT_OK:
+      return PANVK_GS_DIRECT_OK;
+   case PAN_GS_INDEX_FIT_RAST_VERTICES:
       return PANVK_GS_DIRECT_RAST_VERTICES;
-   }
-
-   const uint64_t index_end = panvk_gs_index_value_end64(
-      shape, index_value_stride, prims_per_instance, instance_count);
-
-   if (index_end > UINT32_MAX) {
-      *fail_value = index_end;
+   case PAN_GS_INDEX_FIT_INDEX_VALUE:
       return PANVK_GS_DIRECT_INDEX_VALUE;
    }
-
    return PANVK_GS_DIRECT_OK;
 }
 
@@ -359,10 +298,10 @@ panvk_gs_fill_direct_params(struct panvk_gs_direct_params *out,
    if (out->status != PANVK_GS_DIRECT_OK)
       return false;
 
-   uint64_t rast_vertices = panvk_gs_rast_vertices64(
+   uint64_t rast_vertices = pan_gs_rast_vertices64(
       in->shape, in->max_indices, prims_per_instance, in->instance_count);
 
-   uint64_t rast_instances = panvk_gs_rast_instances64(
+   uint64_t rast_instances = pan_gs_rast_instances64(
       in->shape, in->max_indices, prims_per_instance, in->instance_count);
 
    if (rast_instances > UINT32_MAX) {

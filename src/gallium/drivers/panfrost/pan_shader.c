@@ -23,7 +23,7 @@
 #include "pan_gs.h"
 #include "pan_nir.h"
 #include "pan_nir_lower_num_subgroups.h"
-#include "pan_tess.h" /* 外壳与域两个阶段的钩子 */
+#include "pan_tess.h" /* 外壳与域两个阶段用到的内联判定（pan_tess_varying_fixed_mask 等） */
 #include "shader_enums.h"
 
 /* pan_gs.c 与本文件共用声明；tgsi_to_nir 直接读裁剪与剔除距离的个数，
@@ -1186,7 +1186,7 @@ pan_create_shader_state(struct pipe_context *pctx,
     * 输出缓冲，之后的 postprocess 可能重收 shader_info。 */
    if (nir->info.stage == MESA_SHADER_VERTEX &&
        pan_screen(pctx->screen)->gs_enabled) {
-      so->vs_sw_nir = panfrost_gs_vs_sw_nir(nir, so);
+      so->vs_sw_nir = pan_context(pctx)->sw_geom_ops->vs_sw_nir(nir, so);
       so->vs_sw_outputs = so->vs_sw_nir->info.outputs_written;
    }
 
@@ -1258,9 +1258,9 @@ pan_create_shader_state(struct pipe_context *pctx,
    }
 
    /* 接几何链的软件变体在这里预编（槽 vs_sw）；接外壳的那一份在第一次细分绘制时
-    * 从同一份源 NIR 编进另一个槽（vs_sw_tcs，pan_cmdstream.c 的细分路径取）。 */
+    * 从同一份源 NIR 编进另一个槽（vs_sw_tcs，pan_cmdstream_tess.c 的细分路径取）。 */
    if (so->vs_sw_nir)
-      panfrost_gs_compile_vs_sw(ctx, so, MESA_SHADER_GEOMETRY);
+      ctx->sw_geom_ops->compile_vs_sw(ctx, so, MESA_SHADER_GEOMETRY);
 
    /* Compile the program. We don't use vertex shader keys, so there will
     * be no further vertex shader variants. We do have fragment shader
@@ -1318,7 +1318,8 @@ panfrost_create_shader_state_mirrored(struct pipe_context *pctx,
    case MESA_SHADER_VERTEX:
       return pan_create_shader_state(pctx, cso, register_mirrors);
    case MESA_SHADER_GEOMETRY:
-      return panfrost_gs_create_state_mirrored(pctx, cso, register_mirrors);
+      return pan_context(pctx)->sw_geom_ops->create_state_mirrored(
+         pctx, cso, register_mirrors);
    case MESA_SHADER_TESS_EVAL: {
       /* 域着色器的两种变体都在绘制时按键编，没有预编：建完再记 */
       void *so =
@@ -1476,10 +1477,4 @@ panfrost_shader_context_init(struct pipe_context *pctx)
    pctx->bind_compute_state = panfrost_bind_compute_state;
    pctx->get_compute_state_info = panfrost_get_compute_state_info;
    pctx->delete_compute_state = panfrost_delete_shader_state;
-
-   panfrost_gs_context_init(pctx); /* GS 默认打开（v10+），RK_GS=0 时不挂 GS 钩子 */
-
-   /* 外壳与域两个阶段的钩子。与 GS 同一个开关（v10 且 RK_GS 不
-    * 为 0），关时七个钩子都不挂，前端判空后拒绝建这两个阶段的着色器 */
-   panfrost_tess_context_init(pctx);
 }

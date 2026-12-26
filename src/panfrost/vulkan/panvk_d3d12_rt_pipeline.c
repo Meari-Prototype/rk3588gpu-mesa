@@ -6,7 +6,7 @@
 /* 文档：D12-ADV-RT
  *
  * 后端表"光追管线"一节的 PanVK 一侧（声明、调用规则与中立结构在 panvk_d3d12.h，
- * 后端表的一节在 d3d12_device.h，单测的假后端在 d3d12/tests/d3d12_fake_backend.c）。
+ * 后端表的一节在 d3d12_rt_backend.h，单测的假后端在 d3d12/tests/d3d12_fake_backend.c）。
  * D3D12 前端按状态对象的子对象求出阶段、命中组与库，把每个导出经翻译库单独译成一段
  * SPIR-V 交下来；本文件建一条 PanVK 的光追管线（集合建为管线库），再取组句柄与组
  * 栈大小、销毁，并在命令缓冲上录四项光追命令：绑光追管线、设栈大小、TraceRays 与

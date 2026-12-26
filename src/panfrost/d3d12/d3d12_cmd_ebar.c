@@ -53,6 +53,7 @@
 #include "d3d12_cmd_ebar.h"
 
 #include "d3d12_barrier_rules.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_rt.h"
 #include "d3d12_cmd_rules.h"
@@ -236,7 +237,7 @@ ebar_discard_fill_barrier(D3D12DDI_HCOMMANDLIST hCommandList,
                           struct d3d12_device *dev,
                           struct ebar_discard_fill *fill)
 {
-   HRESULT hr = dev->backend->cmd_barrier(
+   HRESULT hr = dev->backend->cmd->cmd_barrier(
       dev, fill->cmdbuf, D3D12_BARRIER_ALL_SRC_STAGES,
       D3D12_BARRIER_ALL_SRC_ACCESS, D3D12_BARRIER_ALL_DST_STAGES,
       D3D12_BARRIER_ALL_DST_ACCESS);
@@ -321,8 +322,8 @@ ebar_discard_one(D3D12DDI_HCOMMANDLIST hCommandList,
       return true;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL ||
-       dev->backend->cmd_fill_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL ||
+       dev->backend->cmd->cmd_fill_buffer == NULL) {
       D3D12_LOG_ONCE("enhanced barrier discard fill backends",
                      "pfnBarrier: command list %p: this build has no command "
                      "barrier or fill backend, the AFBC headers are not zeroed",
@@ -339,7 +340,7 @@ ebar_discard_one(D3D12DDI_HCOMMANDLIST hCommandList,
 
    for (slice = 0; slice < count; slice++) {
       uint64_t slice_offset = base + (uint64_t)slice * stride;
-      HRESULT hr = dev->backend->cmd_fill_buffer(dev, fill->cmdbuf, buffer,
+      HRESULT hr = dev->backend->cmd->cmd_fill_buffer(dev, fill->cmdbuf, buffer,
                                                  slice_offset, size, 0);
 
       if (FAILED(hr)) {
@@ -763,7 +764,7 @@ d3d12_cmd_list_barrier(D3D12DDI_HCOMMANDLIST hCommandList, UINT32 NumBarriers,
                         "%u item(s)",
                         hCommandList.pDrvPrivate, (unsigned)NumBarriers);
    } else {
-      if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
          D3D12_LOG_ONCE("no command barrier backend",
                         "pfnBarrier: command list %p: this build has no command "
                         "barrier backend, the global barrier is not recorded",
@@ -772,7 +773,7 @@ d3d12_cmd_list_barrier(D3D12DDI_HCOMMANDLIST hCommandList, UINT32 NumBarriers,
          goto done;
       }
       {
-         HRESULT hr = dev->backend->cmd_barrier(dev, cmdbuf, combine.src_stages,
+         HRESULT hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, combine.src_stages,
                                                 combine.src_access,
                                                 combine.dst_stages,
                                                 combine.dst_access);

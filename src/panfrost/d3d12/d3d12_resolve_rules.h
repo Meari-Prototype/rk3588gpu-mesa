@@ -84,7 +84,7 @@
 #define D3D12_RESOLVE_RULES_H
 
 #include "d3d12_adapter.h"
-#include "d3d12_device.h"
+#include "d3d12_draw_types.h"
 #include "d3d12_feedback_rules.h"
 #include "d3d12_format.h"
 #include "d3d12_tcopy_rules.h"

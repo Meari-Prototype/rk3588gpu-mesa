@@ -152,8 +152,6 @@
 #include "vk_shader.h"
 #include "vk_util.h"
 
-#include "../d3d12/d3d12_shader_comment.h"
-
 #include "spirv/nir_spirv.h"
 
 /* 视图掩码非 0 时按降低前的 NIR 判顶点段是否写内存：需要
@@ -593,7 +591,7 @@ panvk_d3d12_internal_gfx_shader_compile(
    const struct panvk_d3d12_xfb_plan *xfb, uint32_t view_mask,
    const struct panvk_d3d12_gfx_primitive_input *primitive_inputs,
    uint32_t primitive_input_count, const VkSpecializationInfo *spec_info,
-   struct panvk_shader **out_vertex_shader,
+   bool capture_ir, struct panvk_shader **out_vertex_shader,
    struct panvk_shader **out_task_shader,
    struct panvk_shader **out_mesh_shader,
    struct panvk_shader **out_hull_shader,
@@ -1313,7 +1311,7 @@ panvk_d3d12_internal_gfx_shader_compile(
    if (has_mesh) {
       /* 没有任务段时网格主段带 VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT：PanVK
        * 按这一位决定网格主段的编法（两种编成不同的二进制，见
-       * panvk_vX_shader.c 的 MESA_SHADER_MESH 一支）。 */
+       * panvk_vX_shader_variants.c 的 MESA_SHADER_MESH 一支）。 */
       infos[shader_count++] = (struct vk_shader_compile_info){
          .stage = MESA_SHADER_MESH,
          .flags = VK_SHADER_CREATE_INDEPENDENT_SETS_BIT_MESA |
@@ -1415,9 +1413,10 @@ panvk_d3d12_internal_gfx_shader_compile(
    }
 
    /* 着色器注释的反汇编（模块文档 rk3588gpu-win/docs/d3d12/integration/capture-replay/）：
-    * 建管线状态之前把 RK_D3D12_SHADER_ASM 设成 "1" 时各段多留一份文本，PanVK
-    * 生成 asm_str 并在反序列化时读回。快照在 OpenAdapter12 里读过一次。 */
-   if (d3d12_shader_comment_asm_capture_enabled()) {
+    * capture_ir 为真时各段多留一份文本，PanVK 生成 asm_str 并在反序列化时读回。
+    * 取值由调用方按参数给（D3D12 一侧是桥按 RK_D3D12_SHADER_ASM 的快照传），本
+    * 入口不读前端的状态。 */
+   if (capture_ir) {
       for (uint32_t i = 0; i < shader_count; i++)
          infos[i].flags |=
             VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;

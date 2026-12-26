@@ -15,9 +15,10 @@
  * 伴随队列等 P、提交命令缓冲、伴随队列信号 Q、主上下文等 Q"的次序走一段；立即
  * 写入、结束查询与汇集查询数据三行调 d3d12_video_aux.c 的同名执行入口，按记录的
  * 载荷写详细行（命令已录在伴随段的命令缓冲里，这三行不再提命令）；设谓词一行
- * 同样只写详细行，谓词值的快照已经录在伴随段里。编码一帧与解析编码元数据两行读
- * 物理设备的 kmod 设备、编在带 PanVK 包含路径的库里，不带 PanVK 的构建按未实现
- * 处理。其余各行是"未实现"执行器：返回 E_NOTIMPL 并写一行种类名，执行器据此停在
+ * 同样只写详细行，谓词值的快照已经录在伴随段里。编码一帧与解析编码元数据两行的
+ * 实现读物理设备的 kmod 设备、编在 PanVK 一侧的库里，本表经设备后端表的视频子表
+ * （d3d12_video_backend.h 的 enc_encode_frame 与 enc_resolve_metadata）调用，表项
+ * 为空（不带 PanVK 的档）时按未实现处理。其余各行是"未实现"执行器：返回 E_NOTIMPL 并写一行种类名，执行器据此停在
  * 一条并把设备置为已移除。三个"已实现"常量（d3d12_video_rules.h）都为 1，三类
  * 记录在正常路径上就会建出。
  *
@@ -26,9 +27,10 @@
 
 #include "d3d12_video_exec.h"
 
+#include "d3d12_device.h"
 #include "d3d12_log.h"
 #include "d3d12_video_aux.h"
-#include "d3d12_video_enc.h"
+#include "d3d12_video_backend.h"
 
 /* 一条未实现的执行器：写一行种类名（同一类的这一行只写第一次）并返回 E_NOTIMPL。 */
 static HRESULT
@@ -49,33 +51,58 @@ video_exec_decode_frame(struct d3d12_video_exec *ex, const void *payload)
    return video_exec_unimplemented("DECODE_FRAME");
 }
 
+/* 本批设备的视频子表。ex 或 ex->dev 为空时没有设备可取子表：写一行原因（种类名、
+ * 执行器与设备的取值）、经 *out_hr 交 E_INVALIDARG（与 PanVK 一侧实现收到空执行器
+ * 时的返回码相同）并回空。设备在而没有后端表或视频子表时回空、*out_hr 不动。 */
+static const struct d3d12_video_backend *
+video_exec_backend(const struct d3d12_video_exec *ex, const char *name,
+                   HRESULT *out_hr)
+{
+   if (ex == NULL || ex->dev == NULL) {
+      d3d12_log_once("pfnExecuteCommandLists", "video exec without executor",
+                     "pfnExecuteCommandLists: cannot execute %s: executor %p, "
+                     "device %p; return E_INVALIDARG (0x80070057)",
+                     name, (const void *)ex,
+                     ex != NULL ? (const void *)ex->dev : NULL);
+      *out_hr = E_INVALIDARG;
+      return NULL;
+   }
+   return ex->dev->backend != NULL ? ex->dev->backend->video : NULL;
+}
+
 /* 编码一帧：录制时已把记录展开成"输入拷贝伴随段、编码记录、元数据伴随段"，
- * 本行只把编码记录交给延后段。编码执行侧读物理设备的 kmod 设备，编在带 PanVK
- * 包含路径的库里；不带 PanVK 的构建没有这一份，按未实现处理（与其它视频入口的
- * 无 PanVK 构建同一做法）。 */
+ * 本行只把编码记录交给延后段。编码执行侧读物理设备的 kmod 设备，编在 PanVK 一侧
+ * 的库里，经视频子表的 enc_encode_frame 调用；表项为空（不带 PanVK 的档）时按
+ * 未实现处理（与其它视频入口的无 PanVK 构建同一做法）。 */
 static HRESULT
 video_exec_encode_frame(struct d3d12_video_exec *ex, const void *payload)
 {
-#ifdef D3D12_WITH_PANVK_DEVICE
-   return d3d12_video_enc_exec_encode_frame(ex, payload);
-#else
-   (void)ex;
-   (void)payload;
+   HRESULT hr = E_NOTIMPL;
+   const struct d3d12_video_backend *video =
+      video_exec_backend(ex, "ENCODE_FRAME", &hr);
+
+   if (video != NULL && video->enc_encode_frame != NULL)
+      return video->enc_encode_frame(ex, payload);
+   if (hr == E_INVALIDARG)
+      return hr;
    return video_exec_unimplemented("ENCODE_FRAME");
-#endif
 }
 
+/* 解析编码元数据：与编码一帧同一做法，经视频子表的 enc_resolve_metadata 调用，
+ * 表项为空时按未实现处理。 */
 static HRESULT
 video_exec_resolve_encoder_metadata(struct d3d12_video_exec *ex,
                                     const void *payload)
 {
-#ifdef D3D12_WITH_PANVK_DEVICE
-   return d3d12_video_enc_exec_resolve_metadata(ex, payload);
-#else
-   (void)ex;
-   (void)payload;
+   HRESULT hr = E_NOTIMPL;
+   const struct d3d12_video_backend *video =
+      video_exec_backend(ex, "RESOLVE_ENCODER_METADATA", &hr);
+
+   if (video != NULL && video->enc_resolve_metadata != NULL)
+      return video->enc_resolve_metadata(ex, payload);
+   if (hr == E_INVALIDARG)
+      return hr;
    return video_exec_unimplemented("RESOLVE_ENCODER_METADATA");
-#endif
 }
 
 static HRESULT
@@ -99,12 +126,7 @@ video_exec_end_query(struct d3d12_video_exec *ex, const void *payload)
    return d3d12_video_aux_exec_end_query(ex, payload);
 }
 
-/* 汇集查询数据一行的入口（d3d12_video_aux.c 的解析一节）。载荷的形状只在录制与
- * 执行两处使用，所以结构不对外声明，原型在这里随这一行给出。 */
-HRESULT
-d3d12_video_aux_exec_resolve_query_data(struct d3d12_video_exec *ex,
-                                        const void *payload);
-
+/* 汇集查询数据一行的入口（d3d12_video_aux.c 的解析一节，声明在 d3d12_video_aux.h）。 */
 static HRESULT
 video_exec_resolve_query_data(struct d3d12_video_exec *ex, const void *payload)
 {

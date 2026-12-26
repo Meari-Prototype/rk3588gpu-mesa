@@ -58,6 +58,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_cmd_query.h"
 #include "d3d12_cmd_rules.h"
@@ -198,7 +199,7 @@ video_aux_wbi_clear_reserved(struct d3d12_video_list *list,
 static HRESULT
 video_aux_marker_barrier(struct d3d12_device *dev, void *cmdbuf)
 {
-   return dev->backend->cmd_barrier(
+   return dev->backend->cmd->cmd_barrier(
       dev, cmdbuf, D3D12_CMD_STAGE_ALL_COMMANDS, D3D12_CMD_ACCESS_MEMORY_WRITE,
       D3D12_CMD_STAGE_ALL_COMMANDS | D3D12_CMD_STAGE_HOST,
       D3D12_CMD_ACCESS_MEMORY_READ | D3D12_CMD_ACCESS_MEMORY_WRITE |
@@ -306,7 +307,7 @@ d3d12_video_aux_write_buffer_immediate(
    if (accepted == 0)
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_update_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_update_buffer == NULL) {
       d3d12_video_list_fail(
          list, E_FAIL,
          "pfnWriteBufferImmediate: the %u write(s) are not recorded: this build "
@@ -333,7 +334,7 @@ d3d12_video_aux_write_buffer_immediate(
          continue;
 
       if (mode == (uint32_t)D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT) {
-         if (dev->backend->cmd_barrier == NULL) {
+         if (dev->backend->cmd->cmd_barrier == NULL) {
             d3d12_video_list_fail(
                list, E_FAIL,
                "pfnWriteBufferImmediate: the write of pParams[%u] Dst=0x%016llx "
@@ -355,7 +356,7 @@ d3d12_video_aux_write_buffer_immediate(
       }
 
       /* 数据指针指向调用方的参数数组：后端在录制时同步复制。 */
-      hr = dev->backend->cmd_update_buffer(dev, cmdbuf, buffer, offset,
+      hr = dev->backend->cmd->cmd_update_buffer(dev, cmdbuf, buffer, offset,
                                            sizeof(param->Value), &param->Value);
       if (FAILED(hr)) {
          d3d12_video_list_fail(
@@ -887,7 +888,7 @@ d3d12_video_aux_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
       /* 源是堆的内联缓冲里的第 StartElement 项（一项 8 字节）。 */
       src_offset = (uint64_t)StartElement * result_size;
    } else {
-      if (dev->backend->cmd_copy_buffer == NULL) {
+      if (dev->backend->cmd->cmd_copy_buffer == NULL) {
          D3D12_LOG_ONCE("no query copy buffer backend",
                         "%s: video command list %p: this build has no buffer copy "
                         "backend, the video decode statistics resolve of heap %p "
@@ -931,7 +932,7 @@ d3d12_video_aux_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
          &step);
    } else {
       step = "backend cmd_copy_buffer";
-      hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, buffer,
+      hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, buffer,
                                          buffer_base + DestinationOffset,
                                          src_buffer, src_offset, num_bytes);
    }
@@ -1049,7 +1050,7 @@ d3d12_video_aux_set_predication(D3D12DDI_HCOMMANDLIST hCommandList,
    }
    dev = d3d12_video_list_device(list);
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_copy_buffer == NULL) {
+       dev->backend->cmd->cmd_copy_buffer == NULL) {
       d3d12_video_list_fail(list, E_FAIL,
                             "%s: video command list %p: the predication value "
                             "copy is not recorded: device %p, backend %s, buffer "
@@ -1057,7 +1058,7 @@ d3d12_video_aux_set_predication(D3D12DDI_HCOMMANDLIST hCommandList,
                             dev != NULL && dev->backend != NULL ? "present"
                                                                : "NULL",
                             dev != NULL && dev->backend != NULL &&
-                                  dev->backend->cmd_copy_buffer != NULL
+                                  dev->backend->cmd->cmd_copy_buffer != NULL
                                ? "present"
                                : "NULL");
       return;
@@ -1096,7 +1097,7 @@ d3d12_video_aux_set_predication(D3D12DDI_HCOMMANDLIST hCommandList,
    cmdbuf = d3d12_video_list_companion_cmdbuf(list);
    if (cmdbuf == NULL)
       return;
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, slot_buffer, slot_offset,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, slot_buffer, slot_offset,
                                       src_buffer, src_base + AlignedBufferOffset,
                                       8u);
    if (FAILED(hr)) {
@@ -1590,7 +1591,13 @@ video_aux_stats_run(struct d3d12_video_worker *w, void *payload)
               ? 0
               : PAN_WDDM_KMOD_VIDEO_DEC_RESULT_LAYOUT;
    } else {
-      struct pan_kmod_dev *kmod = d3d12_panvk_kmod_device(job->dev);
+      /* 内核设备经后端表的 kmod_device_get 取（d3d12_device.h）；表项为空与取不到
+       * 同样走 noDevice 一支。 */
+      struct pan_kmod_dev *kmod =
+         job->dev != NULL && job->dev->backend != NULL &&
+               job->dev->backend->kmod_device_get != NULL
+            ? job->dev->backend->kmod_device_get(job->dev)
+            : NULL;
 
       if (kmod == NULL) {
          why = "noDevice";

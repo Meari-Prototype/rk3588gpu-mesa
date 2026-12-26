@@ -57,11 +57,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_present_rules.h"
 #include "d3d12_queue.h"
 #include "d3d12_resource.h"
@@ -158,6 +160,11 @@ present_surface_facts(D3D12DDI_HRESOURCE hResource, UINT subresource)
  *     上一帧 Blt 还在读的中转资源；应用写源的渲染也在这一点之前完成。
  *   - 拷贝之后：命令列表关闭时的全屏障（d3d12_cmd_list.c 的关闭一节，同一组掩码）
  *     让子队列 0 等拷贝写完，内核的 Blt 排在子队列 0 的这个作业之后。
+ *   - 两道屏障都要真正落到子队列 0 上：PanVK 对没有图形工作的命令缓冲做了单流
+ *     优化（屏障源侧只留录过命令的子队列、对空 VT/FRAG 的等待推迟到结尾丢掉），
+ *     这样的列表里子队列 0 不出流，内核 Blt 会与计算子队列上的拷贝赛跑、读到上一帧
+ *     （ISS-D12-LAYR-ON12-T525）。因此调用方在这之前先调后端的 cmd_present_order
+ *     把这张命令缓冲切到三流模式（present_blt_order）。
  *
  * 成功时回中转资源的分配句柄。失败时返回 0：中转资源取不到时 *out_record_failed
  * 为假（命令缓冲没有写过，原因已写，不报列表错误）；屏障、拷贝或解析录制失败时
@@ -207,7 +214,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
       return 0;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("blt staging no barrier",
                      "pfnPresent: this build has no cmd_barrier backend, the "
                      "blt present of command list %p is not prepared, report "
@@ -217,7 +224,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
       *out_record_failed = true;
       return 0;
    }
-   hr = dev->backend->cmd_barrier(
+   hr = dev->backend->cmd->cmd_barrier(
       dev, cmdbuf, D3D12_CMD_STAGE_ALL_COMMANDS, D3D12_CMD_ACCESS_MEMORY_WRITE,
       D3D12_CMD_STAGE_ALL_COMMANDS,
       D3D12_CMD_ACCESS_MEMORY_READ | D3D12_CMD_ACCESS_MEMORY_WRITE);
@@ -257,7 +264,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
       region.extent[2] = 1;
       region.mode = D3D12_DRAW_RESOLVE_MODE_AVERAGE;
       region.stencil_mode = D3D12_DRAW_RESOLVE_MODE_NONE;
-      if (dev->backend == NULL || dev->backend->cmd_resolve_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_resolve_image == NULL) {
          D3D12_LOG_ONCE("blt staging no resolve",
                         "pfnPresent: this build has no cmd_resolve_image "
                         "backend, the blt present of command list %p is not "
@@ -267,7 +274,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
          *out_record_failed = true;
          return 0;
       }
-      hr = dev->backend->cmd_resolve_image(dev, cmdbuf, src_res->texture.image,
+      hr = dev->backend->cmd->cmd_resolve_image(dev, cmdbuf, src_res->texture.image,
                                            staging->texture.image, &region);
    } else {
       struct d3d12_draw_image_copy region;
@@ -282,7 +289,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
       region.extent[0] = width;
       region.extent[1] = height;
       region.extent[2] = 1;
-      if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
          D3D12_LOG_ONCE("blt staging no copy",
                         "pfnPresent: this build has no cmd_copy_image "
                         "backend, the blt present of command list %p is not "
@@ -292,7 +299,7 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
          *out_record_failed = true;
          return 0;
       }
-      hr = dev->backend->cmd_copy_image(dev, cmdbuf, src_res->texture.image,
+      hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src_res->texture.image,
                                         staging->texture.image, 1, &region);
    }
    if (FAILED(hr)) {
@@ -311,6 +318,38 @@ present_blt_stage(struct d3d12_device *dev, void *cmdbuf,
    }
    *out_staging = staging;
    return d3d12_resource_allocation(staging);
+}
+
+/* Blt 呈现的次序（模块文档 flip-present/design.md"执行次序"）：把这张命令缓冲切到
+ * 三流模式，拷贝前的屏障、拷贝与关闭时的屏障因此都按三条子队列流录，子队列 0
+ * 一定出流并等齐计算与片元，内核排在它之后的 Blt 读到的是这一帧。源可显示、不经
+ * 中转的一路同样要：子队列 0 要等之前的渲染写完源。失败只写一行原因、不报运行时
+ * （与登记失败同一口径：报错会让运行时移除设备），这一帧照样交出。 */
+static void
+present_blt_order(struct d3d12_device *dev, void *cmdbuf,
+                  D3D12DDI_HCOMMANDLIST hCommandList)
+{
+   HRESULT hr;
+
+   if (dev->backend == NULL || dev->backend->present->cmd_present_order == NULL) {
+      D3D12_LOG_ONCE("blt present order missing",
+                     "pfnPresent: this build has no cmd_present_order backend: "
+                     "command list %p keeps the single-stream recording, the "
+                     "kernel blt may run before the copy into the staging; the "
+                     "present goes on",
+                     hCommandList.pDrvPrivate);
+      return;
+   }
+   hr = dev->backend->present->cmd_present_order(dev, cmdbuf);
+   if (FAILED(hr)) {
+      D3D12_LOG_ONCE("blt present order failed",
+                     "pfnPresent: blt present: switching command list %p to "
+                     "three command streams failed (cmd_present_order HRESULT "
+                     "0x%08x); the kernel blt may run before the copy into the "
+                     "staging, nothing is reported to the runtime and the "
+                     "present goes on",
+                     hCommandList.pDrvPrivate, (unsigned)hr);
+   }
 }
 
 void APIENTRY
@@ -680,6 +719,7 @@ d3d12_present_present(D3D12DDI_HCOMMANDLIST hCommandList,
    if (blt) {
       bool record_failed = false;
 
+      present_blt_order(dev, cmdbuf, hCommandList);
       (void)d3d12_present_blt_register(dev, queue);
       if (check.staging) {
          src_allocation = present_blt_stage(dev, cmdbuf, queue, src_res, &check,
@@ -1018,7 +1058,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
       region.extent[2] = 1;
       backend_item = "cmd_copy_image";
       path_name = "copy";
-      if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
          D3D12_LOG_ONCE("blt no backend",
                         "pfnBlt: this build has no cmd_copy_image backend, "
                         "the blt on command list %p is not recorded, report "
@@ -1027,7 +1067,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_copy_image(dev, cmdbuf, src->texture.image,
+      hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src->texture.image,
                                         dst->texture.image, 1, &region);
       break;
    }
@@ -1057,7 +1097,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
       region.dst_rect[1][2] = plan.dst_rect[1][2];
       backend_item = "cmd_blit_image";
       path_name = "blit";
-      if (dev->backend == NULL || dev->backend->cmd_blit_image == NULL) {
+      if (dev->backend == NULL || dev->backend->present->cmd_blit_image == NULL) {
          D3D12_LOG_ONCE("blt no backend",
                         "pfnBlt: this build has no cmd_blit_image backend, "
                         "the blt on command list %p is not recorded, report "
@@ -1066,7 +1106,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_blit_image(dev, cmdbuf, src->texture.image,
+      hr = dev->backend->present->cmd_blit_image(dev, cmdbuf, src->texture.image,
                                         dst->texture.image, 1, &region,
                                         plan.filter);
       break;
@@ -1095,7 +1135,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
       region.flags = 0;
       backend_item = "cmd_resolve_image";
       path_name = "resolve";
-      if (dev->backend == NULL || dev->backend->cmd_resolve_image == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_resolve_image == NULL) {
          D3D12_LOG_ONCE("blt no backend",
                         "pfnBlt: this build has no cmd_resolve_image backend, "
                         "the blt on command list %p is not recorded, report "
@@ -1104,7 +1144,7 @@ d3d12_present_blt(D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_resolve_image(dev, cmdbuf, src->texture.image,
+      hr = dev->backend->cmd->cmd_resolve_image(dev, cmdbuf, src->texture.image,
                                            dst->texture.image, &region);
       break;
    }

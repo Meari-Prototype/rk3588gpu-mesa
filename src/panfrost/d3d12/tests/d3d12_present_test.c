@@ -1814,6 +1814,38 @@ last_barrier(void)
    return NULL;
 }
 
+/* 最近一条名为 name 的命令项记录；没有时回 NULL。 */
+static const struct d3d12_fake_backend_cmd_call *
+last_cmd_call(const char *name)
+{
+   int i;
+
+   for (i = d3d12_fake_backend_cmd_call_count() - 1; i >= 0; i--) {
+      const struct d3d12_fake_backend_cmd_call *rec =
+         d3d12_fake_backend_cmd_call(i);
+
+      if (rec != NULL && strcmp(rec->name, name) == 0)
+         return rec;
+   }
+   return NULL;
+}
+
+/* 呈现次序一项（cmd:present_order，ISS-D12-LAYR-ON12-T525）录在拷贝前屏障与拷贝
+ * （或解析）之前，交的是同一张命令缓冲。 */
+static bool
+order_before_barrier(const char *copy_step)
+{
+   const struct d3d12_fake_backend_cmd_call *order =
+      last_cmd_call("cmd:present_order");
+   const struct d3d12_fake_backend_cmd_call *barrier = last_barrier();
+   int o = last_step("cmd:present_order");
+   int b = last_step("cmd:barrier");
+   int c = last_step(copy_step);
+
+   return order != NULL && barrier != NULL && o >= 0 && b > o && c > b &&
+          order->cmdbuf == barrier->cmdbuf;
+}
+
 /* 拷贝之前的那道全屏障：源 ALL_COMMANDS 与 MEMORY_WRITE，目的 ALL_COMMANDS 与
  * MEMORY_READ|MEMORY_WRITE，录在拷贝（或解析）之前。 */
 static bool
@@ -1957,6 +1989,47 @@ case_blt_present(void)
    CHECK(d3d12_fake_backend_present_blt_register_calls() == 3);
    CHECK(barrier_before("draw:copy_image"));
 
+   /* 呈现次序一项（ISS-D12-LAYR-ON12-T525）：Blt 分支一进来就调一次，排在拷贝前
+    * 屏障与拷贝之前，交的是这张列表的命令缓冲；源可显示、不经中转的一路也调
+    * （子队列 0 要等之前的渲染写完源）。 */
+   d3d12_fake_backend_clear_steps();
+   calls = d3d12_fake_backend_present_order_calls();
+   call_present(hList, hBltQueue, &args, &present, &contexts, &hwqueues);
+   CHECK(d3d12_fake_backend_present_order_calls() == calls + 1);
+   CHECK(order_before_barrier("draw:copy_image"));
+   d3d12_fake_backend_clear_steps();
+   blt_args(&args, disp);
+   call_present(hList, hBltQueue, &args, &present, &contexts, &hwqueues);
+   CHECK(present.BroadcastSrcAllocation[0] == alloc_a &&
+         present.AddedGpuWork == FALSE);
+   CHECK(d3d12_fake_backend_present_order_calls() == calls + 2);
+   CHECK(last_step("cmd:present_order") >= 0 && last_step("cmd:barrier") < 0 &&
+         last_step("draw:copy_image") < 0);
+
+   /* 回到经中转的一路：每次 Blt 呈现都调，没有开关可以跳过（同一张命令缓冲上重复
+    * 调由后端只认第一次）。 */
+   d3d12_fake_backend_clear_steps();
+   blt_args(&args, big);
+   call_present(hList, hBltQueue, &args, &present, &contexts, &hwqueues);
+   CHECK(present.BroadcastSrcAllocation[0] == first_staging &&
+         present.AddedGpuWork == TRUE);
+   CHECK(d3d12_fake_backend_present_order_calls() == calls + 3);
+   CHECK(order_before_barrier("draw:copy_image"));
+
+   /* 呈现次序一项失败：只写一行原因、不报运行时，这一帧照样交出（拷贝照录）。 */
+   d3d12_fake_backend_fail_cmd_present_order(E_FAIL);
+   calls = d3d12_fake_rt_cmdlist_count(&rt);
+   sink_clear();
+   poison_outputs(&present, &contexts, &hwqueues);
+   call_present(hList, hBltQueue, &args, &present, &contexts, &hwqueues);
+   CHECK(present.BroadcastSrcAllocation[0] == first_staging &&
+         present.AddedGpuWork == TRUE);
+   CHECK(d3d12_fake_rt_cmdlist_count(&rt) == calls);
+   CHECK(sink_count("to three command streams failed") == 1);
+   CHECK(d3d12_cmd_list_state((const struct d3d12_cmd_list *)list_mem) ==
+         D3D12_CMD_LIST_STATE_RECORDING);
+   d3d12_fake_backend_fail_cmd_present_order(S_OK);
+
    /* 两条交换链（64×64 与 48×32）在同一条队列上交替：各建一次，之后都复用，
     * 不换下、不释放，建立行只写两次。 */
    sink_clear();
@@ -2094,6 +2167,7 @@ case_blt_present(void)
    CHECK(present.AddedGpuWork == TRUE && present.BroadcastSrcAllocation[0] != 0);
    CHECK(sink_contains("it is resolved into the staging"));
    CHECK(barrier_before("draw:resolve_image"));
+   CHECK(order_before_barrier("draw:resolve_image"));
 
    /* MipLevels 为 0（完整链）：64×64 解析成 7 级，子资源 0 收下。 */
    fill_blt_resource(resource_blt_small_mem, (struct d3d12_heap *)heap_mem_a,

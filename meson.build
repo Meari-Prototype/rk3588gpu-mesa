@@ -1835,7 +1835,7 @@ endif
 
 allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
 
-# rk3588gpu-win：Windows 上 panthor-win 只剩头替身（rk3588gpu-win/mesa/winshim：xf86drm.h、unistd.h、poll.h、sched.h、
+# rk3588gpu-win：Windows 上 panthor-win 只剩头替身（rk3588gpu-win/mesa/winshim：dlfcn.h、xf86drm.h、unistd.h、poll.h、sched.h、
 # sys/{ioccom,ioctl,mman}.h）作为编译期 include 的最后处理。W1（rk3588gpu-win/mesa/w1，libdrm 子集 + Escape 隧道）
 # 已退役——PanVK 的传输层是原生 WDDM kmod 后端（pan_wddm_kmod.c）与 vk_wddm_sync，W1 不再参与
 # 编译与链接，dep_libdrm 在 Windows 上落 null_dep（vk_drm_syncobj.c / u_sync_provider.c 由 found() 条件自动不编）；
@@ -2401,7 +2401,7 @@ add_project_arguments(c_args,   language : ['c'])
 add_project_arguments(cpp_args, language : ['cpp'])
 
 if with_panthor_win or (host_machine.system() == 'windows' and with_gallium_rusticl)
-  # 头替身（xf86drm.h、unistd.h、poll.h、sched.h、sys/{ioccom,ioctl,mman}.h）对所有目标可见（
+  # 头替身（dlfcn.h、xf86drm.h、unistd.h、poll.h、sched.h、sys/{ioccom,ioctl,mman}.h）对所有目标可见（
   # drm_fourcc.h 经 pan_afbc.h 进到很多不依赖 dep_libdrm 的目标）。meson 的 has_header 探测不受 add_project_arguments 影响。
   # 只留替身头，不再有 W1 静态库（libw1 / dep_libdrm 的 link_with 段已删）——替换它的符号的是
   # pan_wddm_kmod.c（D3DKMT 提交层）与 vk_wddm_sync.c（D3DKMT monitored fence 的 vk_sync）；cfgmgr32 只被 W1

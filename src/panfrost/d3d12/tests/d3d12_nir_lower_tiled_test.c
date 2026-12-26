@@ -1288,7 +1288,7 @@ case_probe_shaders(struct panvk_device *ldev,
       memset(&info, 0, sizeof(info));
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-         layouts, layout.push_constant_dwords * 4u, &shader, &info);
+         layouts, layout.push_constant_dwords * 4u, false, &shader, &info);
       snprintf(what, sizeof(what),
                "%s without the lowering: VK_ERROR_FEATURE_NOT_PRESENT "
                "(VkResult %d)", ps->name, (int)result);
@@ -1326,7 +1326,7 @@ case_probe_shaders(struct panvk_device *ldev,
       memset(&info, 0, sizeof(info));
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-         layouts, layout.push_constant_dwords * 4u, &shader, &info);
+         layouts, layout.push_constant_dwords * 4u, false, &shader, &info);
       snprintf(what, sizeof(what),
                "%s with the lowering: compiled to a %u-byte Mali binary "
                "(VkResult %d)", ps->name, info.binary_size, (int)result);

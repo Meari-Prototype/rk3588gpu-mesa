@@ -1964,6 +1964,383 @@ case_query_slot_rejections(void)
    destroy_pool(pool_mem);
 }
 
+/* ---- 提交完成点闸（ISS-UMC-KMOD-T564） ------------------------------------ */
+
+/* 假的后端队列指针：fake 的 queue_point_done 按它核对最后查的队列与点。 */
+#define TEST_POINT_QUEUE ((void *)(uintptr_t)0x5A5Au)
+
+/* 点未完成时池复位被闸住：不调后端复位、不把已用移入空闲、写 E 级原因（含池、
+ * 点、队列），记下待补做的复位。 */
+static void
+case_reset_point_gate(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *cmdbuf = NULL, *last_queue = NULL;
+   uint64_t last_point = 0;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &cmdbuf) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, cmdbuf) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 7);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+   d3d12_fake_backend_set_completed_point(6);
+
+   sink_reset();
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   CHECK(d3d12_cmd_pool_used_count(pool) == 1);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 0);
+   CHECK(d3d12_cmd_pool_recording_list(pool) == NULL);
+   CHECK(sink_contains(" E pfnResetCommandPool: command pool"));
+   CHECK(sink_contains("last submission point 7 of queue"));
+   CHECK(sink_contains("is not complete"));
+   CHECK(sink_contains("reset is pending"));
+   CHECK(sink_contains("pfnResetCommandPool: command pool"));
+   d3d12_fake_backend_last_point_done(&last_queue, &last_point);
+   CHECK(last_queue == TEST_POINT_QUEUE && last_point == 7);
+
+   /* 另一个点（同一原因的不同键）再写一行：模拟同一池在点完成后未补做、又提交
+    * 新点再次触发闸。这里先不补做：再记一个更高点仍由同一队列保留最大点，键
+    * 不同时原因行各写第一次。 */
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 11);
+   sink_reset();
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   CHECK(sink_contains("last submission point 11 of queue"));
+
+   d3d12_fake_backend_set_completed_point(11);
+   destroy_pool(pool_mem);
+   CHECK(backend_calls("cmd:pool_destroy") == 1);
+}
+
+/* 点未完成时取用：不从待回收的已用回收（空闲链表为空走 reuse=NULL 新建）；
+ * 空闲链表本来有旧句柄时仍从空闲链表取。 */
+static void
+case_acquire_while_reset_pending(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL, *b = NULL, *c = NULL, *d = NULL;
+   const struct d3d12_fake_backend_cmd_call *call;
+   int n;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 5);
+   d3d12_fake_backend_set_completed_point(4);
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+
+   /* 空闲为空：新建（reuse=NULL，假后端的两种新命令缓冲是同一哨兵指针），
+    * 已用计数含待回收的旧一条与新建一条。 */
+   n = backend_calls("cmd:cmdbuf_acquire");
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_B, &b) == S_OK);
+   CHECK(b != NULL);
+   call = cmd_call_named("cmd:cmdbuf_acquire", n, NULL);
+   CHECK(call != NULL && call->reuse == NULL);
+   CHECK(d3d12_cmd_pool_used_count(pool) == 2);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 0);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   CHECK(d3d12_cmd_pool_recording_end(pool, b) == S_OK);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+   destroy_pool(pool_mem);
+
+   /* 第二个池：先有两张已用并正常复位（两张进空闲），再取一张记点在飞，闸住
+    * 之后空闲链表还有一张：取用从空闲链表复用，不碰待回收的已用。 */
+   memset(pool_mem, 0, sizeof(pool_mem));
+   d3d12_fake_backend_reset();
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_B, &c) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, c) == S_OK);
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 2);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 1);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 3);
+   d3d12_fake_backend_set_completed_point(2);
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(d3d12_cmd_pool_used_count(pool) == 1);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 1);
+   n = backend_calls("cmd:cmdbuf_acquire");
+   {
+      int resets_before = backend_calls("cmd:pool_reset");
+
+      CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_B, &d) == S_OK);
+      call = cmd_call_named("cmd:cmdbuf_acquire", n, NULL);
+      CHECK(call != NULL && call->reuse != NULL);
+      CHECK(d == a || d == c);
+      CHECK(d3d12_cmd_pool_used_count(pool) == 2);
+      CHECK(d3d12_cmd_pool_free_count(pool) == 0);
+      CHECK(d3d12_cmd_pool_reset_pending(pool));
+      CHECK(backend_calls("cmd:pool_reset") == resets_before);
+   }
+
+   CHECK(d3d12_cmd_pool_recording_end(pool, d) == S_OK);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+   destroy_pool(pool_mem);
+}
+
+/* 点完成后取用补做被推迟的复位：后端复位一次、待回收链表进空闲、同一次取用
+ * 复用原句柄；临时缓冲的字节数在闸住期间不变、补做后归零。 */
+static void
+case_pending_reset_completes_on_acquire(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL, *b = NULL;
+   const struct d3d12_fake_backend_cmd_call *call;
+   struct scratch_alloc scratch;
+   int n;
+
+   d3d12_fake_backend_reset();
+   d3d12_fake_backend_set_writable_mapping(1);
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   scratch = alloc_scratch(pool_mem, 64, 4);
+   CHECK(scratch.hr == S_OK);
+   CHECK(d3d12_cmd_pool_scratch_bytes(pool) == 64);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 5);
+   d3d12_fake_backend_set_completed_point(4);
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   /* 闸住期间临时缓冲没被复位：GPU 可能还在读块里的参数。 */
+   CHECK(d3d12_cmd_pool_scratch_bytes(pool) == 64);
+   CHECK(d3d12_cmd_pool_used_count(pool) == 1);
+
+   d3d12_fake_backend_set_completed_point(5);
+   n = backend_calls("cmd:cmdbuf_acquire");
+   sink_reset();
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_B, &b) == S_OK);
+   CHECK(backend_calls("cmd:pool_reset") == 1);
+   CHECK(!d3d12_cmd_pool_reset_pending(pool));
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   CHECK(b == a);
+   call = cmd_call_named("cmd:cmdbuf_acquire", n, NULL);
+   CHECK(call != NULL && call->reuse == a);
+   CHECK(d3d12_cmd_pool_free_count(pool) == 0);
+   CHECK(d3d12_cmd_pool_used_count(pool) == 1);
+   CHECK(d3d12_cmd_pool_scratch_bytes(pool) == 0);
+
+   CHECK(d3d12_cmd_pool_recording_end(pool, b) == S_OK);
+   destroy_pool(pool_mem);
+   d3d12_fake_backend_set_writable_mapping(0);
+}
+
+/* 拆池先等最后提交点：查点第一次回未完成（假后端注入一次 S_FALSE），下一次
+ * 完成，拆池照常拆后端池。 */
+static void
+case_destroy_waits_point(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL, *last_queue = NULL;
+   uint64_t last_point = 0;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 9);
+   d3d12_fake_backend_set_completed_point(9);
+   d3d12_fake_backend_set_point_pending_queries(1);
+
+   sink_reset();
+   destroy_pool(pool_mem);
+   CHECK(!sink_contains("not dismantled"));
+   CHECK(backend_calls("cmd:pool_destroy") == 1);
+   CHECK(d3d12_fake_backend_queue_point_done_calls() >= 2);
+   CHECK(!d3d12_cmd_pool_is_created(pool));
+   d3d12_fake_backend_last_point_done(&last_queue, &last_point);
+   CHECK(last_queue == TEST_POINT_QUEUE && last_point == 9);
+   d3d12_fake_backend_set_point_pending_queries(0);
+}
+
+/* 设备已移除时拆池跳过等待直接拆。 */
+static void
+case_destroy_skip_wait_when_removed(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 9);
+   d3d12_fake_backend_set_completed_point(0);
+   CHECK(d3d12_device_mark_removed(&dev_mem, "test",
+                                   DXGI_ERROR_DEVICE_REMOVED));
+
+   destroy_pool(pool_mem);
+   CHECK(backend_calls("cmd:pool_destroy") == 1);
+   CHECK(d3d12_fake_backend_queue_point_done_calls() == 0);
+   CHECK(!d3d12_cmd_pool_is_created(pool));
+   d3d12_device_clear_removed_for_test(&dev_mem);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+}
+
+/* 多队列：同一个池在不同后端队列上的提交点分别记录；其中一个完成、另一个
+ * 未完成时池复位仍被闸住，并报出未完成队列的点；都完成后闸打开。 */
+static void
+case_multi_queue_points(void)
+{
+   static const uintptr_t q2 = 0x5C5Cu;
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL;
+   void *last_queue = NULL;
+   uint64_t last_point = 0;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 5);
+   d3d12_cmd_pool_note_submit(pool, (void *)q2, 9);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 2);
+
+   /* 已完成点 5：第一队列的项摘掉，第二队列的点 9 仍未完成，复位被闸住。 */
+   d3d12_fake_backend_set_completed_point(5);
+   sink_reset();
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   CHECK(sink_contains("last submission point 9 of queue"));
+   d3d12_fake_backend_last_point_done(&last_queue, &last_point);
+   CHECK(last_queue == (void *)q2 && last_point == 9);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+
+   /* 第二队列也完成：取用时补做复位，旧命令缓冲进空闲并在同一次取用复用。 */
+   d3d12_fake_backend_set_completed_point(9);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_B, &a) == S_OK);
+   CHECK(backend_calls("cmd:pool_reset") == 1);
+   CHECK(!d3d12_cmd_pool_reset_pending(pool));
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   destroy_pool(pool_mem);
+}
+
+/* 拆队列清掉各池指向该队列的提交点：清掉之后该队列的池复位不再被闸住；跳过
+ * 等待（设备已移除）时也清。 */
+static void
+case_forget_queue_clears_points(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 12);
+   d3d12_cmd_pool_note_submit(pool, TEST_POINT_QUEUE, 13);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+   d3d12_fake_backend_set_completed_point(13);
+   d3d12_cmd_pool_forget_queue(&dev_mem, TEST_POINT_QUEUE, false,
+                               "pfnDestroyCommandQueue");
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   CHECK(d3d12_fake_backend_queue_point_done_calls() == 1);
+
+   /* 清掉之后池复位按正常路径走（没有点要等）。 */
+   reset_pool(pool_mem);
+   CHECK(backend_calls("cmd:pool_reset") == 1);
+   CHECK(!d3d12_cmd_pool_reset_pending(pool));
+
+   /* 别的队列的点不受影响；skip_wait 清掉它且不查点。 */
+   d3d12_cmd_pool_note_submit(pool, (void *)(uintptr_t)0x5B5Bu, 21);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 1);
+   d3d12_cmd_pool_forget_queue(&dev_mem, (void *)(uintptr_t)0x5B5Bu, true,
+                               "pfnDestroyCommandQueue");
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   destroy_pool(pool_mem);
+}
+
+/* 提交点表满且摘不出已完成项（ISS-UMC-KMOD-T564 的 B5）：16 个不同后端队列
+ * 各有一个未完成的点，表正好满且未溢出；第 17、18 个队列的点落不到空位 → 池
+ * 置 overflow（不丢安全：从此按有未完成提交处理），溢出日志只写第一次。之后
+ * Reset 被闸（pending、不调后端复位、E 级原因带第一个未完成的队列与点）；销毁
+ * 时点一直未完成，等到注入的 1 ms 时限超时 → 留下不拆（不调后端拆池、摘注册表、
+ * 写 E 级原因）。 */
+static void
+case_point_table_overflow(void)
+{
+   struct d3d12_cmd_pool *pool = as_pool(pool_mem);
+   void *a = NULL;
+   unsigned i;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+
+   CHECK(create_pool(pool_mem) == S_OK);
+   CHECK(d3d12_cmd_pool_acquire(pool, TEST_LIST_A, &a) == S_OK);
+   CHECK(d3d12_cmd_pool_recording_end(pool, a) == S_OK);
+   d3d12_fake_backend_set_completed_point(0);
+
+   for (i = 0; i < 16u; i++)
+      d3d12_cmd_pool_note_submit(pool, (void *)(uintptr_t)(0x6000u + i),
+                                 (uint64_t)(i + 1u));
+   CHECK(d3d12_cmd_pool_point_count(pool) == 16u);
+   CHECK(!sink_contains("no free submission point slot"));
+
+   sink_reset();
+   d3d12_cmd_pool_note_submit(pool, (void *)(uintptr_t)0x6F01u, 100);
+   d3d12_cmd_pool_note_submit(pool, (void *)(uintptr_t)0x6F02u, 101);
+   CHECK(d3d12_cmd_pool_point_count(pool) == 16u);
+   CHECK(sink_count("no free submission point slot") == 1);
+   CHECK(sink_contains("is not recorded; the pool is now treated as having an "
+                       "unproven submission"));
+
+   /* 点全部未完成：复位被闸到 pending，不调后端复位。 */
+   sink_reset();
+   reset_pool(pool_mem);
+   CHECK(d3d12_cmd_pool_reset_pending(pool));
+   CHECK(backend_calls("cmd:pool_reset") == 0);
+   CHECK(sink_contains(" E pfnResetCommandPool: command pool"));
+   CHECK(sink_contains("last submission point 1 of queue"));
+   CHECK(sink_contains("is not complete"));
+   CHECK(sink_contains("reset is pending"));
+
+   /* 销毁：点一直未完成，1 ms 时限到点 → 留下不拆。 */
+   d3d12_cmd_pool_set_wait_ms_for_test(1);
+   sink_reset();
+   destroy_pool(pool_mem);
+   CHECK(backend_calls("cmd:pool_destroy") == 0);
+   CHECK(!d3d12_cmd_pool_is_created(pool));
+   CHECK(d3d12_cmd_pool_point_count(pool) == 0);
+   CHECK(sink_contains(" E pfnDestroyCommandPool: command pool"));
+   CHECK(sink_contains("is not complete after 1 ms"));
+   CHECK(sink_contains("the pool is not dismantled"));
+   d3d12_cmd_pool_set_wait_ms_for_test(0);
+   d3d12_fake_backend_set_completed_point(UINT64_MAX);
+}
+
 /* 两个线程各用自己的池建拆 200 次：池自身的状态不加锁，不同池之间没有共享
  * 状态（录制器链表除外，见下一个用例）。
  * 假后端的命令记录表不加锁（它假定前端单线程调同一池），用例在这一层把每次
@@ -2147,6 +2524,14 @@ main(void)
    case_query_slot_failures();
    case_query_slots_two_kinds();
    case_query_slot_rejections();
+   case_reset_point_gate();
+   case_acquire_while_reset_pending();
+   case_pending_reset_completes_on_acquire();
+   case_destroy_waits_point();
+   case_destroy_skip_wait_when_removed();
+   case_multi_queue_points();
+   case_forget_queue_clears_points();
+   case_point_table_overflow();
    case_concurrent();
    case_concurrent_retarget();
 

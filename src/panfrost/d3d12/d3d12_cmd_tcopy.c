@@ -38,6 +38,7 @@
 
 #include "d3d12_cmd_tcopy.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
 #include "d3d12_device.h"
@@ -542,8 +543,8 @@ tcopy_buffer_image(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    }
 
    if (dev->backend == NULL ||
-       (to_buffer ? dev->backend->cmd_copy_image_to_buffer == NULL
-                  : dev->backend->cmd_copy_buffer_to_image == NULL)) {
+       (to_buffer ? dev->backend->cmd->cmd_copy_image_to_buffer == NULL
+                  : dev->backend->cmd->cmd_copy_buffer_to_image == NULL)) {
       D3D12_LOG_ONCE(to_buffer ? "no command copy image backend"
                                : "no command copy buffer backend",
                      "%s: command list %p: this build has no command copy %s "
@@ -556,9 +557,9 @@ tcopy_buffer_image(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    }
 
    image = texture_resource->texture.image;
-   hr = to_buffer ? dev->backend->cmd_copy_image_to_buffer(
+   hr = to_buffer ? dev->backend->cmd->cmd_copy_image_to_buffer(
                        dev, cmdbuf, image, buffer, plan.segment_count, regions)
-                  : dev->backend->cmd_copy_buffer_to_image(
+                  : dev->backend->cmd->cmd_copy_buffer_to_image(
                        dev, cmdbuf, buffer, image, plan.segment_count, regions);
    free(regions);
    if (FAILED(hr)) {
@@ -656,7 +657,7 @@ tcopy_image_image(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       region.extent[k] = plan.extent[k];
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
       D3D12_LOG_ONCE("no command copy image backend",
                      "%s: command list %p: this build has no command copy "
                      "image backend, the copy is not recorded",
@@ -664,7 +665,7 @@ tcopy_image_image(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_copy_image(dev, cmdbuf, src_resource->texture.image,
+   hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src_resource->texture.image,
                                      dst_resource->texture.image, 1, &region);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend copy image failed",

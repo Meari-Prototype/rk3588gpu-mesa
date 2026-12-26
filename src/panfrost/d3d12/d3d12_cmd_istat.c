@@ -47,6 +47,7 @@
 
 #include "d3d12_cmd_istat.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_draw.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
@@ -56,6 +57,7 @@
 #include "d3d12_log.h"
 #include "d3d12_pipeline_gfx.h"
 #include "d3d12_root_signature.h"
+#include "d3d12_rt_backend.h"
 
 #include <string.h>
 
@@ -410,7 +412,7 @@ d3d12_cmd_istat_dispatch(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
 
    if (dev->backend == NULL ||
-       dev->backend->cmd_dispatch_indirect_state == NULL) {
+       dev->backend->cmd->cmd_dispatch_indirect_state == NULL) {
       D3D12_LOG_ONCE("indirect state no dispatch backend",
                      "%s: command list %p: this build has no indirect dispatch "
                      "backend for command signatures that change list state, "
@@ -420,7 +422,7 @@ d3d12_cmd_istat_dispatch(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
    }
 
-   hr = dev->backend->cmd_dispatch_indirect_state(
+   hr = dev->backend->cmd->cmd_dispatch_indirect_state(
       dev, cmdbuf, args_buffer, args_offset, args_stride, state_buffer,
       state_offset, stride, max_count, &plan.desc);
    if (FAILED(hr)) {
@@ -477,7 +479,7 @@ d3d12_cmd_istat_rays(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
 
    if (dev->backend == NULL ||
-       dev->backend->cmd_trace_rays_indirect_state == NULL) {
+       dev->backend->rt->cmd_trace_rays_indirect_state == NULL) {
       D3D12_LOG_ONCE("indirect state no ray dispatch backend",
                      "%s: command list %p: this build has no indirect ray "
                      "dispatch backend for command signatures that change list "
@@ -487,7 +489,7 @@ d3d12_cmd_istat_rays(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
    }
 
-   hr = dev->backend->cmd_trace_rays_indirect_state(
+   hr = dev->backend->rt->cmd_trace_rays_indirect_state(
       dev, cmdbuf, args_buffer, args_offset, args_stride, state_buffer,
       state_offset, stride, max_count, &plan.desc);
    if (FAILED(hr)) {
@@ -585,7 +587,7 @@ d3d12_cmd_istat_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
 
    if (mesh) {
       if (dev->backend == NULL ||
-          dev->backend->cmd_draw_mesh_indirect_state == NULL) {
+          dev->backend->cmd->cmd_draw_mesh_indirect_state == NULL) {
          D3D12_LOG_ONCE("indirect state no mesh draw backend",
                         "%s: command list %p: this build has no indirect mesh "
                         "draw backend for command signatures that change list "
@@ -595,7 +597,7 @@ d3d12_cmd_istat_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          return;
       }
    } else if (dev->backend == NULL ||
-              dev->backend->cmd_draw_indirect_state == NULL) {
+              dev->backend->cmd->cmd_draw_indirect_state == NULL) {
       D3D12_LOG_ONCE("indirect state no draw backend",
                      "%s: command list %p: this build has no indirect draw "
                      "backend for command signatures that change list state, "
@@ -613,12 +615,12 @@ d3d12_cmd_istat_draw(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    begun = d3d12_cmd_predicate_begin(list, hCommandList, dev, cmdbuf, false);
    do {
       if (mesh)
-         hr = dev->backend->cmd_draw_mesh_indirect_state(
+         hr = dev->backend->cmd->cmd_draw_mesh_indirect_state(
             dev, cmdbuf, arg_buffer, arg_offset, stride,
             d3d12_cmd_signature_action_offset(sig), max_count, count_buffer,
             count_offset, &plan.desc);
       else
-         hr = dev->backend->cmd_draw_indirect_state(
+         hr = dev->backend->cmd->cmd_draw_indirect_state(
             dev, cmdbuf, indexed, arg_buffer, arg_offset, stride,
             d3d12_cmd_signature_action_offset(sig), max_count, count_buffer,
             count_offset, &plan.desc);

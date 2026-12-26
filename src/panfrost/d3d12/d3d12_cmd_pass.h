@@ -13,7 +13,7 @@
  *
  * - 绘制一侧的开通道请求（d3d12_cmd_pass_open_for_binding，绘制入口接上）：
  *   绑定与开通道时的快照相同就不动，不同先结束再按当前绑定开，没开直接开。
- * - 写入命令缓冲的录制入口与关闭：两个公共解析（d3d12_cmd_list.c 的
+ * - 写入命令缓冲的录制入口与关闭：两个公共解析（d3d12_cmd_list_state.c 的
  *   d3d12_cmd_list_recording_target 与 d3d12_cmd_list_dispatch_target）回真之
  *   前结束开着的通道（拷贝、屏障、派发、立即写入、时间戳等不能落在通道里），
  *   关闭在录全屏障之前结束；复位把通道视为已关（新命令缓冲里没有通道）。
@@ -373,7 +373,8 @@ void
 d3d12_cmd_pass_drop_pending(struct d3d12_cmd_pass *pass);
 
 /* 命令列表内嵌通道状态的读写指针：绘制一侧的开通道请求与单测经它取状态。
- * 没有建出的列表回空。实现在 d3d12_cmd_list.c（对象字段在那边不透明）。 */
+ * 没有建出的列表回空。实现在 d3d12_cmd_list_state.c（对象字段在私有头
+ * d3d12_cmd_list_state.h，对外不透明）。 */
 struct d3d12_cmd_pass *
 d3d12_cmd_list_pass_rw(struct d3d12_cmd_list *list);
 

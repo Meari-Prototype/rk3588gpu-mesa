@@ -43,6 +43,7 @@
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_present_rules.h"
 #include "d3d12_residency.h"
 #include "d3d12_resource.h"
@@ -145,7 +146,12 @@ d3d12_dxgi_check_present_duration_support(
    /* 设备句柄按本驱动对象的指针解释（与文件后面 dxgi_device 一条规则）：本入口
     * 在它之前，直接按同一写法转换。 */
    dev = (struct d3d12_device *)(UINT_PTR)pArgs->hDevice;
-   kdev = dev != NULL ? d3d12_panvk_kmod_device(dev) : NULL;
+   /* 内核设备经后端表的 kmod_device_get 取（d3d12_device.h）；表项为空与取不到
+    * 同样走"没有 kmod 设备"一支。 */
+   kdev = dev != NULL && dev->backend != NULL &&
+                dev->backend->kmod_device_get != NULL
+             ? dev->backend->kmod_device_get(dev)
+             : NULL;
    if (kdev == NULL) {
       reply.channel_reason = "no wddm kmod device";
    } else {
@@ -961,7 +967,7 @@ dxgi_mpo_kernel_caps(const char *entry, DXGI_DDI_HDEVICE hDevice,
       return;
    }
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->display_adapter == NULL) {
+       dev->backend->present->display_adapter == NULL) {
       d3d12_log_once(entry, "mpo device",
                      "%s: reporting 0 planes: hDevice=%p has no device backend "
                      "with a display_adapter item, the display adapter cannot be "
@@ -969,7 +975,7 @@ dxgi_mpo_kernel_caps(const char *entry, DXGI_DDI_HDEVICE hDevice,
                      entry, (void *)(UINT_PTR)hDevice, (unsigned)source);
       return;
    }
-   hr = dev->backend->display_adapter(dev, &luid, &answer->num_sources);
+   hr = dev->backend->present->display_adapter(dev, &luid, &answer->num_sources);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "mpo adapter",
                      "%s: reporting 0 planes: no display adapter of this driver "

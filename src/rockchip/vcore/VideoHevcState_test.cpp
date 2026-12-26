@@ -32,7 +32,7 @@
 #include "VideoHevcState.h"
 
 /* 真实输入：三段向量的逐帧 DXVA、码流、表面假地址、写表与库的出参（生成物，不改）。 */
-#include "../../../rockchip/vcodec/vcodec_hevc_vectors_data.h"
+#include "vcodec_hevc_vectors_data.h"
 
 #include <stdio.h>
 #include <stdlib.h>

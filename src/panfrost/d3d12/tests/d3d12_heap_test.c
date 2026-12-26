@@ -73,6 +73,12 @@
  *      逐项相同；DDI 标志里没有写监视位，0x200 按未知位拒绝；CPU 页属性
  *      NOT_AVAILABLE 与内存池 L1 各输入一次，建堆收下、映射按 CPU 不可见拒绝
  *      并写出对象与字段取值。
+ *  12. GPU 地址从哪本账取（模块文档 memory/gpu-va/）：缺省（退路）口径下运行时堆
+ *      交 app_data=1、记录名与地址与改前相同；数据窗口径下运行时堆的地址在假数据
+ *      窗里、建成行写 GPU address heap=data；内嵌堆、驱动自建的堆与按给定地址
+ *      重建的堆交 app_data=0；应用堆按单个数据窗判容纳，内部堆与退路口径按首窗
+ *      判；导入失败行带原因与两个堆的水位，三类失败行连续 20 次只写 9 行；两个
+ *      地址堆的跨档行每档一行。
  */
 // 文档：D12-MEM-HEAP
 
@@ -2677,6 +2683,501 @@ case_open_adopt(void)
    d3d12_heap_adopt_open(NULL, TEST_OPEN_RT_HEAP);
 }
 
+/* 在 hHeap 指明的堆上放一块缓冲（Width、偏移由调用方给），参数形状与运行时
+ * 一致：堆描述为空，资源描述带放置偏移。 */
+static HRESULT
+place_on_heap(UINT64 width, UINT64 offset, void *resource_private)
+{
+   D3D12DDIARG_CREATERESOURCE_0109 desc;
+   D3D12DDI_HHEAP hHeap;
+   D3D12DDI_HRTRESOURCE hRTHeap;
+   D3D12DDI_HPROTECTEDRESOURCESESSION_0030 session;
+   D3D12DDI_HRESOURCE hResource;
+
+   memset(&desc, 0, sizeof(desc));
+   desc.ResourceType = D3D12DDI_RT_BUFFER;
+   desc.Width = width;
+   desc.Height = 1;
+   desc.DepthOrArraySize = 1;
+   desc.MipLevels = 1;
+   desc.Format = DXGI_FORMAT_UNKNOWN;
+   desc.SampleDesc.Count = 1;
+   desc.Layout = D3D12DDI_TL_ROW_MAJOR;
+   desc.Flags = D3D12DDI_RESOURCE_FLAG_0003_NONE;
+   desc.ReuseBufferGPUVA.BaseAddress.UMD.Offset = offset;
+
+   memset(&hHeap, 0, sizeof(hHeap));
+   memset(&hRTHeap, 0, sizeof(hRTHeap));
+   memset(&session, 0, sizeof(session));
+   memset(&hResource, 0, sizeof(hResource));
+   hHeap.pDrvPrivate = heap_mem;
+   hResource.pDrvPrivate = resource_private;
+   return core_table.pfnCreateHeapAndResource(make_device(), NULL, hHeap,
+                                              hRTHeap, &desc, NULL, session,
+                                              hResource);
+}
+
+/* 页大小的打开堆上放置缓冲（开发板 12-27：UE 的 GPU 崩溃追踪用
+ * OpenExistingHeapFromAddress 打开 4096 字节的跨适配器堆，在偏移 0 放 1536 字节
+ * 的缓冲，运行时已核对收下；驱动按 64 KiB 取整的分配大小判"偏移加大小超过堆"
+ * 拒绝，运行时把 E_INVALIDARG 转成移除设备，游戏随后崩溃）：
+ *   1. 打开的堆字节数是 4096，Flags 含 BUFFERS，建了覆盖整堆的 VkBuffer；
+ *   2. Width=1536 放在偏移 0：建出，地址是堆的地址，分配大小截到 4096（拷贝与
+ *      解析按它核对范围，不越过堆的 VkBuffer）；
+ *   3. Width=8192 放不下：照旧按"偏移加大小超过堆"拒绝，不建资源。 */
+static void
+case_placed_on_page_heap(void)
+{
+   static uint64_t placed_mem[96];
+   const struct d3d12_resource *placed =
+      (const struct d3d12_resource *)placed_mem;
+   const struct d3d12_heap *heap = (const struct d3d12_heap *)heap_mem;
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   D3D12DDI_HHEAP hHeap;
+   D3D12DDI_HRESOURCE hResource;
+
+   CHECK(sizeof(placed_mem) >= d3d12_resource_private_size());
+   desc.ByteSize = 4096;
+
+   /* 1. 打开 4096 字节的堆。 */
+   prepare();
+   memset(&hHeap, 0, sizeof(hHeap));
+   hHeap.pDrvPrivate = heap_mem;
+   CHECK(d3d12_heap_open(make_device(), hHeap, &desc,
+                         (D3DKMT_HANDLE)TEST_HALLOCATION,
+                         (D3DKMT_HANDLE)TEST_RT_RESOURCE, 4096, 0x2e,
+                         true) == S_OK);
+   CHECK(d3d12_heap_byte_size(heap) == 4096);
+   CHECK(d3d12_heap_backend_buffer(heap) != NULL);
+
+   /* 2. Width=1536，偏移 0：建出，分配大小截到堆的 4096。 */
+   memset(placed_mem, 0, sizeof(placed_mem));
+   sink_reset();
+   CHECK(place_on_heap(1536, 0, placed_mem) == S_OK);
+   CHECK(!sink_contains("buffer placement rejected"));
+   CHECK(d3d12_resource_is_created(placed));
+   CHECK(d3d12_resource_offset(placed) == 0);
+   CHECK(d3d12_resource_size(placed) == 4096);
+   CHECK(d3d12_resource_address(placed) == d3d12_heap_address(heap));
+   memset(&hHeap, 0, sizeof(hHeap));
+   memset(&hResource, 0, sizeof(hResource));
+   hResource.pDrvPrivate = placed_mem;
+   core_table.pfnDestroyHeapAndResource(make_device(), hHeap, hResource);
+
+   /* 3. Width=8192 放不下 4096 字节的堆：按放不下拒绝（E_OUTOFMEMORY，不让运行时
+    *    移除设备）。 */
+   memset(placed_mem, 0, sizeof(placed_mem));
+   sink_reset();
+   CHECK(place_on_heap(8192, 0, placed_mem) == E_OUTOFMEMORY);
+   CHECK(sink_contains("buffer placement rejected: "
+                       "ReuseBufferGPUVA.BaseAddress.UMD.Offset=0 "
+                       "(offset plus size exceeds the heap), Width=8192"));
+   CHECK(!d3d12_resource_is_created(placed));
+
+   destroy_heap();
+}
+
+/* ---- 12. GPU 地址从哪本账取（D12-MEM-GVA，模块文档 memory/gpu-va/） ---------
+ *
+ * 应用堆（create_at 为 0 且带运行时堆句柄）导入时交 app_data，地址从数据窗取；
+ * 内嵌堆、驱动自建的堆与按给定地址重建的堆交 app_data=0。假后端缺省是退路口径
+ * （data_window_size 为 0），读数与加数据窗之前相同；第 1、4、6 例涉及数据窗的
+ * 部分先打开数据窗口径（d3d12_fake_backend_set_data_windows），末尾关掉。 */
+
+/* 假数据窗 [0x200000000, 0x300000000) 与假首窗 [0x102000000, 0x200000000) */
+#define GVA_DATA_START 0x200000000ull
+#define GVA_DATA_END 0x300000000ull
+#define GVA_FIRST_START 0x102000000ull
+#define GVA_FIRST_END 0x200000000ull
+
+/* 驱动自建的堆：运行时堆句柄为空 */
+static HRESULT
+gva_create_internal(const D3D12DDIARG_CREATEHEAP_0001 *desc)
+{
+   D3D12DDI_HHEAP hHeap;
+   D3D12DDI_HRTRESOURCE h_rt;
+
+   memset(&hHeap, 0, sizeof(hHeap));
+   memset(&h_rt, 0, sizeof(h_rt));
+   hHeap.pDrvPrivate = heap_mem;
+   return d3d12_heap_create(make_device(), hHeap, h_rt, desc);
+}
+
+/* 0. 缺省口径：运行时堆照样交 app_data=1，记录名、地址与改前相同 */
+static void
+case_gva_default(void)
+{
+   const struct d3d12_fake_backend_memory_call *import;
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+
+   prepare();
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == S_OK);
+   import = d3d12_fake_backend_memory_call(0);
+   CHECK(import != NULL && strcmp(import->name, "memory:import") == 0);
+   CHECK(import != NULL && import->via_ex && import->app_data);
+   CHECK(import != NULL && import->requested_address == 0);
+   CHECK(import != NULL && import->address == TEST_GPU_ADDRESS);
+   CHECK(d3d12_heap_address((const struct d3d12_heap *)heap_mem) ==
+         TEST_GPU_ADDRESS);
+   CHECK(sink_contains("GPU address=0x0000000102000000"));
+   CHECK(sink_contains("residency=runtime, GPU address heap=first"));
+   prepare_records();
+   destroy_heap();
+}
+
+/* 1. 数据窗口径：运行时堆交 app_data=1，地址在数据窗里，建成行写 heap=data */
+static void
+case_gva_app_heap_data(void)
+{
+   const struct d3d12_fake_backend_memory_call *import;
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   uint64_t address;
+
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == S_OK);
+   import = d3d12_fake_backend_memory_call(0);
+   address = d3d12_heap_address((const struct d3d12_heap *)heap_mem);
+   CHECK(import != NULL && strcmp(import->name, "memory:import") == 0);
+   CHECK(import != NULL && import->via_ex && import->app_data);
+   CHECK(address >= GVA_DATA_START && address + 65536 <= GVA_DATA_END);
+   CHECK(import != NULL && import->address == address);
+   CHECK(sink_contains("residency=runtime, GPU address heap=data"));
+   prepare_records();
+   destroy_heap();
+   d3d12_fake_backend_set_data_windows(false);
+}
+
+/* 2. 内嵌堆与驱动自建的普通堆交 app_data=0，地址在首窗里（数据窗口径下也是） */
+static void
+case_gva_internal_heaps(void)
+{
+   const struct d3d12_fake_backend_memory_call *import;
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   D3D12DDI_HHEAP hHeap;
+   void *map = NULL;
+   uint64_t address;
+
+   for (int on = 0; on < 2; on++) {
+      prepare();
+      d3d12_fake_backend_set_data_windows(on != 0);
+      d3d12_fake_backend_set_writable_mapping(1);
+      memset(&hHeap, 0, sizeof(hHeap));
+      hHeap.pDrvPrivate = heap_mem;
+      CHECK(d3d12_heap_create_embedded(make_device(), hHeap, 65536,
+                                       "heap test gva", "heap test",
+                                       (const void *)0x1234, true,
+                                       &map) == S_OK);
+      import = d3d12_fake_backend_memory_call(0);
+      address = d3d12_heap_address((const struct d3d12_heap *)heap_mem);
+      CHECK(import != NULL && import->via_ex && !import->app_data);
+      CHECK(address >= GVA_FIRST_START && address + 65536 <= GVA_FIRST_END);
+      CHECK(sink_contains("GPU address heap=first"));
+      d3d12_heap_destroy_embedded(make_device(), hHeap);
+
+      prepare();
+      d3d12_fake_backend_set_data_windows(on != 0);
+      CHECK(gva_create_internal(&desc) == S_OK);
+      import = d3d12_fake_backend_memory_call(0);
+      address = d3d12_heap_address((const struct d3d12_heap *)heap_mem);
+      CHECK(import != NULL && strcmp(import->name, "memory:import") == 0);
+      CHECK(import != NULL && import->via_ex && !import->app_data);
+      CHECK(address >= GVA_FIRST_START && address + 65536 <= GVA_FIRST_END);
+      CHECK(sink_contains("residency=kmod, GPU address heap=first"));
+      prepare_records();
+      d3d12_heap_destroy(make_device(), hHeap);
+   }
+   d3d12_fake_backend_set_data_windows(false);
+}
+
+/* 3. 按给定地址建的堆交 app_data=0、address=create_at。数据窗口径下首窗外的地址
+ *    只判对齐与回绕，交给后端（PanVK 按预留范围与数据窗判）。 */
+static void
+case_gva_create_at(void)
+{
+   static uint64_t res_mem[96];
+   const struct d3d12_fake_backend_memory_call *at;
+   D3D12DDIARG_CREATEHEAP_0001 heap_desc = board_desc();
+   D3D12DDIARG_CREATERESOURCE_0109 desc;
+
+   heap_desc.ByteSize = 262144;
+   heap_desc.Alignment = D3D12_HEAP_ALIGNMENT_64K;
+   desc = create_at_buffer_desc(heap_desc.ByteSize, 0x110000000ull);
+   prepare();
+   memset(res_mem, 0, sizeof(res_mem));
+   CHECK(create_together(&heap_desc, &desc, res_mem) == S_OK);
+   at = last_memory_call("memory:import_at");
+   CHECK(at != NULL && at->via_ex && !at->app_data);
+   CHECK(at != NULL && at->requested_address == 0x110000000ull &&
+         at->address == 0x110000000ull);
+   CHECK(last_memory_call("memory:import") == NULL);
+   prepare_records();
+   destroy_together(res_mem);
+
+   /* 缺省口径：首窗外的地址照旧按地址堆拒绝 */
+   desc = create_at_buffer_desc(heap_desc.ByteSize, 0x310000000ull);
+   prepare();
+   CHECK(create_together(&heap_desc, &desc, NULL) == E_INVALIDARG);
+   CHECK(sink_contains("is outside the device's GPU address heap "
+                       "0x0000000102000000 + 0x00000000fe000000"));
+   CHECK(d3d12_fake_rt_allocation_count(&rt) == 0);
+
+   /* 数据窗口径：同一个地址交给后端，按给定地址导入，地址原样交回 */
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   memset(res_mem, 0, sizeof(res_mem));
+   CHECK(create_together(&heap_desc, &desc, res_mem) == S_OK);
+   at = last_memory_call("memory:import_at");
+   CHECK(at != NULL && at->via_ex && !at->app_data &&
+         at->requested_address == 0x310000000ull);
+   CHECK(d3d12_heap_address((const struct d3d12_heap *)heap_mem) ==
+         0x310000000ull);
+   prepare_records();
+   destroy_together(res_mem);
+   /* 数据窗口径下错开 1 字节照旧按对齐拒绝 */
+   desc = create_at_buffer_desc(heap_desc.ByteSize, 0x310000001ull);
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   CHECK(create_together(&heap_desc, &desc, NULL) == E_INVALIDARG);
+   CHECK(sink_contains("CreateAtVirtualAddress=0x0000000310000001 is not "
+                       "65536-byte aligned"));
+   d3d12_fake_backend_set_data_windows(false);
+}
+
+/* 4. 容纳判定：应用堆在数据窗口径下按单个数据窗判，内部堆与退路口径按首窗判 */
+static void
+case_gva_fits(void)
+{
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   uint64_t address;
+
+   /* 0xFE010000 字节比首窗多 64 KiB：应用堆在数据窗口径下建得出 */
+   desc.ByteSize = 0xFE010000ull;
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == S_OK);
+   address = d3d12_heap_address((const struct d3d12_heap *)heap_mem);
+   CHECK(address >= GVA_DATA_START && address + desc.ByteSize <= GVA_DATA_END);
+   CHECK(sink_contains("GPU address heap=data"));
+   prepare_records();
+   destroy_heap();
+
+   /* 4 GiB + 64 KiB 放不进一个数据窗：E_OUTOFMEMORY，行里写数据窗口径 */
+   desc.ByteSize = 0x100010000ull;
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   CHECK(d3d12_fake_rt_allocation_count(&rt) == 0);
+   CHECK(sink_contains("the heap does not fit, hResource="));
+   CHECK(sink_contains("checked against one data window of "
+                       "0x0000000100000000 bytes; failure #1"));
+
+   /* 内部堆 0xFE010000：数据窗口径下照旧按首窗拒绝 */
+   desc.ByteSize = 0xFE010000ull;
+   prepare();
+   d3d12_fake_backend_set_data_windows(true);
+   CHECK(gva_create_internal(&desc) == E_OUTOFMEMORY);
+   CHECK(sink_contains("checked against the first-window GPU address heap of "
+                       "0x00000000fe000000 bytes"));
+   d3d12_fake_backend_set_data_windows(false);
+
+   /* 退路口径（data_window_size 为 0）：应用堆 0xFE010000 按首窗拒绝 */
+   prepare();
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   CHECK(sink_contains("the device's GPU address heap is "
+                       "0x0000000102000000 + 0x00000000fe000000"));
+   CHECK(sink_contains("checked against the first-window GPU address heap of "
+                       "0x00000000fe000000 bytes"));
+}
+
+/* 失败行限频的核对：第 1～8 次与第 16 次各一行，最后一行是 failure #16 */
+static void
+gva_check_burst(const char *line_sub)
+{
+   char text[32];
+
+   CHECK(sink_count(line_sub) == 9);
+   CHECK(sink_count("; failure #") == 9);
+   for (int i = 1; i <= 20; i++) {
+      const bool want = i <= 8 || i == 16;
+
+      snprintf(text, sizeof(text), "failure #%d", i);
+      if (want)
+         CHECK(sink_contains(text));
+      else if (i >= 9)
+         CHECK(!sink_contains(text));
+   }
+}
+
+/* 5. 失败行：导入失败带原因与两个堆的水位；三类失败行前 8 次逐条写、之后在 2 的
+ *    幂次写 */
+static void
+case_gva_failure_lines(void)
+{
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   struct d3d12_address_stats st;
+
+   /* 文明 6 那一刻的形状：首窗只剩 0x1E19A000（481.6 MiB），最大空洞 24.4 MiB，
+    * 数据窗四个都开了也用尽 */
+   memset(&st, 0, sizeof(st));
+   st.as_start = 0x102000000ull;
+   st.as_size = 0xFE000000ull;
+   st.as_used = 0xDFE66000ull;
+   st.as_peak = 0xE0000000ull;
+   st.as_largest_free = 0x1866000ull;
+   st.data_windows = 4;
+   st.data_window_max = 4;
+   st.data_size = 0x400000000ull;
+   st.data_used = 0x3F8000000ull;
+   st.data_peak = 0x3FC000000ull;
+   st.data_largest_free = 0x2000000ull;
+   st.data_window_size = 0x100000000ull;
+
+   prepare();
+   d3d12_fake_backend_inject_import_ex_failure(E_OUTOFMEMORY,
+                                               D3D12_MEMORY_IMPORT_FAIL_VA_HEAP,
+                                               D3D12_MEMORY_VA_HEAP_DATA, &st);
+   CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   /* 原文逐字保留，原因与水位追加在后面 */
+   CHECK(sink_contains("size=65536 alignment=65536 failed (HRESULT "
+                       "0x8007000e, memory is NULL); reason=va_heap "
+                       "heap=data+first; first window 0x0000000102000000+"
+                       "0xfe000000 used 0xdfe66000 peak 0xe0000000 largest "
+                       "free 0x1866000; data heap windows 4/4 size 0x400000000 "
+                       "used 0x3f8000000 peak 0x3fc000000 largest free "
+                       "0x2000000; failure #1"));
+   /* E 级（行前缀里的级别字母） */
+   CHECK(sink_contains(" E pfnCreateHeapAndResource: importing hAllocation="));
+   CHECK(!d3d12_heap_is_created((const struct d3d12_heap *)heap_mem));
+
+   /* 连续失败 20 次只写 9 行。计数随日志模块的重置清零，循环里不调 prepare。 */
+   prepare();
+   d3d12_fake_backend_inject_import_ex_failure(E_OUTOFMEMORY,
+                                               D3D12_MEMORY_IMPORT_FAIL_VA_HEAP,
+                                               D3D12_MEMORY_VA_HEAP_DATA, &st);
+   for (int i = 0; i < 20; i++) {
+      d3d12_fake_rt_reset_records(&rt);
+      memset(heap_mem, 0, sizeof(heap_mem));
+      CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   }
+   gva_check_burst("reason=va_heap heap=data+first");
+   d3d12_fake_backend_inject_import_ex_failure(S_OK, 0, 0, NULL);
+
+   /* 按给定地址导入失败：原因 va_at、取址来源 pool */
+   {
+      D3D12DDIARG_CREATEHEAP_0001 heap_desc = board_desc();
+      D3D12DDIARG_CREATERESOURCE_0109 rdesc;
+
+      heap_desc.ByteSize = 262144;
+      heap_desc.Alignment = D3D12_HEAP_ALIGNMENT_64K;
+      rdesc = create_at_buffer_desc(heap_desc.ByteSize, 0x110000000ull);
+      prepare();
+      d3d12_fake_backend_inject_import_ex_failure(
+         E_INVALIDARG, D3D12_MEMORY_IMPORT_FAIL_VA_AT,
+         D3D12_MEMORY_VA_HEAP_POOL, NULL);
+      CHECK(create_together(&heap_desc, &rdesc, NULL) == E_INVALIDARG);
+      CHECK(sink_contains("at CreateAtVirtualAddress=0x0000000110000000"));
+      CHECK(sink_contains("outside the device's GPU address heap; "
+                          "reason=va_at heap=pool; first window "
+                          "0x0000000102000000+0xfe000000 used 0x0"));
+      d3d12_fake_backend_inject_import_ex_failure(S_OK, 0, 0, NULL);
+   }
+
+   /* pfnAllocateCb 失败：同样的限频 */
+   prepare();
+   d3d12_fake_rt_set_core_alloc_hr(&rt, E_OUTOFMEMORY);
+   for (int i = 0; i < 20; i++) {
+      d3d12_fake_rt_reset_records(&rt);
+      memset(heap_mem, 0, sizeof(heap_mem));
+      CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   }
+   d3d12_fake_rt_set_core_alloc_hr(&rt, S_OK);
+   gva_check_burst("pfnAllocateCb failed for hResource=");
+   CHECK(sink_contains("size=65536 (HRESULT 0x8007000e), no allocation was "
+                       "created, return 0x8007000e; failure #1"));
+   CHECK(!d3d12_device_is_removed(&dev_mem));
+
+   /* 放不下：同样的限频 */
+   desc.ByteSize = 0xFE010000ull;
+   prepare();
+   for (int i = 0; i < 20; i++) {
+      memset(heap_mem, 0, sizeof(heap_mem));
+      CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == E_OUTOFMEMORY);
+   }
+   gva_check_burst("the heap does not fit, hResource=");
+}
+
+/* 跨档行的条数：子串出现几次 */
+static int
+gva_level_lines(const char *which)
+{
+   char text[96];
+
+   snprintf(text, sizeof(text), "GPU address heap level: %s used", which);
+   return sink_count(text);
+}
+
+/* 6. 跨档行：两个地址堆的已用量第一次跨过 50/75/90/95% 各写一行，再建不多写 */
+static void
+case_gva_levels(void)
+{
+   static const unsigned percents[] = {49, 51, 74, 76, 91, 96, 96};
+   D3D12DDIARG_CREATEHEAP_0001 desc = board_desc();
+   const uint64_t first_size = 0xFE000000ull;
+   const uint64_t data_capacity = 4ull * 0x100000000ull;
+   int lines = 0;
+   int crossed[4] = {0};
+
+   /* 首窗：退路口径即可（data_window_size 为 0 时不算数据堆的档） */
+   dev_mem.va_levels_logged = 0;
+   for (size_t i = 0; i < sizeof(percents) / sizeof(percents[0]); i++) {
+      prepare();
+      d3d12_fake_backend_set_address_used(first_size / 100 * percents[i], 0);
+      CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == S_OK);
+      lines += gva_level_lines("first window");
+      crossed[0] += sink_count("crossed 50%");
+      crossed[1] += sink_count("crossed 75%");
+      crossed[2] += sink_count("crossed 90%");
+      crossed[3] += sink_count("crossed 95%");
+      if (percents[i] == 51)
+         CHECK(sink_contains(" K pfnCreateHeapAndResource: GPU address heap "
+                             "level: first window used 0x818a3d50 of "
+                             "0xfe000000 (50%) crossed 50%: peak 0x818a3d50, "
+                             "largest free 0x7c75c2b0, data windows 0/4; "
+                             "after heap "));
+      CHECK(gva_level_lines("data heap") == 0);
+      prepare_records();
+      destroy_heap();
+   }
+   CHECK(lines == 4);
+   CHECK(crossed[0] == 1 && crossed[1] == 1 && crossed[2] == 1 &&
+         crossed[3] == 1);
+
+   /* 数据堆：数据窗口径下按 data_window_max × data_window_size 算容量 */
+   lines = 0;
+   memset(crossed, 0, sizeof(crossed));
+   for (size_t i = 0; i < sizeof(percents) / sizeof(percents[0]); i++) {
+      prepare();
+      d3d12_fake_backend_set_data_windows(true);
+      d3d12_fake_backend_set_address_used(0,
+                                          data_capacity / 100 * percents[i]);
+      CHECK(create_heap(&desc, (void *)TEST_RT_RESOURCE) == S_OK);
+      lines += gva_level_lines("data heap");
+      crossed[0] += sink_count("crossed 50%");
+      crossed[1] += sink_count("crossed 75%");
+      crossed[2] += sink_count("crossed 90%");
+      crossed[3] += sink_count("crossed 95%");
+      CHECK(gva_level_lines("first window") == 0);
+      prepare_records();
+      destroy_heap();
+   }
+   CHECK(lines == 4);
+   CHECK(crossed[0] == 1 && crossed[1] == 1 && crossed[2] == 1 &&
+         crossed[3] == 1);
+   d3d12_fake_backend_set_data_windows(false);
+   dev_mem.va_levels_logged = 0;
+}
+
 int
 main(void)
 {
@@ -2717,6 +3218,14 @@ main(void)
    case_residency_owner();
    case_log_owner();
    case_open_adopt();
+   case_placed_on_page_heap();
+   case_gva_default();
+   case_gva_app_heap_data();
+   case_gva_internal_heaps();
+   case_gva_create_at();
+   case_gva_fits();
+   case_gva_failure_lines();
+   case_gva_levels();
 
    destroy_device();
    CHECK(sink_contains("unreleased after teardown: allocations=0, contexts=0, "

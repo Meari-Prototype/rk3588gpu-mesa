@@ -49,6 +49,7 @@
 
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
+#include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_physical_device.h"
 
@@ -62,46 +63,13 @@
 
 #ifdef PAN_WDDM
 
-/* 下面七个 ICD 入口的定义在 panvk_image.c 与 panvk_physical_device.c。PanVK
- * 的头文件只经 panvk_entrypoints 取它们的地址、不给原型；本文件直接调用，
- * 因此在此声明。签名不一致时链接期按同名符号解析，调用约定由 VKAPI_ATTR
- * 指定。
+/* 本文件直接调用的七个 ICD 入口（panvk_CreateImage、panvk_GetImageMemoryRequirements2
+ * 等，定义在 panvk_image.c 与 panvk_physical_device.c）的原型取自生成的
+ * panvk_entrypoints.h，签名与定义由编译期核对。
  *
  * 图像的大小、对齐与子资源布局只经 panvk_GetImageMemoryRequirements2 与
  * panvk_GetImageSubresourceLayout2 取得，本文件不另写这两组算式：PanVK 修改
  * 布局算法时 D3D12 的回答随之一起变。 */
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
-                  const VkAllocationCallbacks *pAllocator, VkImage *pImage);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_DestroyImage(VkDevice _device, VkImage _image,
-                   const VkAllocationCallbacks *pAllocator);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_BindImageMemory2(VkDevice device, uint32_t bindInfoCount,
-                       const VkBindImageMemoryInfo *pBindInfos);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_GetImageMemoryRequirements2(VkDevice device,
-                                  const VkImageMemoryRequirementsInfo2 *pInfo,
-                                  VkMemoryRequirements2 *pMemoryRequirements);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_GetImageSubresourceLayout2(VkDevice device, VkImage image,
-                                 const VkImageSubresource2 *pSubresource,
-                                 VkSubresourceLayout2 *pLayout);
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_GetPhysicalDeviceImageFormatProperties2(
-   VkPhysicalDevice physicalDevice,
-   const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
-   VkImageFormatProperties2 *pImageFormatProperties);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
-                                         VkFormat format,
-                                         VkFormatProperties2 *pFormatProperties);
 
 /* 失败的日志各写第一次，之后只计数：同一原因重复出现时日志不被同样的行占满。
  * 计数走原子加：调用方可能从多个线程建纹理。

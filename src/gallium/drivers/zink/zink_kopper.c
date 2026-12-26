@@ -25,6 +25,7 @@
 #include "util/detect_os.h"
 
 #include "zink_context.h"
+#include "zink_driver_rules.h"
 #include "zink_screen.h"
 #include "zink_surface.h"
 #include "zink_resource.h"
@@ -272,7 +273,6 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
    cswap->last_present_prune = 1;
    util_queue_fence_init(&cswap->present_fence);
 
-   bool has_alpha = cdt->info.has_alpha && (cdt->caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR);
    if (cdt->swapchain) {
       cswap->scci = cdt->swapchain->scci;
       cswap->scci.oldSwapchain = cdt->swapchain->swapchain;
@@ -298,9 +298,12 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
       cswap->scci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
       cswap->scci.queueFamilyIndexCount = 0;
       cswap->scci.pQueueFamilyIndices = NULL;
-      cswap->scci.compositeAlpha = has_alpha && !cdt->info.present_opaque
-                                   ? VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR
-                                   : VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+      /* rk3588gpu-win：Win32 表面一律不透明（见 zink_driver_rules.h） */
+      cswap->scci.compositeAlpha =
+         zink_kopper_composite_alpha(cdt->type == KOPPER_WIN32,
+                                     cdt->info.has_alpha,
+                                     cdt->info.present_opaque,
+                                     cdt->caps.supportedCompositeAlpha);
       cswap->scci.clipped = VK_TRUE;
    }
    cswap->scci.presentMode = cdt->present_mode;

@@ -460,13 +460,13 @@ test_control (void)
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == -EINVAL);
    CHECK(rc->mode == PANVK_VIDEO_ENC_RC_DEFAULT);
    CHECK(rc->qp == VENC_RC_CQP_DEFAULT_QP);
-   CHECK(!rc->model_ready);
+   CHECK(!panvk_video_enc_rc_model_ready(rc));
 
    /* 4：合法的 CONTROL 之后模型可用。 */
    CHECK(panvk_video_enc_rc_cfg(&recorded, 1920u, 1080u, &cfg, &err) ==
          PANVK_VIDEO_ENC_RC_CFG_MODEL);
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
-   CHECK(rc->model_ready);
+   CHECK(panvk_video_enc_rc_model_ready(rc));
    CHECK_EQ("mode", (int64_t)rc->mode, PANVK_VIDEO_ENC_RC_CBR);
    CHECK_EQ("average_bitrate", rc->average_bitrate, 4000000u);
 
@@ -506,7 +506,7 @@ test_control_reject_keeps_model (void)
    CHECK(panvk_video_enc_rc_cfg(&recorded, 1920u, 1080u, &cfg, &err) ==
          PANVK_VIDEO_ENC_RC_CFG_MODEL);
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
-   CHECK(g_session.enc.rc.model_ready);
+   CHECK(panvk_video_enc_rc_model_ready(&g_session.enc.rc));
    CHECK(panvk_video_enc_rc_frame_start(session, VENC_FRAME_IDR, 0, &qp,
                                         &frame) == 0);
    CHECK(frame != NULL);
@@ -535,7 +535,7 @@ test_control_reject_keeps_model (void)
    CHECK(panvk_video_enc_rc_control(session, &next_record, &bad) == -EINVAL);
 
    /* 3：模型与参数回到那条合法 CONTROL 的样子，不是被拒的那条记录的 2 Mbit/s。 */
-   CHECK(g_session.enc.rc.model_ready);
+   CHECK(panvk_video_enc_rc_model_ready(&g_session.enc.rc));
    CHECK_EQ("mode after rejected CONTROL", (int64_t)g_session.enc.rc.mode,
             PANVK_VIDEO_ENC_RC_CBR);
    CHECK_EQ("average_bitrate after rejected CONTROL",
@@ -554,15 +554,15 @@ test_control_reject_keeps_model (void)
    CHECK_EQ("frame qp after rejected CONTROL", frame->Qp, qp_ok);
    CHECK_EQ("target after rejected CONTROL", frame->TargetBits, target_ok);
 
-   /* 5：本帧已经开始时被拒的 CONTROL 也不清掉本帧的进度（整份回退含 frame_valid），
+   /* 5：本帧已经开始时被拒的 CONTROL 也不清掉本帧的进度（整份回退含"本帧已开始"），
     * 帧结束仍能交结果。 */
    session = session_reset();
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
    CHECK(panvk_video_enc_rc_frame_start(session, VENC_FRAME_IDR, 0, &qp,
                                         &frame) == 0);
-   CHECK(g_session.enc.rc.frame_valid);
+   CHECK(panvk_video_enc_rc_frame_started(&g_session.enc.rc));
    CHECK(panvk_video_enc_rc_control(session, &next_record, &bad) == -EINVAL);
-   CHECK(g_session.enc.rc.frame_valid);
+   CHECK(panvk_video_enc_rc_frame_started(&g_session.enc.rc));
    memset(&result, 0, sizeof(result));
    result.FrameBits = 866666u;
    result.QpSum = qp * 8160u;
@@ -618,7 +618,7 @@ test_control_rebuild_keeps_next_i_ratio (void)
    CHECK(panvk_video_enc_rc_cfg(&recorded, 1920u, 1080u, &cfg, &err) ==
          PANVK_VIDEO_ENC_RC_CFG_MODEL);
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
-   CHECK(g_session.enc.rc.model_ready);
+   CHECK(panvk_video_enc_rc_model_ready(&g_session.enc.rc));
    CHECK_EQ("NextIRatio after the change", model->NextIRatio, 256);
    CHECK_EQ("FirstFrame after the change", model->FirstFrame, 1u);
    memset(&fresh, 0, sizeof(fresh));
@@ -629,7 +629,7 @@ test_control_rebuild_keeps_next_i_ratio (void)
    /* 经 DEFAULT 去掉模型之后再开 CBR：没有可沿用的模型，附加修正从 0 起。 */
    recorded.mode = PANVK_VIDEO_ENC_RC_DEFAULT;
    CHECK(panvk_video_enc_rc_control(session, &recorded, NULL) == 0);
-   CHECK(!g_session.enc.rc.model_ready);
+   CHECK(!panvk_video_enc_rc_model_ready(&g_session.enc.rc));
    recorded.mode = PANVK_VIDEO_ENC_RC_CBR;
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
    CHECK_EQ("NextIRatio after DEFAULT", model->NextIRatio, 0);
@@ -981,6 +981,9 @@ test_preceding_bytes (void)
    result.FrameBits = 20000u + 100u * 8u;
    CHECK(venc_rc_frame_end(&lib_state, &lib_frame, &result, NULL) ==
          VENC_RC_OK);
+   /* 两边的模型逐字节相同：库拿到的位数含前置的 100 × 8 位。只比第二帧的决定时，
+    * 800 位的差可能落在同一个 QP 档里，漏加前置字节也比不出来。 */
+   CHECK(memcmp(g_session.enc.rc.model, &lib_state, sizeof(lib_state)) == 0);
 
    /* 第二帧的决定两边相同。 */
    CHECK(venc_rc_frame_start(&lib_state, VENC_RC_FRAME_P, &lib_frame, NULL) ==
@@ -1054,7 +1057,7 @@ test_reset (void)
    CHECK(panvk_video_enc_rc_cfg(&recorded, 1920u, 1080u, &cfg, &err) ==
          PANVK_VIDEO_ENC_RC_CFG_MODEL);
    CHECK(panvk_video_enc_rc_control(session, &recorded, &cfg) == 0);
-   CHECK(g_session.enc.rc.model_ready);
+   CHECK(panvk_video_enc_rc_model_ready(&g_session.enc.rc));
    CHECK(panvk_video_enc_rc_frame_start(session, VENC_FRAME_IDR, 0, &qp,
                                         &frame) == 0);
    CHECK(frame != NULL);
@@ -1064,7 +1067,7 @@ test_reset (void)
    CHECK_EQ("mode after reset", (int64_t)g_session.enc.rc.mode,
             PANVK_VIDEO_ENC_RC_DEFAULT);
    CHECK_EQ("qp after reset", g_session.enc.rc.qp, VENC_RC_CQP_DEFAULT_QP);
-   CHECK(!g_session.enc.rc.model_ready);
+   CHECK(!panvk_video_enc_rc_model_ready(&g_session.enc.rc));
 
    frame = (VENC_RC_FRAME *)(void *)1;
    CHECK(panvk_video_enc_rc_frame_start(session, VENC_FRAME_IDR, 0, &qp,

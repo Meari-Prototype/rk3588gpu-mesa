@@ -53,7 +53,7 @@
  *   8. 结果判定的 OVERFLOW 与 LENGTH_MAX：INSUFFICIENT_BITSTREAM_BUFFER_RANGE。
  *   8b. 内核按判定 2 上报的码流溢出：Status 0x10（开发板实测）、0x11 与 0x30 →
  *      INSUFFICIENT_BITSTREAM_BUFFER_RANGE、不判结果、不进帧结束、码率一侧跳过这一帧
- *      （frame_valid 为假）；判定 2、不含溢出位的 0x20 → ERROR；溢出之后的下一帧仍然
+ *      （本帧已开始的标志为假）；判定 2、不含溢出位的 0x20 → ERROR；溢出之后的下一帧仍然
  *      提交并 COMPLETE。
  *   9. CBR 首遍超标：第二遍新用户序号、同一码流起点与同一重建帧，帧结束只调一次。
  *  10. CBR 首遍超标而重编判定被拒（-EINVAL）：只编一遍、没有"overshot"日志、第一遍
@@ -61,6 +61,10 @@
  *  11. 判定"未定"的 0 与表外的 5：各 ERROR，写判定值。
  *  12. 码流起点加范围越过编码核的地址上限（0xFFE00000）：按越过处截短、写一行、
  *      没有越界。
+ *
+ * run_cmd 按墙钟等一段做完（10 秒）。工作线程每帧写一行日志之后才信号 X，所以
+ * stderr 先改接到临时文件、进程结束时回放（panvk_video_test_stderr.h），等段不被
+ * meson 读管道的停顿卡住；等段超时时 stdout 多打一行 wait_segment 读数。
  *
  * 只输出文本，不建窗口，不碰开发板。
  */
@@ -80,6 +84,9 @@
 #include <string.h>
 
 #include <io.h>
+
+/* stderr 改接到临时文件、进程结束时回放：写日志不被 meson 读管道的停顿堵住 */
+#include "panvk_video_test_stderr.h"
 
 /* 编码库：写表与结果判定的入口、原因短名、码率模型的类型，以及开发板导出的向量
  * （第一帧的入参、写表与地址条目的条数）。 */
@@ -1629,7 +1636,19 @@ wait_segment(struct panvk_video_queue *queue, uint32_t segment, uint32_t timeout
       thrd_sleep(&ts, NULL);
    }
 
-   return pan_wddm_fence_read(&queue->fences.x) >= segment;
+   const uint64_t x = pan_wddm_fence_read(&queue->fences.x);
+
+   if (x >= segment)
+      return true;
+
+   /* 超时读数（调用方 run_cmd 的 CHECK 照旧打 FAIL）。tasks_run 与 x_signalled
+    * 只由工作线程写，这里在测试线程读，是诊断读数，可能差一拍。 */
+   printf("  wait_segment: segment %u not reached in %u ms: X reads %" PRIu64
+          ", the worker ran %u task(s), X signalled up to %u\n",
+          segment, timeout_ms, x, p_atomic_read(&queue->tasks_run),
+          p_atomic_read(&queue->x_signalled));
+
+   return false;
 }
 
 /* 提交一条命令缓冲并等这一段做完。 */
@@ -2039,10 +2058,10 @@ fake_rewrite(struct panvk_video_session *session, const void *out,
    (void)out_size;
    rewrite_calls++;
    CHECK(scratch != NULL && scratch_cap >= pass->bytes);
-   /* 改写读的是主机内存里的副本，不是码流缓冲的映射（写合并，逐位读很慢）；副本
-    * 的内容与映射相同。 */
-   CHECK(stream < rewrite_stream ||
-         stream >= rewrite_stream + sizeof(rewrite_stream));
+   /* 拷进拷出在格式的改写里（vcore 的 vcore_enc_h264_poc2），接点拿到的是码流缓冲的
+    * 映射本身；工作区是调用方分配的主机内存。 */
+   CHECK(stream >= rewrite_stream &&
+         stream < rewrite_stream + sizeof(rewrite_stream));
    CHECK(stream_cap >= pass->bytes);
    for (uint32_t i = 0; i < pass->bytes; i++) {
       if (stream[i] != REWRITE_FILL) {
@@ -3570,10 +3589,11 @@ overflow_verdict_case(const char *name, uint32_t fail_status, int32_t want_statu
    CHECK_EQ("overflow verdict log", count_of(log, want_log), 1u);
    CHECK_EQ("overflow verdict frame ends",
             ((VENC_RC_STATE *)(void *)test_session.enc.rc.model)->FrameCount, 0u);
-   /* rc_skip 本身：帧开始（提交之前，第 5 步）把 frame_valid 置真，帧结束与 rc_skip
-    * 都把它清掉；帧结束没有调（FrameCount 仍为 0）而 frame_valid 为假，只能是 rc_skip
+   /* rc_skip 本身：帧开始（提交之前，第 5 步）把"本帧已开始"置真，帧结束与 rc_skip
+    * 都把它清掉；帧结束没有调（FrameCount 仍为 0）而"本帧已开始"为假，只能是 rc_skip
     * 清的。漏了 rc_skip 时它停在真，下一帧的帧开始会把这一帧当成未结束。 */
-   CHECK_EQ("overflow verdict rc skipped", test_session.enc.rc.frame_valid, false);
+   CHECK_EQ("overflow verdict rc skipped",
+            panvk_video_enc_rc_frame_started(&test_session.enc.rc), false);
    if (encode != NULL)
       CHECK_EQ(name, panvk_video_encode_status(encode), want_status);
 
@@ -3979,6 +3999,8 @@ int
 main(void)
 {
    setvbuf(stdout, NULL, _IONBF, 0);
+   /* 日志先写临时文件，结束时回放（中途 return 由 atexit 回放） */
+   video_test_stderr_begin();
 
    offline = calloc(1, sizeof(*offline));
    if (offline == NULL) {
@@ -4012,6 +4034,8 @@ main(void)
    test_bitstream_range_zero();
 
    free(offline);
+
+   video_test_stderr_replay();
 
    if (failures != 0) {
       printf("panvk_video_enc_exec: %d check(s) failed\n", failures);

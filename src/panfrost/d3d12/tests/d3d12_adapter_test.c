@@ -679,7 +679,12 @@ main(void)
 
    /* 6c：设备持有一个引用。关闭适配器后对象仍在（计数仍为 1），销毁设备时放掉
     * 设备的引用、计数才回到 0，注销也在这一方做。设备的入参取开发板实测的
-    * Interface、Version 与 Flags。 */
+    * Interface、Version 与 Flags。
+    * 计数汇总按"适配器放掉最后一个引用、且进程里没有存活设备"写：关闭适配器时
+    * 设备还活着，不写；销毁这台（最后一台）设备、设备一侧放掉最后一个引用时
+    * 写，行首仍是 summary CloseAdapter:，排在 pfnDestroyDevice 的释放行之前。
+    * 汇总只列计数大于 1 的条目，关闭之前先对同一个不支持的 Type 调两次
+    * pfnGetCaps 造一个。 */
    d3d12_log_reset_for_test();
    sink_reset();
    d3d12_fake_rt_init(&rt);
@@ -690,6 +695,8 @@ main(void)
       D3D12DDIARG_CREATEDEVICE_0109 create_args;
       D3D12DDI_HDEVICE hdevice;
       static struct d3d12_device dev_mem;
+      const char *summary;
+      const char *released;
 
       memset(&dev_mem, 0, sizeof(dev_mem));
       memset(&create_args, 0, sizeof(create_args));
@@ -703,11 +710,101 @@ main(void)
       CHECK(rt.funcs.pfnCreateDevice(
                hadapter,
                (const D3D12DDIARG_CREATEDEVICE_0003 *)&create_args) == S_OK);
+      memset(&caps, 0, sizeof(caps));
+      caps.Type = D3D12DDICAPS_TYPE_0030_PROTECTED_RESOURCE_SESSION_SUPPORT;
+      caps.DataSize = 67;
+      caps.pData = caps_buf;
+      CHECK(rt.funcs.pfnGetCaps(hadapter, &caps) == E_INVALIDARG);
+      CHECK(rt.funcs.pfnGetCaps(hadapter, &caps) == E_INVALIDARG);
       CHECK(rt.funcs.pfnCloseAdapter(hadapter) == S_OK);
       CHECK(pan_wddm_umdetw_register_count() == 1);
+      CHECK(sink_contains("closed, live=1, device references=1"));
+      CHECK(sink_count("summary CloseAdapter:") == 0); /* 设备还活着 */
+      CHECK(sink_count("released (last reference)") == 0);
       memset(&hdevice, 0, sizeof(hdevice));
       hdevice.pDrvPrivate = &dev_mem;
       rt.funcs.pfnDestroyDevice(hdevice);
+      CHECK(pan_wddm_umdetw_register_count() == 0);
+      CHECK(sink_count("summary CloseAdapter:") == 1);
+      CHECK(sink_contains("d3d12_caps_get:1057:invalid x2"));
+      summary = strstr(sink_buf, "summary CloseAdapter:");
+      released = strstr(sink_buf, "pfnDestroyDevice: adapter ");
+      CHECK(released != NULL &&
+            strstr(released, "released (last reference)") != NULL);
+      CHECK(summary != NULL && released != NULL && summary < released);
+   }
+
+   /* 6e：汇总的条件是"进程里没有存活设备"，按存活设备数判，不只看本适配器的
+    * 引用。照文明 6 一局的次序（ISS-D12-LOAD-LOG-T557 的 d3d12umd-8280.log）：
+    * 适配器 A 上的主设备一直活着；运行时另开适配器 B，建设备、拆设备、关闭 B，
+    * B 的最后一个引用放掉时 live=1，不写汇总（以前每次 CloseAdapter 都写，一局
+    * 写了 20 份）。之后关闭 A（设备还持有引用）也不写；拆掉主设备、A 放掉最后
+    * 一个引用时 live=0，写一份，排在 pfnDestroyDevice 的释放行之前。 */
+   d3d12_log_reset_for_test();
+   sink_reset();
+   {
+      static struct d3d12_fake_rt rt_b;
+      static struct d3d12_device dev_a;
+      static struct d3d12_device dev_b;
+      D3D12DDIARG_OPENADAPTER args_a;
+      D3D12DDIARG_OPENADAPTER args_b;
+      D3D12DDIARG_CREATEDEVICE_0109 create_args;
+      D3D12DDI_HADAPTER ha;
+      D3D12DDI_HADAPTER hb;
+      D3D12DDI_HDEVICE hdevice;
+      const char *summary;
+      const char *released;
+
+      d3d12_fake_rt_init(&rt);
+      CHECK(open_adapter(&rt, &args_a) == S_OK);
+      ha = args_a.hAdapter;
+      memset(&dev_a, 0, sizeof(dev_a));
+      memset(&create_args, 0, sizeof(create_args));
+      create_args.hRTDevice.handle = (void *)0x11223344; /* 开发板实测 */
+      create_args.Interface = 0x000C0050;                /* 开发板实测 */
+      create_args.Version = 0x006E0000;                  /* 开发板实测 */
+      create_args.pKTCallbacks = &rt.kt_cbs;
+      create_args.hDrvDevice.pDrvPrivate = &dev_a;
+      create_args.p12UMCallbacks_0062 = &rt.um_cbs;
+      create_args.Flags = D3D12DDI_CREATE_DEVICE_FLAG_NONE;
+      CHECK(rt.funcs.pfnCreateDevice(
+               ha, (const D3D12DDIARG_CREATEDEVICE_0003 *)&create_args) == S_OK);
+      memset(&caps, 0, sizeof(caps));
+      caps.Type = D3D12DDICAPS_TYPE_0030_PROTECTED_RESOURCE_SESSION_SUPPORT;
+      caps.DataSize = 67;
+      caps.pData = caps_buf;
+      CHECK(rt.funcs.pfnGetCaps(ha, &caps) == E_INVALIDARG);
+      CHECK(rt.funcs.pfnGetCaps(ha, &caps) == E_INVALIDARG);
+
+      d3d12_fake_rt_init(&rt_b);
+      CHECK(open_adapter(&rt_b, &args_b) == S_OK);
+      hb = args_b.hAdapter;
+      memset(&dev_b, 0, sizeof(dev_b));
+      create_args.pKTCallbacks = &rt_b.kt_cbs;
+      create_args.hDrvDevice.pDrvPrivate = &dev_b;
+      create_args.p12UMCallbacks_0062 = &rt_b.um_cbs;
+      CHECK(rt_b.funcs.pfnCreateDevice(
+               hb, (const D3D12DDIARG_CREATEDEVICE_0003 *)&create_args) == S_OK);
+      memset(&hdevice, 0, sizeof(hdevice));
+      hdevice.pDrvPrivate = &dev_b;
+      rt_b.funcs.pfnDestroyDevice(hdevice);
+      CHECK(rt_b.funcs.pfnCloseAdapter(hb) == S_OK);
+      CHECK(sink_contains("closed, live=1, device references=0"));
+      CHECK(sink_count("CloseAdapter: adapter ") == 2); /* 关闭行与释放行 */
+      CHECK(sink_count("released (last reference)") == 1);
+      CHECK(sink_count("summary CloseAdapter:") == 0); /* 主设备还活着 */
+
+      CHECK(rt.funcs.pfnCloseAdapter(ha) == S_OK);
+      CHECK(sink_count("summary CloseAdapter:") == 0);
+      memset(&hdevice, 0, sizeof(hdevice));
+      hdevice.pDrvPrivate = &dev_a;
+      rt.funcs.pfnDestroyDevice(hdevice);
+      CHECK(sink_count("released (last reference)") == 2);
+      CHECK(sink_count("summary CloseAdapter:") == 1);
+      CHECK(sink_contains("d3d12_caps_get:1057:invalid x2"));
+      summary = strstr(sink_buf, "summary CloseAdapter:");
+      released = strstr(sink_buf, "pfnDestroyDevice: adapter ");
+      CHECK(summary != NULL && released != NULL && summary < released);
       CHECK(pan_wddm_umdetw_register_count() == 0);
    }
 

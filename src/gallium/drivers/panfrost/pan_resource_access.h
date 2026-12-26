@@ -65,7 +65,7 @@ pan_map_can_discard(bool discard_range, bool unsynchronized, bool persistent,
  * 写者表（pan_context.h 的 writers）的键是资源对象，值是有一个还没交出的写批的批。
  * 一份分配被拆成多个资源对象时（d3d10umd 的视频格式资源按平面导入成 VideoResource
  * 的 alias[0] 亮度与 alias[1] 色度，另有 compact[] 与 packed422），这些资源对象共用
- * 同一块 BO（pan_resource.c 的 WDDM 导入按分配句柄去重，pan_bo.c 的
+ * 同一块 BO（pan_resource.c 的 WDDM 导入按分配句柄去重，pan_bo_wddm.c 的
  * panfrost_bo_import_wddm），按其中一个查表查不到另一个上的写批：读映射亮度别名时，
  * 色度别名上的写批既不交出也不等，CPU 读到旧色度。
  *

@@ -19,8 +19,8 @@
  * 输出图元。
  *
  * 两处选路只看三个布尔值。驱动（`pan_cmdstream.c` 的 `panfrost_draw_vbo` 与
- * `panfrost_tess_draw_vbo`）与主机单测（`pan_sidefx_test.c`）用同一份判断，单测
- * 不需要屏幕、上下文或着色器。
+ * `pan_cmdstream_tess.c` 的 `panfrost_tess_draw_vbo`）与主机单测
+ *（`pan_sidefx_test.c`）用同一份判断，单测不需要屏幕、上下文或着色器。
  */
 // 文档：D3D-GSSO
 

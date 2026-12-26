@@ -26,9 +26,10 @@
  *      rk3588gpu-win/docs/d3d12/loading/caps/；填表入口归 rk3588gpu-win/docs/d3d12/loading/ddi-tables/；设备
  *      创建与销毁归 rk3588gpu-win/docs/d3d12/loading/device/），写一行关键行，注册分配日志的
  *      provider，返回 S_OK。
- * CloseAdapter 写计数汇总并放掉运行时的引用；适配器对象按引用计数释放，存活
- * 的设备各持有一个引用（见 struct d3d12_adapter 的说明）；释放时注销分配日志
- * 的 provider。
+ * CloseAdapter 写关闭行并放掉运行时的引用；适配器对象按引用计数释放，存活
+ * 的设备各持有一个引用（见 struct d3d12_adapter 的说明）；放掉最后一个引用、且
+ * 进程里没有存活设备时写计数汇总（行首 summary CloseAdapter:）；释放时注销分配
+ * 日志的 provider。
  *
  * 文档：D12-LOAD-ADPT
  */
@@ -54,35 +55,15 @@
 
 /* 两个前端共用的 AFBC 主表面规则（pan_wddm_display.h）把契约头的两位与载荷长度
  * 写成数值，这里与契约头核对。 */
-#include "../lib/kmod/pan_wddm_display.h"
+#include "../win32_umd_common/pan_wddm_display.h"
 
 /* 分配日志（provider Microsoft-Windows-D3DUmdLogging）的注册计数：本进程第一个
  * 适配器打开时注册、最后一个适配器对象释放时注销。纯 C 头，不含 Vulkan 与 kmod
- * 的私有结构；登记表与事件由 kmod 库的 pan_wddm_umdetw.c 实现。 */
+ * 的私有结构；登记表与事件由 kmod 库的 pan_wddm_umdetw.c 实现。凡链接前端库的目标
+ * 都经 d3d12/meson.build 的 d3d12_panvk_dev_link 链接 kmod 库，不另设空实现：漏链时
+ * 链接期报未定义符号，不会静默丢掉分配日志。 */
 #include "../lib/kmod/pan_wddm_umdetw.h"
-
-/* 链接不带 pan_wddm_umdetw.c 的构建（只编前端库的目标）落到空实现，照 D3D 用户态
- * 驱动 Adapter.cpp 的弱符号做法；空实现不登记、不写事件，前端不另复制登记表。
- * 带 kmod 库的构建里真实符号已定义，这三条映射不起作用。 */
-void
-d3d12_no_umdetw_register(void)
-{
-}
-
-void
-d3d12_no_umdetw_unregister(void)
-{
-}
-
-uint32_t
-d3d12_no_umdetw_register_count(void)
-{
-   return 0;
-}
-
-#pragma comment(linker, "/alternatename:pan_wddm_umdetw_register=d3d12_no_umdetw_register")
-#pragma comment(linker, "/alternatename:pan_wddm_umdetw_unregister=d3d12_no_umdetw_unregister")
-#pragma comment(linker, "/alternatename:pan_wddm_umdetw_register_count=d3d12_no_umdetw_register_count")
+#include "../lib/kmod/pan_wddm_keylog.h"
 
 _Static_assert(PAN_WDDM_ADAPTER_HW_F_AFBC_KNOWN == RKGPU_ADAPTER_HW_F_AFBC_KNOWN &&
                   PAN_WDDM_ADAPTER_HW_F_AFBC_SCANOUT ==
@@ -315,11 +296,27 @@ d3d12_adapter_video_facts(const void *adapter)
 /* 放掉一个引用；放掉的是最后一个时写一行并释放对象。where 是放引用的入口名
  * （CloseAdapter 或 pfnDestroyDevice），写进释放行。分配日志的 provider 由本
  * 对象注册过时在释放之前注销：注销要等正在运行的开关回调结束，对象此后不再被
- * 访问。 */
+ * 访问。
+ *
+ * 计数汇总也在这里写（design.md"CloseAdapter"）：放掉的是最后一个引用、且进程里
+ * 已没有存活设备时，先写汇总再写释放行。存活设备数在 d3d12_device_destroy 里先
+ * 减，pfnDestroyDevice 之后才放适配器引用，设备一侧放最后一个引用时读到的已是
+ * 减过的数。判定按适配器对象：几个适配器都没有存活设备时各写一份全量汇总。
+ * 汇总的名字一律是 "CloseAdapter"（行首 summary CloseAdapter:），不管放最后一个
+ * 引用的是 CloseAdapter 还是 pfnDestroyDevice：模块文档与开发板判据都按这个名字
+ * 读适配器汇总。以前每次 CloseAdapter 都写，游戏进程里每建拆一台临时设备就把
+ * 整张登记表重写一遍（文明 6 一局 20 次、占 1 MiB 日志的八分之一，
+ * ISS-D12-LOAD-LOG-T557）。 */
 static void
 d3d12_adapter_release(struct d3d12_adapter *a, const char *where)
 {
    if (InterlockedDecrement(&a->refs) == 0) {
+      if (d3d12_device_live_count() == 0) {
+         d3d12_log_summary("CloseAdapter");
+         /* rk3588gpu-win（UMC-KMOD.T564）：关键级独立通道的收尾 totals（当前秒桶
+          * 也在这里倾出）；环形缓冲只在设备移除或显式收尾时倾出，这里不重复。 */
+         pan_wddm_keylog_summary("CloseAdapter", 0);
+      }
       d3d12_log("%s: adapter %p released (last reference)", where, (void *)a);
       if (a->umdetw_registered) {
          pan_wddm_umdetw_unregister();
@@ -546,10 +543,11 @@ pfnCreateDevice(D3D12DDI_HADAPTER hAdapter,
    return hr;
 }
 
-/* 写计数汇总并放掉运行时的引用（design.md"CloseAdapter"）；句柄为空时写一行
+/* 写关闭行并放掉运行时的引用（design.md"CloseAdapter"）；句柄为空时写一行
  * 错误行，返回 E_INVALIDARG。关闭行写出进程内存活的设备数与放掉之后的引用数：
  * 运行时在 D3D12CreateDevice 结束时就关闭适配器，此后设备仍在使用，引用数不为 0
- * 时对象留到最后一台设备销毁时释放。 */
+ * 时对象留到最后一台设备销毁时释放。计数汇总不在这里直接写，由放掉最后一个
+ * 引用的一方在 d3d12_adapter_release 里写（进程里没有存活设备时）。 */
 static HRESULT APIENTRY
 pfnCloseAdapter(D3D12DDI_HADAPTER hAdapter)
 {
@@ -561,7 +559,6 @@ pfnCloseAdapter(D3D12DDI_HADAPTER hAdapter)
                      "return E_INVALIDARG (0x80070057)");
       return E_INVALIDARG;
    }
-   d3d12_log_summary("CloseAdapter");
    /* 关闭行先写：计数到 0 时 d3d12_adapter_release 随即释放对象。关闭行写的
     * 是关闭之前的设备引用数（总引用数减去运行时的一个），并发销毁设备时只是
     * 日志里的近似值。 */

@@ -31,7 +31,7 @@ struct pan_kmod_bo;
  * 小资源对齐放不下这份布局；分配大小也按这个对齐向上取整。 */
 #define PANVK_VIDEO_IMAGE_ALIGNMENT (UINT64_C(64) * 1024)
 
-/* 视频图像的布局摘要：公共层 VideoFormat.h 的 vfmtComputeD3d12Layout 算出的那一份
+/* 视频图像的布局摘要：公共层 VideoFormatLayout.h 的 vfmtComputeD3d12Layout 算出的那一份
  * 布局里本模块要用的几项——平面数、对齐高度、各平面共用的行距、每平面在层内的
  * 起点、层大小、层距与总大小。视频单元只认这一种排法，建图像时算一次、建成后
  * 核对一侧记下，供绑定内存、取地址与写表面描述符读（只读）。解码写出的画面与编码

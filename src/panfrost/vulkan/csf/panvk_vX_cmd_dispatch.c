@@ -602,6 +602,11 @@ cmd_dispatch_job(struct panvk_cmd_buffer *cmdbuf,
    clear_dirty_after_dispatch(cmdbuf);
 }
 
+/* 单测钩子（tests/panvk_query_ts_mask_test.c 自带同一原型、按架构名调用）：定义前
+ * 先声明一次，Linux 档的 -Werror=missing-prototypes 才不拒绝这个外部定义。 */
+void panvk_per_arch(cmd_dispatch_job_for_test)(
+   struct panvk_cmd_buffer *cmdbuf, const struct panvk_dispatch_info *info);
+
 void
 panvk_per_arch(cmd_dispatch_job_for_test)(
    struct panvk_cmd_buffer *cmdbuf, const struct panvk_dispatch_info *info)

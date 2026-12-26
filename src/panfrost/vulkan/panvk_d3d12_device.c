@@ -65,40 +65,20 @@
 
 #include "panvk_buffer.h"
 #include "panvk_device.h"
+#include "panvk_entrypoints.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
 #include "panvk_priv_bo.h"
 
-/* 运行时预留范围的裁剪（D12-MEM-GVA）：纯函数头在 D3D12 前端目录。本文件只编进
- * 给 D3D12 驱动用的静态库（src/panfrost/d3d12/meson.build），因此可以包含它；
- * 它连带的 windows.h 与 D3D12 DDI 头只在本档可 */
-#include "../d3d12/d3d12_resource_rules.h"
+/* 运行时预留范围的裁剪（D12-MEM-GVA）：纯函数头在 panfrost/lib，只引 <stdint.h>。
+ * D3D12 前端合并预留范围时经 d3d12_resource_rules.h 的薄包装调同一份，两侧对
+ * "落在地址堆内的部分"的判定逐条相同；本文件不包含 D3D12 前端的头。 */
+#include "panfrost/lib/pan_va_range.h"
 
 #ifdef PAN_WDDM
 
 #include "lib/kmod/pan_wddm_kmod.h"
 #include "pan_props.h"
-
-/* panvk_CreateInstance 与 panvk_DestroyInstance 是 ICD 入口，PanVK 的头文件只经
- * panvk_entrypoints 取它们的地址、不给原型。本文件直接调用，因此在此声明；不一致
- * 时链接期按同名符号解析，调用约定由 VKAPI_ATTR 指定。 */
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
-                     const VkAllocationCallbacks *pAllocator,
-                     VkInstance *pInstance);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_DestroyInstance(VkInstance instance,
-                      const VkAllocationCallbacks *pAllocator);
-
-/* panvk_CreateDevice 与 panvk_DestroyDevice 同是 ICD 入口，理由同上。 */
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_CreateDevice(VkPhysicalDevice physicalDevice,
-                   const VkDeviceCreateInfo *pCreateInfo,
-                   const VkAllocationCallbacks *pAllocator, VkDevice *pDevice);
-
-VKAPI_ATTR void VKAPI_CALL
-panvk_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator);
 
 /* 内部实例报告的 Vulkan 版本取 1.4、补丁号 0。
  * panvk_EnumerateInstanceVersion 对所有平台都报告 1.4，与平台无关。
@@ -1961,10 +1941,12 @@ panvk_d3d12_internal_zero_vertex_buffer_destroy(struct panvk_device *device,
 
 /* 预留失败与裁剪的原因各写第一次，之后只计数：多建几次设备时日志不被同样的行占
  * 满。0 = 设备为空，1 = 裁剪后在地址堆里不空闲，2 = 裁掉了一部分，3 = 裁后为空或
- * 裁后起点为 0，4 = 预留范围表扩不出内存。读不到地址堆区间的原因由
- * d3d12_address_range_logs 单独计数。计数走原子加：运行时可能从多个线程建删设备，
- * 两次判断同时读到 0 会把同一原因写两遍。 */
-static uint32_t d3d12_reserve_logs[5];
+ * 裁后起点为 0，4 = 预留范围表扩不出内存，5 = 数据窗口径下首窗那一段丢弃，6 =
+ * 数据窗开不了、那一段丢弃，7 = 数据窗里那一段在数据堆里不空闲，8 = 数据窗顶部
+ * 隔离段（PANVK_AS_DATA_WINDOW_GUARD）那一截裁掉或整段落在其中而丢弃。读不到地址
+ * 堆区间的原因由 d3d12_address_range_logs 单独计数。计数走原子加：运行时可能从
+ * 多个线程建删设备，两次判断同时读到 0 会把同一原因写两遍。 */
+static uint32_t d3d12_reserve_logs[9];
 static uint32_t d3d12_address_range_logs;
 
 /* 读逻辑设备的地址堆区间（起点与长度）。建堆前判定堆放不放得下（D12-MEM-GVA）。
@@ -1991,11 +1973,235 @@ panvk_d3d12_internal_address_range(struct panvk_device *device,
    return true;
 }
 
+/* 两个地址堆此刻的统计（D12-MEM-GVA）。统计在 as.lock 下一次取齐
+ * （panvk_as_stats）；能不能再扩数据窗另读一次（panvk_as_data_can_grow），两次之间
+ * 数据堆可能刚记下 unsupported，只影响这一次的 data_window_size。返回假的判法与
+ * panvk_d3d12_internal_address_range 相同，但不写原因：前端在每次建堆时都调它，
+ * 返回假就按首窗口径处理。 */
+bool
+panvk_d3d12_internal_address_stats(struct panvk_device *device,
+                                   bool with_largest_free,
+                                   struct panvk_d3d12_address_stats *out)
+{
+   struct panvk_va_stats va;
+
+   if (device == NULL || out == NULL || device->as.size == 0)
+      return false;
+
+   const bool can_grow = panvk_as_data_can_grow(device);
+
+   panvk_as_stats(device, with_largest_free, &va);
+   out->as_start = va.start;
+   out->as_size = va.size;
+   out->as_used = va.used;
+   out->as_peak = va.peak;
+   out->as_largest_free = va.largest_free;
+   out->data_windows = va.data_windows;
+   out->data_window_max = PANVK_AS_DATA_WINDOW_MAX;
+   out->data_size = va.data_size;
+   out->data_used = va.data_used;
+   out->data_peak = va.data_peak;
+   out->data_largest_free = va.data_largest_free;
+   /* 一个数据窗能放下的字节数：整窗减顶部隔开相邻窗的那一段
+    * （PANVK_AS_DATA_WINDOW_GUARD）。前端按它判一块应用堆放不放得进一个数据窗；
+    * 隔离段在窗顶、空洞从 4 GiB 对齐的窗起点起，不超过 4 GiB 的对齐都从窗起点
+    * 起算，所以这个判定与实际取址一致，与对齐无关 */
+   out->data_window_size = can_grow ? PANVK_AS_DATA_WINDOW_USABLE : 0;
+   return true;
+}
+
+/* 预留范围表先扩出一条的位子：表只在建设备时增长（运行时在同一次建设备调用里
+ * 逐条交下范围，此时设备还没有交给运行时），因此扩容不加 as.lock。扩不出内存
+ * 时写一行原因并返回假，不占地址，堆都不动。 */
+static bool
+panvk_d3d12_reserve_table_grow(struct panvk_device *device, uint64_t start,
+                               uint64_t end)
+{
+   if (device->as.replay.count < device->as.replay.capacity)
+      return true;
+
+   const uint32_t capacity = MAX2(device->as.replay.capacity * 2, 4u);
+   void *ranges =
+      vk_realloc(&device->vk.alloc, device->as.replay.ranges,
+                 (size_t)capacity * sizeof(*device->as.replay.ranges), 8,
+                 VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+
+   if (ranges == NULL) {
+      if (p_atomic_inc_return(&d3d12_reserve_logs[4]) == 1)
+         mesa_loge("panvk_d3d12: cannot reserve GPU address range "
+                   "StartAddress=0x%016" PRIx64 " SizeInBytes=0x%016" PRIx64
+                   ": no host memory to grow the reserved range table from "
+                   "capacity %u to %u, the range stays unreserved",
+                   start, end - start, device->as.replay.capacity, capacity);
+      return false;
+   }
+
+   device->as.replay.ranges = ranges;
+   device->as.replay.capacity = capacity;
+   return true;
+}
+
+/* kmod 开窗失败码的名字（原因行用）。 */
+static const char *
+panvk_d3d12_add_window_error_name(int ret)
+{
+   switch (ret) {
+   case PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED:
+      return "unsupported (fallback single window or no reserve entry)";
+   case PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED:
+      return "exhausted (the shared window table or this device's data "
+             "windows are full)";
+   case PAN_KMOD_VM_ADD_WINDOW_BUSY:
+      return "busy (another device, VA pool or driver holds the window)";
+   default:
+      return "failed (misaligned, outside [4 GiB, 512 GiB) or the device "
+             "is removed)";
+   }
+}
+
+/* 数据窗口径的预留：请求按 4 GiB 窗切段，逐段处理（见 panvk_d3d12.h 的说明）。
+ * 与首窗相交的一段裁到首窗地址堆、从首窗挪进预留池；别的窗按地址开数据窗、从
+ * 数据堆挪进预留池（顶部隔开相邻窗的那一段不在数据堆里，裁掉）；开不了窗的段与
+ * 裁后为空的段写一行原因后丢弃。只有占不住与表扩不出内存返回假。 */
+static bool
+panvk_d3d12_address_reserve_windows(struct panvk_device *device,
+                                    uint64_t address, uint64_t size)
+{
+   const uint64_t window = PANVK_AS_DATA_WINDOW_SIZE;
+   const uint64_t first_window = device->as.start & ~(window - 1);
+   uint64_t end;
+
+   /* 回绕与长度 0 按没有交集处理：整条丢弃，回真（与首窗口径下前端先裁掉、不让
+    * 建设备失败一致） */
+   if (size == 0 || size > ~(uint64_t)0 - address || address == 0) {
+      if (p_atomic_inc_return(&d3d12_reserve_logs[3]) == 1)
+         mesa_loge("panvk_d3d12: GPU address range StartAddress=0x%016" PRIx64
+                   " SizeInBytes=0x%016" PRIx64 " dropped: the start must be "
+                   "non-zero, the size non-zero and the end must not wrap",
+                   address, size);
+      return true;
+   }
+   end = address + size;
+
+   for (uint64_t seg = address; seg < end;) {
+      const uint64_t ws = seg & ~(window - 1);
+      const uint64_t we = ws + window;
+      /* 窗顶回绕（地址空间最后一个 4 GiB）时终点取请求的终点 */
+      const uint64_t seg_end = we > ws && we < end ? we : end;
+      uint64_t lo = seg, hi = seg_end;
+      struct util_vma_heap *from;
+      bool reserved;
+
+      if (ws == first_window) {
+         struct pan_va_range clipped;
+
+         if (!pan_va_range_clip(seg, seg_end - seg, device->as.start,
+                                device->as.size, &clipped) ||
+             clipped.start == 0) {
+            if (p_atomic_inc_return(&d3d12_reserve_logs[5]) == 1)
+               mesa_loge("panvk_d3d12: GPU address range [0x%016" PRIx64
+                         ", 0x%016" PRIx64 ") of StartAddress=0x%016" PRIx64
+                         " SizeInBytes=0x%016" PRIx64 " dropped: it lies in "
+                         "the bottom of the first 4 GiB window outside the "
+                         "first-window GPU address heap 0x%016" PRIx64
+                         " + 0x%016" PRIx64,
+                         seg, seg_end, address, size, device->as.start,
+                         device->as.size);
+            seg = seg_end;
+            continue;
+         }
+         if (clipped.start != seg || clipped.end != seg_end) {
+            if (p_atomic_inc_return(&d3d12_reserve_logs[2]) == 1)
+               mesa_loge("panvk_d3d12: GPU address range [0x%016" PRIx64
+                         ", 0x%016" PRIx64 ") of StartAddress=0x%016" PRIx64
+                         " SizeInBytes=0x%016" PRIx64 " clipped to 0x%016"
+                         PRIx64 " + 0x%016" PRIx64 ": the first-window GPU "
+                         "address heap is 0x%016" PRIx64 " + 0x%016" PRIx64
+                         ", the part outside the heap is not reserved",
+                         seg, seg_end, address, size, clipped.start,
+                         clipped.end - clipped.start, device->as.start,
+                         device->as.size);
+         }
+         lo = clipped.start;
+         hi = clipped.end;
+         from = &device->as.heap;
+      } else {
+         const int ret = panvk_as_add_data_window_at(device, ws);
+
+         if (ret != 0) {
+            if (p_atomic_inc_return(&d3d12_reserve_logs[6]) == 1)
+               mesa_loge("panvk_d3d12: GPU address range [0x%016" PRIx64
+                         ", 0x%016" PRIx64 ") of StartAddress=0x%016" PRIx64
+                         " SizeInBytes=0x%016" PRIx64 " dropped: opening the "
+                         "4 GiB data window at 0x%016" PRIx64 " at its "
+                         "address failed (%d, %s); objects at these addresses "
+                         "cannot be recreated on this device",
+                         seg, seg_end, address, size, ws, ret,
+                         panvk_d3d12_add_window_error_name(ret));
+            seg = seg_end;
+            continue;
+         }
+         /* 窗顶部隔开相邻窗的一段不在数据堆里，也不会分给任何对象：裁掉。括号
+          * 不能省：地址空间最后一个 4 GiB 窗里 ws + window 会回绕，
+          * ws + (window - GUARD) 不会 */
+         {
+            const uint64_t usable_end =
+               ws + (window - PANVK_AS_DATA_WINDOW_GUARD);
+
+            if (hi > usable_end) {
+               hi = usable_end;
+               if (p_atomic_inc_return(&d3d12_reserve_logs[8]) == 1)
+                  mesa_loge("panvk_d3d12: GPU address range [0x%016" PRIx64
+                            ", 0x%016" PRIx64 ") of StartAddress=0x%016" PRIx64
+                            " SizeInBytes=0x%016" PRIx64 " %s: the top "
+                            "0x%" PRIx64 " bytes from 0x%016" PRIx64 " of the "
+                            "data window at 0x%016" PRIx64 " separate it from "
+                            "the next window and are never handed out, that "
+                            "part is not reserved",
+                            seg, seg_end, address, size,
+                            lo >= hi ? "dropped" : "clipped at the top",
+                            (uint64_t)PANVK_AS_DATA_WINDOW_GUARD, usable_end,
+                            ws);
+            }
+         }
+         if (lo >= hi) {
+            seg = seg_end;
+            continue;
+         }
+         from = &device->as.data_heap;
+      }
+
+      if (!panvk_d3d12_reserve_table_grow(device, lo, hi))
+         return false;
+
+      /* 占住这一段并挪进预留池：所在的堆里不空闲时整个失败，堆与表都不变。 */
+      simple_mtx_lock(&device->as.lock);
+      reserved = panvk_va_replay_reserve(from, &device->as.pool,
+                                         &device->as.replay, lo, hi);
+      simple_mtx_unlock(&device->as.lock);
+      if (!reserved) {
+         if (p_atomic_inc_return(&d3d12_reserve_logs[from == &device->as.heap
+                                                        ? 1
+                                                        : 7]) == 1)
+            mesa_loge("panvk_d3d12: cannot reserve GPU address range "
+                      "StartAddress=0x%016" PRIx64 " SizeInBytes=0x%016" PRIx64
+                      ": the range is not free in the %s, the range stays "
+                      "unreserved",
+                      lo, hi - lo,
+                      from == &device->as.heap ? "first-window GPU address heap"
+                                               : "data heap");
+         return false;
+      }
+      seg = seg_end;
+   }
+   return true;
+}
+
 bool
 panvk_d3d12_internal_address_reserve(struct panvk_device *device,
                                      uint64_t address, uint64_t size)
 {
-   struct d3d12_resource_va_range clipped;
+   struct pan_va_range clipped;
    bool reserved;
 
    if (device == NULL) {
@@ -2008,13 +2214,19 @@ panvk_d3d12_internal_address_reserve(struct panvk_device *device,
       return false;
    }
 
+   /* 能扩数据窗时（整窗模式且有预留入口）按 4 GiB 窗切段：首窗外的段按地址开
+    * 数据窗，应用堆的地址在数据窗里，回放要在同一地址上重建。不能扩窗时（退路
+    * 单窗、没有预留入口、AUTO_VA）照旧只按首窗地址堆裁剪。 */
+   if (panvk_as_data_can_grow(device))
+      return panvk_d3d12_address_reserve_windows(device, address, size);
+
    /* 先按地址堆裁剪再预留：运行时可能按整窗要求预留，而地址堆只占整窗的一段。
     * panvk_va_replay_reserve 与 util_vma_heap_alloc_addr 相同，要求地址非 0、大小
     * 非 0，且不许回绕；后者的断言允许 offset + size 恰好为 0（即一直用到 64 位地址
     * 空间的顶端），本函数比它严格，回绕一律按没有交集处理。运行时的取值不受本驱动
     * 控制，先判再调。 */
-   if (!d3d12_resource_clip_reserved_range(address, size, device->as.start,
-                                           device->as.size, &clipped) ||
+   if (!pan_va_range_clip(address, size, device->as.start, device->as.size,
+                          &clipped) ||
        clipped.start == 0) {
       if (p_atomic_inc_return(&d3d12_reserve_logs[3]) == 1)
          mesa_loge("panvk_d3d12: cannot reserve GPU address range "
@@ -2040,30 +2252,8 @@ panvk_d3d12_internal_address_reserve(struct panvk_device *device,
                    device->as.start, device->as.size);
    }
 
-   /* 预留范围表先扩出本条的位子：表只在建设备时增长（运行时在同一次建设备调用里
-    * 逐条交下范围，此时设备还没有交给运行时），因此扩容不加 as.lock。扩不出内存
-    * 时不占地址，两个堆都不动。 */
-   if (device->as.replay.count >= device->as.replay.capacity) {
-      const uint32_t capacity = MAX2(device->as.replay.capacity * 2, 4u);
-      void *ranges =
-         vk_realloc(&device->vk.alloc, device->as.replay.ranges,
-                    (size_t)capacity * sizeof(*device->as.replay.ranges), 8,
-                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
-
-      if (ranges == NULL) {
-         if (p_atomic_inc_return(&d3d12_reserve_logs[4]) == 1)
-            mesa_loge("panvk_d3d12: cannot reserve GPU address range "
-                      "StartAddress=0x%016" PRIx64 " SizeInBytes=0x%016" PRIx64
-                      ": no host memory to grow the reserved range table from "
-                      "capacity %u to %u, the range stays unreserved",
-                      clipped.start, clipped.end - clipped.start,
-                      device->as.replay.capacity, capacity);
-         return false;
-      }
-
-      device->as.replay.ranges = ranges;
-      device->as.replay.capacity = capacity;
-   }
+   if (!panvk_d3d12_reserve_table_grow(device, clipped.start, clipped.end))
+      return false;
 
    /* 占住这一段并挪进预留池：主地址堆里不空闲时整个失败，两个堆与表都不变。 */
    simple_mtx_lock(&device->as.lock);
@@ -2135,6 +2325,77 @@ panvk_d3d12_internal_device_lost(struct panvk_device *device)
    (void)device;
    return false;
 #endif
+}
+
+/* 逻辑设备的 kmod 设备与进程 VM（声明与用途见 panvk_d3d12.h）。两项在逻辑设备
+ * 建成之后不变，只读，不加锁。 */
+void
+panvk_d3d12_internal_device_kmod(struct panvk_device *device,
+                                 struct pan_kmod_dev **out_dev,
+                                 struct pan_kmod_vm **out_vm)
+{
+   if (out_dev != NULL)
+      *out_dev = device != NULL ? device->kmod.dev : NULL;
+   if (out_vm != NULL)
+      *out_vm = device != NULL ? device->kmod.vm : NULL;
+}
+
+/* 启用特性表里的 vertexPipelineStoresAndAtomics（声明与用途见 panvk_d3d12.h）：
+ * 与图形编译入口填 vertex_stores_and_atomics 读的是同一份表。 */
+bool
+panvk_d3d12_internal_vertex_stores_and_atomics(struct panvk_device *device)
+{
+   if (device == NULL)
+      return false;
+   return device->vk.enabled_features.vertexPipelineStoresAndAtomics;
+}
+
+/* 内部 BO 的建立与放掉（声明与用途见 panvk_d3d12.h）：转给 panvk_priv_bo 的分配，
+ * flags 先按设备调整，与 PanVK 内部分配同一口径。分配失败的原因由
+ * panvk_priv_bo_create_labeled 写；这里只写参数不合法一种。 */
+VkResult
+panvk_d3d12_internal_priv_bo_create(struct panvk_device *device, uint64_t size,
+                                    uint32_t flags,
+                                    VkSystemAllocationScope scope,
+                                    const char *label, void **out_bo,
+                                    void **out_host, uint64_t *out_gpu_va)
+{
+   struct panvk_priv_bo *bo = NULL;
+   VkResult result;
+
+   if (out_bo != NULL)
+      *out_bo = NULL;
+   if (out_host != NULL)
+      *out_host = NULL;
+   if (out_gpu_va != NULL)
+      *out_gpu_va = 0;
+   if (device == NULL || out_bo == NULL || size == 0) {
+      mesa_loge("panvk_d3d12: internal BO create rejected: device is %p, out_bo "
+                "is %p, size %llu; a device, an output and a non-zero size are "
+                "required (VK_ERROR_INITIALIZATION_FAILED)",
+                (void *)device, (void *)out_bo, (unsigned long long)size);
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   result = panvk_priv_bo_create_labeled(
+      device, size, panvk_device_adjust_bo_flags(device, flags), scope, label,
+      &bo);
+   if (result != VK_SUCCESS)
+      return result;
+
+   *out_bo = bo;
+   if (out_host != NULL)
+      *out_host = bo->addr.host;
+   if (out_gpu_va != NULL)
+      *out_gpu_va = bo->addr.dev;
+   return VK_SUCCESS;
+}
+
+void
+panvk_d3d12_internal_priv_bo_unref(void *bo)
+{
+   if (bo != NULL)
+      panvk_priv_bo_unref(bo);
 }
 
 /* 图形能力：前十三项取逻辑设备的启用特性表（建设备时按名单与物理设备的报告取的

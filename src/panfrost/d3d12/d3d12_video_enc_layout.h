@@ -41,17 +41,17 @@
 #include <stdint.h>
 #include <string.h>
 
-/* 编码库的布局函数与 D3D12 取值常量（rkvenc 的包含目录）。 */
+/* 编码库的布局函数（rkvenc 的包含目录）与本前端的 D3D12 取值常量。 */
 #include "venc_h264.h"
 #include "venc_h265.h"
-#include "venc_d3d12.h"
+#include "d3d12_video_enc_map.h"
 #include "venc_roi.h"
 
 /* 编码标准（D3D12DDI_VIDEO_ENCODER_CODEC_0080 的 H264 与 HEVC）。 */
 #define D3D12_VIDEO_ENC_CODEC_H264 0u
 #define D3D12_VIDEO_ENC_CODEC_HEVC 1u
 
-/* 编码标准与库的 D3D12 profile/level 常量同源（venc_d3d12.h 的注释：由使用方
+/* 编码标准与换算头的 D3D12 profile/level 常量同源（d3d12_video_enc_map.h 的注释：由使用方
  * 在 D3D12 前端编译期断言与 WDK 头相等，断言在 d3d12_video_caps.c）。 */
 #define D3D12_VIDEO_ENC_H264_LEVEL_MAX VENC_D3D12_H264_LEVEL_52
 #define D3D12_VIDEO_ENC_HEVC_LEVEL_MAX VENC_D3D12_HEVC_LEVEL_6
@@ -64,7 +64,7 @@
 #define D3D12_VIDEO_ENC_INPUT_STRIDE_ALIGN 256u
 
 /* 堆里的块与重建帧一片内的各块按 4 KiB 向上取整（与公共层的层大小同一对齐，
- * VideoFormat.h 的 vfmtFillLayout 把层按 4096 取整）。 */
+ * VideoFormatLayout.h 的 vfmtFillLayout 把层按 4096 取整）。 */
 #define D3D12_VIDEO_ENC_HEAP_ALIGN 4096u
 
 /* 元数据暂存块的槽数与每槽字节数。主上下文对每一延后段等待 X >= k，元数据伴随段
@@ -160,7 +160,7 @@ d3d12_video_enc_input_layout(unsigned codec, unsigned profile, unsigned width,
 
 /* ---- 只供参考资源的重建帧 ----------------------------------------------------- */
 
-/* 一层的重建帧字节数按 4 KiB 向上取整，与公共层的层大小同一对齐（VideoFormat.h
+/* 一层的重建帧字节数按 4 KiB 向上取整，与公共层的层大小同一对齐（VideoFormatLayout.h
  * 的 vfmtFillLayout 把层按 4096 取整）。 */
 #define D3D12_VIDEO_ENC_RECON_ALIGN D3D12_VIDEO_ENC_HEAP_ALIGN
 

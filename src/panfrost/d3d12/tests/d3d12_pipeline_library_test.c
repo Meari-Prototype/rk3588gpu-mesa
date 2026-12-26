@@ -72,6 +72,7 @@
 #include <string.h>
 
 #include "d3d12_cache_rules.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_fake_backend.h"
@@ -82,6 +83,7 @@
 #include "d3d12_pipeline_library.h"
 #include "d3d12_root_signature.h"
 #include "d3d12_shader.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_shader_dxil.h"
 
 #include "util/blob.h"
@@ -178,6 +180,7 @@ extern const struct d3d12_device_backend d3d12_device_backend_panvk;
 
 static struct d3d12_device pipe_dev;
 static struct d3d12_device_backend pipe_backend;
+static struct d3d12_shader_backend pipe_shader;
 static struct panvk_device *lib_ldev;
 static struct panvk_d3d12_binding_layouts lib_layouts;
 static int pipe_error_count;
@@ -221,7 +224,7 @@ pipe_counted_shader_compile(struct d3d12_device *dev, const void *spirv,
                             struct d3d12_device_shader_info *out_info)
 {
    pipe_compute_compiles++;
-   return d3d12_device_backend_panvk.shader_compile(
+   return d3d12_device_backend_panvk.shader->shader_compile(
       dev, spirv, spirv_size, entry_point, push_constant_size, out_shader,
       out_info);
 }
@@ -255,7 +258,7 @@ pipe_counted_gfx_shader_compile(
    HRESULT hr;
 
    pipe_gfx_compiles++;
-   hr = d3d12_device_backend_panvk.gfx_shader_compile(
+   hr = d3d12_device_backend_panvk.shader->gfx_shader_compile(
       dev, vertex_spirv, vertex_spirv_size, vertex_entry_point, task_spirv,
       task_spirv_size, task_entry_point, mesh_spirv, mesh_spirv_size,
       mesh_entry_point, hull_spirv, hull_spirv_size, hull_entry_point,
@@ -286,7 +289,7 @@ pipe_counted_gfx_shader_destroy(struct d3d12_device *dev, void *vertex_shader,
                                 void *geometry_shader, void *fragment_shader)
 {
    pipe_gfx_destroys++;
-   d3d12_device_backend_panvk.gfx_shader_destroy(
+   d3d12_device_backend_panvk.shader->gfx_shader_destroy(
       dev, vertex_shader, task_shader, mesh_shader, hull_shader, domain_shader,
       geometry_shader, fragment_shader);
 }
@@ -321,9 +324,11 @@ pipe_device_build(struct panvk_physical_device *phys)
    memset(&pipe_dev, 0, sizeof(pipe_dev));
    pipe_dev.um_callbacks.pfnSetErrorCb = pipe_set_error_cb;
    pipe_backend = d3d12_device_backend_panvk;
-   pipe_backend.shader_compile = pipe_counted_shader_compile;
-   pipe_backend.gfx_shader_compile = pipe_counted_gfx_shader_compile;
-   pipe_backend.gfx_shader_destroy = pipe_counted_gfx_shader_destroy;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.shader_compile = pipe_counted_shader_compile;
+   pipe_shader.gfx_shader_compile = pipe_counted_gfx_shader_compile;
+   pipe_shader.gfx_shader_destroy = pipe_counted_gfx_shader_destroy;
+   pipe_backend.shader = &pipe_shader;
    pipe_dev.backend = &pipe_backend;
    pipe_dev.logical_device = lib_ldev;
    pipe_dev.physical_device = phys;
@@ -970,18 +975,18 @@ pipe_dispatch(void *shader)
    HRESULT hr;
    bool ok;
 
-   hr = pipe_backend.cmd_pool_create(&pipe_dev, &pool);
+   hr = pipe_backend.cmd->cmd_pool_create(&pipe_dev, &pool);
    if (hr == S_OK)
-      hr = pipe_backend.cmdbuf_acquire(&pipe_dev, pool, NULL, &cmdbuf);
+      hr = pipe_backend.cmd->cmdbuf_acquire(&pipe_dev, pool, NULL, &cmdbuf);
    if (hr == S_OK)
-      hr = pipe_backend.cmd_bind_compute_shader(&pipe_dev, cmdbuf, shader);
+      hr = pipe_backend.cmd->cmd_bind_compute_shader(&pipe_dev, cmdbuf, shader);
    if (hr == S_OK)
-      hr = pipe_backend.cmd_dispatch(&pipe_dev, cmdbuf, 1, 1, 1);
+      hr = pipe_backend.cmd->cmd_dispatch(&pipe_dev, cmdbuf, 1, 1, 1);
    if (hr == S_OK)
-      hr = pipe_backend.cmdbuf_end(&pipe_dev, cmdbuf);
+      hr = pipe_backend.cmd->cmdbuf_end(&pipe_dev, cmdbuf);
    ok = hr == S_OK;
    if (pool != NULL)
-      pipe_backend.cmd_pool_destroy(&pipe_dev, pool);
+      pipe_backend.cmd->cmd_pool_destroy(&pipe_dev, pool);
    return ok;
 }
 
@@ -2968,7 +2973,7 @@ cpso_check_summary(const void *pso_memory, const char *what)
    memset(&readback, 0, sizeof(readback));
    CHECK((vertex != NULL || mesh != NULL) && pipe_last_gfx_compile_info_valid,
          what);
-   CHECK(pipe_backend.gfx_shader_cache_info(&pipe_dev, vertex, task, mesh, hull,
+   CHECK(pipe_backend.shader->gfx_shader_cache_info(&pipe_dev, vertex, task, mesh, hull,
                                             domain, geometry, fragment,
                                             &readback) == S_OK,
          "the stage objects are read back");
@@ -3236,14 +3241,14 @@ case_cpso_library_keys(D3D12DDI_HROOTSIGNATURE h_rs, D3D12DDI_HSHADER h_vs,
    /* 七段摘要的两条拒绝：网格对象放在顶点位、只给放大段不给网格段。两者都回
     * E_FAIL 并写一行原因。 */
    log_begin();
-   CHECK(pipe_backend.gfx_shader_cache_info(
+   CHECK(pipe_backend.shader->gfx_shader_cache_info(
             &pipe_dev, h_mesh.pDrvPrivate, NULL, NULL, NULL, NULL, NULL,
             h_ps_mesh.pDrvPrivate, &readback) == E_FAIL,
          "a mesh object in the vertex position is rejected");
    CHECK(log_contains("object 0 (vertex)"),
          "the stage mismatch reason names the object and the stage");
    log_begin();
-   CHECK(pipe_backend.gfx_shader_cache_info(
+   CHECK(pipe_backend.shader->gfx_shader_cache_info(
             &pipe_dev, NULL, h_amp.pDrvPrivate, NULL, NULL, NULL, NULL,
             h_ps_mesh.pDrvPrivate, &readback) == E_FAIL,
          "an amplification object without a mesh object is rejected");
@@ -3534,7 +3539,7 @@ case_cpso_multistage(D3D12DDI_HROOTSIGNATURE h_rs)
          patch_tri, 6);
       memset(&readback, 0, sizeof(readback));
       log_begin();
-      CHECK(pipe_backend.gfx_shader_cache_info(
+      CHECK(pipe_backend.shader->gfx_shader_cache_info(
                &pipe_dev,
                d3d12_pipeline_gfx_get_stage_shader(pso.pDrvPrivate,
                                                    D3D12_GFX_SHADER_VERTEX),
@@ -3545,7 +3550,7 @@ case_cpso_multistage(D3D12DDI_HROOTSIGNATURE h_rs)
                log_contains("stage") && log_contains("E_FAIL"),
             "the rejection names the object, the stages and the return code");
       log_begin();
-      CHECK(pipe_backend.gfx_shader_cache_info(
+      CHECK(pipe_backend.shader->gfx_shader_cache_info(
                &pipe_dev, d3d12_pipeline_gfx_get_stage_shader(
                               pso.pDrvPrivate, D3D12_GFX_SHADER_VERTEX),
                NULL, NULL, h_bad_hull.pDrvPrivate, NULL, NULL, NULL,
@@ -4960,14 +4965,18 @@ cpso_swap_summary_failure(const char *what,
    copy = library_handle(copy_memory);
    CHECK(library_create(copy_memory, data, size, copy) == S_OK,
          "the library is built from the serialized data");
-   pipe_backend.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
    load = *store;
    load.LibraryReference.hLibrary = copy;
    load.LibraryReference.PipelineIndex = 0;
    pipe_gfx_compiles = 0;
    load_pso = pipe_create_gfx_pso_args(&load, load_mem);
-   pipe_backend.gfx_shader_cache_info =
-      d3d12_device_backend_panvk.gfx_shader_cache_info;
+   pipe_shader = *pipe_backend.shader;
+   pipe_shader.gfx_shader_cache_info =
+      d3d12_device_backend_panvk.shader->gfx_shader_cache_info;
+   pipe_backend.shader = &pipe_shader;
    CHECK(pipe_gfx_compiles == expect_compiles,
          "the failing summary falls back to compiling every variant");
    CHECK(!log_contains("pipeline library hit"),
@@ -5276,9 +5285,11 @@ case_cpso_library_summary_fallback(D3D12DDI_HROOTSIGNATURE h_rs)
       log_begin();
       pipe_gfx_compiles = 0;
       errors_before = pipe_error_count;
-      pipe_backend.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
+      pipe_shader = *pipe_backend.shader;
+      pipe_shader.gfx_shader_cache_info = pipe_failing_gfx_shader_cache_info;
       hit = pipe_create_gfx_pso_args(&load, load_mem);
-      pipe_backend.gfx_shader_cache_info = d3d12_device_backend_panvk.gfx_shader_cache_info;
+      pipe_shader.gfx_shader_cache_info = d3d12_device_backend_panvk.shader->gfx_shader_cache_info;
+      pipe_backend.shader = &pipe_shader;
       CHECK(pipe_gfx_compiles == 1,
             "the failing summary falls back to compiling once");
       CHECK(!log_contains("pipeline library hit"),

@@ -6,8 +6,8 @@
 /*
  * VideoLegacyState.h --
  *    VDPU121 的三种旧格式（MPEG-1/2、MPEG-4 Part 2、VP8）解码器状态的纯逻辑。
- *    入口（解码器公共层 vcore_decode.cpp 的建块与结束帧，D3D11 与 D3D9 两侧共用）
- *    用本头做六件事：
+ *    入口（解码器公共层 vcore_decode.cpp 的建块与 vcore_decode_legacy.cpp 的结束帧，
+ *    D3D11 与 D3D9 两侧共用）用本头做六件事：
  *      1. 一帧的缓冲集合核对：三种格式各一份规则（LegacyBufferSetRule），判定
  *         本身是共用的 CheckBufferSet（VideoDecoderState.h）。MPEG 系的片控制
  *         一帧一项 DXVA_SliceInfo、上限 544，量化矩阵可缺、至多一份；VP8 的片

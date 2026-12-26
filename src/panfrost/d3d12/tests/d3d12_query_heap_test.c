@@ -152,6 +152,7 @@
 #include <string.h>
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_dispatch.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
@@ -838,6 +839,7 @@ memory_last_call(const char *name)
 #define CAPTURE_PUSH_MAX 4
 
 static struct d3d12_device_backend capture_backend;
+static struct d3d12_cmd_backend capture_cmd;
 static HRESULT (*capture_push_orig)(struct d3d12_device *, void *, uint32_t,
                                     const uint32_t *, uint32_t);
 static const struct d3d12_device_backend *capture_backend_saved;
@@ -869,8 +871,10 @@ capture_start(void)
    if (capture_backend_saved == NULL)
       return;
    capture_backend = *capture_backend_saved;
-   capture_push_orig = capture_backend.cmd_push_root;
-   capture_backend.cmd_push_root = capture_cmd_push_root;
+   capture_push_orig = capture_backend.cmd->cmd_push_root;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_push_root = capture_cmd_push_root;
+   capture_backend.cmd = &capture_cmd;
    dev_mem.backend = &capture_backend;
 }
 
@@ -2228,7 +2232,7 @@ case_multiview_occlusion_opened_later(void)
    CHECK(call != NULL && call->precise == true && call->reset == false);
 
    /* 一次视图实例化的绘制（通道已开着、掩码相同，钩子不动已开始的段）。 */
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
 
    /* 结束按首槽录；两个槽都进待汇集表（连续，同一个池）。 */
    call_end_query(list_mem, heap_mem, D3D12DDI_QUERY_TYPE_OCCLUSION, 0);
@@ -2256,7 +2260,7 @@ static void
 sv_draw(struct d3d12_cmd_pass *pass, D3D12DDI_HCOMMANDLIST hList, void *cmdbuf)
 {
    CHECK(d3d12_cmd_pass_open_for_binding(pass, hList, &dev_mem, cmdbuf, NULL));
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
 }
 
 /* 多视图通道（掩码 0x3）里的一次绘制：绘制一侧先按掩码请求开通道（它调"通道已开"
@@ -2266,7 +2270,7 @@ mv_draw(struct d3d12_cmd_pass *pass, D3D12DDI_HCOMMANDLIST hList, void *cmdbuf)
 {
    CHECK(d3d12_cmd_pass_open_for_binding_mask(pass, hList, &dev_mem, cmdbuf,
                                               NULL, 0x3));
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
 }
 
 /* 多视图通道里连续两次 BeginQuery、再一次 BeginQuery 与 EndQuery，每次集合变动
@@ -2719,7 +2723,7 @@ case_virtual_queries_upstream(void)
 
    /* 第 4 步：绘制（通过），结束两堆的 2。 */
    CHECK(d3d12_cmd_pass_open_for_binding(pass, hList, &dev_mem, cmdbuf, NULL));
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
    call_end_query(list_mem, heap_mem, D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION, 2);
    call_end_query(list_mem, heap_mem2, D3D12DDI_QUERY_TYPE_OCCLUSION, 2);
 
@@ -2729,13 +2733,13 @@ case_virtual_queries_upstream(void)
    call_begin_query(list_mem, heap_mem2, D3D12DDI_QUERY_TYPE_OCCLUSION, 3);
    CHECK(d3d12_cmd_pass_end(pass, hList, &dev_mem, cmdbuf));
    CHECK(d3d12_cmd_pass_open_for_binding(pass, hList, &dev_mem, cmdbuf, NULL));
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
 
    /* 第 6 步：结束两堆的 0；绘制（不通过）；结束两堆的 3。 */
    call_end_query(list_mem, heap_mem, D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION, 0);
    call_end_query(list_mem, heap_mem2, D3D12DDI_QUERY_TYPE_OCCLUSION, 0);
    CHECK(d3d12_cmd_pass_open_for_binding(pass, hList, &dev_mem, cmdbuf, NULL));
-   CHECK(dev_mem.backend->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
+   CHECK(dev_mem.backend->cmd->cmd_draw(&dev_mem, cmdbuf, 3, 1, 0, 0) == S_OK);
    call_end_query(list_mem, heap_mem, D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION, 3);
    call_end_query(list_mem, heap_mem2, D3D12DDI_QUERY_TYPE_OCCLUSION, 3);
    CHECK(tables != NULL && tables->active_count == 0);

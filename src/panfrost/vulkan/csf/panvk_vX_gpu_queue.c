@@ -59,6 +59,8 @@
 
 #include "panvk_group_state.h"
 #include "panvk_submit_batch.h"
+/* rk3588gpu-win：搬走的 WDDM 入口在 panvk_vX_gpu_queue_wddm.c。 */
+#include "panvk_gpu_queue_wddm.h"
 
 /* 分包用的每包流数上限必须与提交层的上限一致 */
 static_assert(PANVK_SUBMIT_MAX_STREAMS == PAN_WDDM_MAX_GROUP_QUEUES,
@@ -372,32 +374,42 @@ init_subqueue_tiler_oom_diag(struct panvk_gpu_queue *queue,
 
    memset(subq->tiler_oom_diag->addr.host, 0, PANVK_TILER_OOM_DIAG_SIZE);
    panvk_priv_bo_flush(subq->tiler_oom_diag, 0, PANVK_TILER_OOM_DIAG_SIZE);
-   mesa_logi("panvk: tiler OOM diag enabled on queue %p: %u round(s) of %u "
-             "tiler descriptor(s) at most, buffer 0x%" PRIx64 " (%u bytes)",
+   mesa_logi("panvk: tiler OOM diag enabled on queue %p: a ring of %u round(s) "
+             "of %u tiler descriptor(s) at most, buffer 0x%" PRIx64 " (%u bytes)",
              (void *)queue, PANVK_TILER_OOM_DIAG_ROUNDS,
              PANVK_TILER_OOM_DIAG_MAX_TDS, subq->tiler_oom_diag->addr.dev,
              (unsigned)PANVK_TILER_OOM_DIAG_SIZE);
    return VK_SUCCESS;
 }
 
-/* 把诊断缓冲里的记录写进日志。每轮一行汇总；前 PANVK_TILER_OOM_DIAG_DETAIL_ROUNDS
- * 轮与最后一轮另写各描述符的取值（只写不全为 0 的描述符）。一轮也没有记录时不
- * 写。读法见 rk3588gpu-win/docs/vulkan/commands/graphics/troubleshooting.md。 */
+/* 把诊断缓冲里的记录写进日志。环里写过的轮按轮序号从旧到新，每轮一行汇总；最旧的
+ * PANVK_TILER_OOM_DIAG_DETAIL_ROUNDS 轮与最新一轮另写各描述符的取值（只写不全为 0 的
+ * 描述符）。另按同一次序每轮一行 X-ISS-VK-CMD-GFX-T560 oomdiag（四个 GPU 时间戳与
+ * 第一个已分块描述符的多边形列表与完成块指针），通道末尾小环每格一行，末尾一行
+ * 发出到等完的最短间隔（ISS-VK-CMD-GFX-T560 的一次性探针）。一轮也没有记录时不写。
+ * 读法见 rk3588gpu-win/docs/vulkan/commands/graphics/testing.md 的"增量渲染的取证"。 */
 #define PANVK_TILER_OOM_DIAG_DETAIL_ROUNDS 4u
 
 static void
 log_subqueue_tiler_oom_diag(struct panvk_gpu_queue *queue,
                             const struct panvk_subqueue *subq)
 {
-   const struct panvk_tiler_oom_diag_round *rounds =
-      subq->tiler_oom_diag->addr.host;
-   uint32_t round_count = 0;
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   const uint8_t *buf = subq->tiler_oom_diag->addr.host;
+   const struct panvk_tiler_oom_diag_round *rounds = (const void *)buf;
+   const struct panvk_tiler_oom_diag_last *last =
+      (const void *)(buf + PANVK_TILER_OOM_DIAG_LAST_OFFSET);
+   const uint64_t freq = dev->kmod.dev->props.timestamp_frequency;
+   uint32_t order[PANVK_TILER_OOM_DIAG_ROUNDS];
+   uint32_t last_order[PANVK_TILER_OOM_DIAG_LAST_SLOTS];
+   const uint32_t round_count = panvk_tiler_oom_diag_order(rounds, order);
+   const uint32_t last_count = panvk_tiler_oom_diag_last_order(last, last_order);
 
-   while (round_count < PANVK_TILER_OOM_DIAG_ROUNDS &&
-          rounds[round_count].td_count != 0)
-      round_count++;
+   if (round_count == 0)
+      return;
 
-   for (uint32_t r = 0; r < round_count; r++) {
+   for (uint32_t k = 0; k < round_count; k++) {
+      const uint32_t r = order[k];
       const struct panvk_tiler_oom_diag_round *round = &rounds[r];
       struct panvk_tiler_oom_diag_summary sum;
 
@@ -407,12 +419,22 @@ log_subqueue_tiler_oom_diag(struct panvk_gpu_queue *queue,
                 "polygon list (first %d, last %d), %u with completed chunks, "
                 "%u with a polygon list but no completed chunks; before "
                 "release %u with completed chunks",
-                (void *)queue, r, round_count, round->counter, round->td_count,
+                (void *)queue, k, round_count, round->counter, round->td_count,
                 round->td_base, sum.tiled, sum.first_tiled, sum.last_tiled,
                 sum.entry_completed, sum.tiled_without_completed,
                 sum.release_completed);
 
-      if (r >= PANVK_TILER_OOM_DIAG_DETAIL_ROUNDS && r + 1 != round_count)
+      const int32_t t0 = sum.first_tiled >= 0 ? sum.first_tiled : 0;
+      mesa_logi("X-ISS-VK-CMD-GFX-T560 oomdiag round=%u t_entry=%" PRIu64
+                " t_ir_issue=%" PRIu64 " t_ir_done=%" PRIu64
+                " t_release=%" PRIu64 " td0 pl=0x%" PRIx64 " top=0x%" PRIx64
+                " bottom=0x%" PRIx64,
+                round->seq, round->t_entry, round->t_ir_issue, round->t_ir_done,
+                round->t_release, round->entry[t0].polygon_list,
+                round->entry[t0].completed_top,
+                round->entry[t0].completed_bottom);
+
+      if (k >= PANVK_TILER_OOM_DIAG_DETAIL_ROUNDS && k + 1 != round_count)
          continue;
 
       for (uint32_t i = 0;
@@ -422,13 +444,28 @@ log_subqueue_tiler_oom_diag(struct panvk_gpu_queue *queue,
          mesa_logi("panvk: tiler OOM diag: queue %p round %u td %u: entry "
                    "polygon_list 0x%" PRIx64 " top 0x%" PRIx64 " bottom 0x%"
                    PRIx64 "; release top 0x%" PRIx64 " bottom 0x%" PRIx64,
-                   (void *)queue, r, i, round->entry[i].polygon_list,
+                   (void *)queue, k, i, round->entry[i].polygon_list,
                    round->entry[i].completed_top,
                    round->entry[i].completed_bottom,
                    round->release[i].completed_top,
                    round->release[i].completed_bottom);
       }
    }
+
+   for (uint32_t k = 0; k < last_count; k++) {
+      const struct panvk_tiler_oom_diag_last *l = &last[last_order[k]];
+
+      mesa_logi("X-ISS-VK-CMD-GFX-T560 oomdiag last round=%u t_last_issue=%"
+                PRIu64 " t_last_done=%" PRIu64,
+                l->seq, l->t_last_issue, l->t_last_done);
+   }
+
+   uint32_t timed = 0;
+   const double min_us =
+      panvk_tiler_oom_diag_min_ir_wait_us(rounds, freq, &timed);
+   mesa_logi("X-ISS-VK-CMD-GFX-T560 oomdiag min_ir_wait_us=%.3f rounds=%u "
+             "freq=%" PRIu64,
+             min_us, timed, freq);
 }
 
 static void
@@ -629,28 +666,6 @@ queue_diag_req_resource(const struct panvk_physical_device *phys_dev,
              get_req_resource_stream_addr(phys_dev, subq, subqueue));
 }
 
-#ifdef PAN_WDDM
-/* rk3588gpu-win：提交前在 GPU 侧等分页点。vm_bind（MAP/MakeResident）不再 CPU
- * 等分页 fence（lib/kmod 只记最大点），本批流引用的 BO 映射在 SubmitCommand
- * 之前等生效——WDK d3dukmdt.h：分页 fence 是"提交使用这些资源的命令
- * 之前"要同步的点。查询回 false（没有点/已完成/TDR 饱和）时零内核调用。
- * 0 = 不用等或等已排上；负值 = WaitFromGpu 失败（-ENODEV 等） */
-static int
-panvk_gpu_queue_wait_paging(const struct panvk_device *dev,
-                            uint32_t group_handle)
-{
-   struct pan_wddm_fence paging_fence;
-   uint64_t paging_point = 0;
-
-   if (!pan_wddm_kmod_vm_paging_point(dev->kmod.vm, &paging_fence,
-                                      &paging_point))
-      return 0;
-
-   return pan_wddm_fence_wait_from_gpu(dev->kmod.dev, group_handle, 1,
-                                       &paging_fence, &paging_point);
-}
-#endif
-
 static VkResult
 init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
 {
@@ -784,12 +799,13 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
       if (subq->tiler_oom_diag) {
          const uint64_t diag = subq->tiler_oom_diag->addr.dev;
 
-         cs_ctx->tiler_oom_ctx.diag_rounds_left = PANVK_TILER_OOM_DIAG_ROUNDS;
+         /* 剩余格数 0：第一轮按回绕处理，从环的第 0 格（diag_base）写起。 */
+         cs_ctx->tiler_oom_ctx.diag_slots_left = 0;
+         cs_ctx->tiler_oom_ctx.diag_seq = 1;
          cs_ctx->tiler_oom_ctx.diag_next = diag;
          cs_ctx->tiler_oom_ctx.diag_release =
-            diag + PANVK_TILER_OOM_DIAG_TRASH_OFFSET;
-         cs_ctx->tiler_oom_ctx.diag_trash =
-            diag + PANVK_TILER_OOM_DIAG_TRASH_OFFSET;
+            diag + offsetof(struct panvk_tiler_oom_diag_round, release);
+         cs_ctx->tiler_oom_ctx.diag_base = diag;
       }
    }
 
@@ -854,16 +870,7 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
    uint64_t init_stream_addr = cs_root_chunk_gpu_addr(&b);
    uint32_t init_stream_size = cs_root_chunk_size(&b);
 
-#ifdef PAN_WDDM
-   /* rk3588gpu-win：init CS = 一条流
-    * group_submit → gpu_signal 内部时间线新点 → CPU vk_sync_wait 等该点
-    * */
-   struct pan_wddm_queue_stream init_stream = {
-      .stream_addr = init_stream_addr,
-      .queue_index = subqueue,
-      .stream_size = init_stream_size,
-   };
-#else
+#ifndef PAN_WDDM
    struct drm_panthor_sync_op syncop = {
       .flags =
          DRM_PANTHOR_SYNC_OP_HANDLE_TYPE_SYNCOBJ | DRM_PANTHOR_SYNC_OP_SIGNAL,
@@ -888,37 +895,11 @@ init_subqueue(struct panvk_gpu_queue *queue, enum panvk_subqueue_id subqueue)
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
 #ifdef PAN_WDDM
-   /* TDR 窗口里（-ENODEV = DEVICE_REMOVED、fence 饱和
-    * UINT64_MAX → DEVICE_LOST）原样上抛 VK_ERROR_DEVICE_LOST
-    *（vkCreateDevice 允许回它），应用才知道该重建设备；内存不足同样原样
-    * 上抛；其它失败仍 INITIALIZATION_FAILED（开发板专项：
-    * 之前一律改写成 INITIALIZATION_FAILED，vkcompute -r 不走重建）。三处的
-    * 错误码都由 panvk_device_init.h 的两张表给出，不各自改写。 */
-   /* rk3588gpu-win：init CS 的流刚经 vm_bind 映射（分页可能未完成），先在
-    * GPU 侧等分页点再提交（建队列路径，一次性，不在提交/Flush 热路径上） */
-   int ret = panvk_gpu_queue_wait_paging(dev, queue->group_handle);
-   if (!ret)
-      ret = pan_wddm_kmod_group_submit(dev->kmod.dev, queue->group_handle, 1,
-                                       &init_stream);
-   /* 以下三处失败时，内核设备已移除而返回值不是 -ENODEV / VK_ERROR_DEVICE_LOST
-    * 的情况由 panvk_kmod_errorf 查出，同样报设备丢失。 */
-   if (ret)
-      return panvk_kmod_errorf(
-         dev, panvk_kmod_ret_to_result(ret),
-         "Failed to initialized subqueue (group_submit: %d)", ret);
-
-   VkResult sres =
-      vk_wddm_sync_gpu_signal(queue->group_handle, queue->internal_sync,
-                              ++queue->internal_point);
-   if (sres != VK_SUCCESS)
-      return panvk_kmod_errorf(dev, panvk_create_step_result(sres),
-                               "Failed to signal the init CS fence (%d)", sres);
-
-   sres = vk_sync_wait(&dev->vk, queue->internal_sync, queue->internal_point,
-                       VK_SYNC_WAIT_COMPLETE, OS_TIMEOUT_INFINITE);
-   if (sres != VK_SUCCESS)
-      return panvk_kmod_errorf(dev, panvk_create_step_result(sres),
-                               "Failed to wait for the init CS fence (%d)", sres);
+   /* rk3588gpu-win：提交 init CS 并等内部时间线完成（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   VkResult submit_result = wddm_init_subqueue_submit(
+      dev, queue, subqueue, init_stream_addr, init_stream_size);
+   if (submit_result != VK_SUCCESS)
+      return submit_result;
 #else
    int ret = pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_SUBMIT,
                             &gsubmit);
@@ -983,13 +964,7 @@ init_queue(struct panvk_gpu_queue *queue)
    bool plist_snap = false;
    bool start_delay = false;
 #ifdef PAN_WDDM
-   const uint32_t coh_diag = pan_wddm_kmod_coherency_diag(dev->kmod.dev);
-
-   plist_snap = (coh_diag & PAN_WDDM_COHERENCY_DIAG_FRAG_PLIST_SNAP) != 0;
-   /* 快照的对照空转（frag_start_delay）用同一块内存与同样的大小；与快照同开时
-    * 只做快照 */
-   start_delay = !plist_snap &&
-                 (coh_diag & PAN_WDDM_COHERENCY_DIAG_FRAG_START_DELAY) != 0;
+   wddm_frag_diag_flags(dev, &plist_snap, &start_delay);
 #endif
 
    const size_t syncobjs_size =
@@ -1059,14 +1034,10 @@ err_cleanup_queue:
    return result;
 }
 
-/* rk3588gpu-win：组优先级类型按平台分——Win 收 PAN_KMOD_GROUP_ALLOW_PRIORITY_*
- * 单值位（pan_kmod.h；pan_wddm_kmod.h：LOW/MEDIUM →
- * RKG_CTX_PRIO_* 同值，HIGH/RT 原值透传、KMD 回 ACCESS_DENIED → 降级重试） */
-#ifdef PAN_WDDM
-typedef enum pan_kmod_group_allow_priority_flags panvk_group_priority;
-#else
+/* rk3588gpu-win：组优先级类型与 get/create/destroy_group 的 WDDM 版在
+ * panvk_gpu_queue_wddm.h 与 panvk_vX_gpu_queue_wddm.c；这里保留 DRM 版。 */
+#ifndef PAN_WDDM
 typedef enum drm_panthor_group_priority panvk_group_priority;
-#endif
 
 static panvk_group_priority
 get_group_priority(const VkDeviceQueueCreateInfo *create_info)
@@ -1080,92 +1051,18 @@ get_group_priority(const VkDeviceQueueCreateInfo *create_info)
 
    switch (priority) {
    case VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR:
-#ifdef PAN_WDDM
-      return PAN_KMOD_GROUP_ALLOW_PRIORITY_LOW;
-#else
       return PANTHOR_GROUP_PRIORITY_LOW;
-#endif
    case VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR:
-#ifdef PAN_WDDM
-      return PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
-#else
       return PANTHOR_GROUP_PRIORITY_MEDIUM;
-#endif
    case VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR:
-#ifdef PAN_WDDM
-      return PAN_KMOD_GROUP_ALLOW_PRIORITY_HIGH;
-#else
       return PANTHOR_GROUP_PRIORITY_HIGH;
-#endif
    case VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR:
-#ifdef PAN_WDDM
-      return PAN_KMOD_GROUP_ALLOW_PRIORITY_REALTIME;
-#else
       return PANTHOR_GROUP_PRIORITY_REALTIME;
-#endif
    default:
       UNREACHABLE("Invalid global priority");
    }
 }
 
-#ifdef PAN_WDDM
-static VkResult
-create_group(struct panvk_gpu_queue *queue, panvk_group_priority group_priority)
-{
-   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
-   const struct panvk_physical_device *phys_dev =
-      to_panvk_physical_device(queue->vk.base.device->physical);
-
-   STATIC_ASSERT(PANVK_SUBQUEUE_COUNT <= PAN_WDDM_MAX_GROUP_QUEUES);
-
-   /* params = Linux 分支填 drm_panthor_group_create 的那组值
-    * */
-   struct pan_wddm_group_params params = {
-      .group_priority = group_priority,
-      .queue_count = PANVK_SUBQUEUE_COUNT,
-      .compute_mask = phys_dev->compute_core_mask,
-      .fragment_mask = phys_dev->fragment_core_mask,
-      .tiler_mask = 1,
-      .max_compute_cores = util_bitcount64(phys_dev->compute_core_mask),
-      .max_fragment_cores = util_bitcount64(phys_dev->fragment_core_mask),
-      .max_tiler_cores = 1,
-   };
-   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      params.queues[i].priority = 1;
-      params.queues[i].ringbuf_size = 64 * 1024;
-   }
-
-   int ret = pan_wddm_kmod_group_create(dev->kmod.dev, &params,
-                                        &queue->group_handle);
-   if (ret == -EACCES &&
-       group_priority != PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM) {
-      /* HIGH/RT 被 KMD 拒（wddm.h）→ 降 MEDIUM 重试一次
-       *（-EACCES 归 4b 降级，kmod 层不代劳） */
-      mesa_logw("panvk: group priority 0x%x denied by KMD, retrying MEDIUM",
-                group_priority);
-      params.group_priority = PAN_KMOD_GROUP_ALLOW_PRIORITY_MEDIUM;
-      ret = pan_wddm_kmod_group_create(dev->kmod.dev, &params,
-                                       &queue->group_handle);
-   }
-
-   /* -ENODEV = DEVICE_REMOVED。返回别的值而内核设备
-    * 已移除时，由 panvk_kmod_errorf 查出，同样报设备丢失。-ENOMEM 是内核驱动
-    * 分不出组的命令环或同步对象，报设备内存不足。 */
-   if (ret == -ENODEV)
-      return panvk_kmod_errorf(
-         dev, VK_ERROR_DEVICE_LOST,
-         "Device removed when creating a scheduling group");
-   if (ret)
-      return panvk_kmod_errorf(
-         dev, panvk_kmod_ret_to_result(ret),
-         "Failed to create a scheduling group (priority 0x%x, %u queues, "
-         "ring %u bytes each, kmod ret %d)",
-         (unsigned)params.group_priority, (unsigned)params.queue_count,
-         (unsigned)params.queues[0].ringbuf_size, ret);
-
-   return VK_SUCCESS;
-}
-#else
 static VkResult
 create_group(struct panvk_gpu_queue *queue, panvk_group_priority group_priority)
 {
@@ -1211,18 +1108,12 @@ create_group(struct panvk_gpu_queue *queue, panvk_group_priority group_priority)
    queue->group_handle = gc.group_handle;
    return VK_SUCCESS;
 }
-#endif
 
 static void
 destroy_group(struct panvk_gpu_queue *queue)
 {
    const struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
-#ifdef PAN_WDDM
-   /* rk3588gpu-win：= D3DKMTDestroyContext（pan_wddm_kmod.h；
-    * 失败只 mesa_loge，无回滚可做） */
-   pan_wddm_kmod_group_destroy(dev->kmod.dev, queue->group_handle);
-#else
    struct drm_panthor_group_destroy gd = {
       .group_handle = queue->group_handle,
    };
@@ -1230,29 +1121,6 @@ destroy_group(struct panvk_gpu_queue *queue)
    ASSERTED int ret =
       pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANTHOR_GROUP_DESTROY, &gd);
    assert(!ret);
-#endif
-}
-
-#ifdef PAN_WDDM
-/* 建 tiler 堆失败的次数。发布构建里 panvk_errorf 的文字只交给应用登记的调试
- * 回调，不进标准错误，所以原因另写一行：进程里第一次写全，之后只计数。 */
-static uint32_t tiler_heap_fail_count;
-
-static void
-log_tiler_heap_failure(const struct pan_wddm_tiler_heap_params *thp, int ret,
-                       VkResult result)
-{
-   const uint32_t n = p_atomic_inc_return(&tiler_heap_fail_count);
-
-   if (n == 1)
-      mesa_loge("panvk: tiler heap not created (chunk size %u, initial chunks "
-                "%u, max chunks %u, kmod ret %d); vkCreateDevice returns "
-                "VkResult %d; later occurrences of this reason are only "
-                "counted",
-                (unsigned)thp->chunk_size, (unsigned)thp->initial_chunks,
-                (unsigned)thp->max_chunks, ret, (int)result);
-   else if (n % 64 == 0)
-      mesa_loge("panvk: tiler heap creation failed %u times", n);
 }
 #endif
 
@@ -1283,35 +1151,12 @@ init_tiler(struct panvk_gpu_queue *queue)
    tiler_heap->chunk_size = phys_dev->csf.tiler.chunk_size;
 
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：Escape 0xC0B（vm_id 无对应由
-    * kmod 层填 0）；出参三值 = handle / heap ctx VA / 首 chunk VA */
-   struct pan_wddm_tiler_heap_params thp = {
-      .chunk_size = tiler_heap->chunk_size,
-      .initial_chunks = phys_dev->csf.tiler.initial_chunks,
-      .max_chunks = phys_dev->csf.tiler.max_chunks,
-      .target_in_flight = 65535,
-   };
-   struct pan_wddm_tiler_heap_info thi = {0};
-
-   int ret = pan_wddm_kmod_tiler_heap_create(dev->kmod.dev, &thp, &thi);
-   if (ret) {
-      /* 内核设备已移除时报设备丢失，应用才知道应当销毁重建：返回 -ENODEV 的
-       * 直接按丢失报，返回别的值的由 panvk_kmod_errorf 查出。-ENOMEM 是内核
-       * 驱动分不出初始块（本进程的内核对象地址预留区或内存用尽），报设备
-       * 内存不足。 */
-      result = panvk_kmod_errorf(
-         dev, panvk_kmod_ret_to_result(ret),
-         "Failed to create a tiler heap context (chunk size %u, initial "
-         "chunks %u, max chunks %u, kmod ret %d)",
-         (unsigned)thp.chunk_size, (unsigned)thp.initial_chunks,
-         (unsigned)thp.max_chunks, ret);
-      log_tiler_heap_failure(&thp, ret, result);
+   /* rk3588gpu-win：创建 tiler heap 上下文（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   uint64_t first_chunk_gpu_va;
+   result = wddm_tiler_heap_create(dev, phys_dev, tiler_heap,
+                                   &first_chunk_gpu_va);
+   if (result != VK_SUCCESS)
       goto err_free_desc;
-   }
-
-   tiler_heap->context.handle = thi.handle;
-   tiler_heap->context.dev_addr = thi.tiler_heap_ctx_gpu_va;
-   const uint64_t first_chunk_gpu_va = thi.first_heap_chunk_gpu_va;
 #else
    struct drm_panthor_tiler_heap_create thc = {
       .vm_id = pan_kmod_vm_handle(dev->kmod.vm),
@@ -1355,15 +1200,8 @@ cleanup_tiler(struct panvk_gpu_queue *queue)
    struct panvk_tiler_heap *tiler_heap = &queue->tiler_heap;
 
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：Escape 0xC0C，destroy 传回 create 出参的 handle。
-    * 失败不 assert——TDR 后同进程 hDevice 全判 REMOVED，
-    * Escape 必回 0xC00002B6，heap 随 VM/设备一起没了；开发板
-    * 撞上 vkCreateDevice 时这里 assert
-    * 把进程 abort 了。kmod 层已 mesa_loge，这里只补一条 debug */
-   int ret = pan_wddm_kmod_tiler_heap_destroy(dev->kmod.dev,
-                                              tiler_heap->context.handle);
-   if (ret)
-      mesa_logd("panvk: tiler heap destroy failed (%d), ignored", ret);
+   /* rk3588gpu-win：销毁 tiler heap 上下文（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   wddm_tiler_heap_destroy(dev, tiler_heap);
 #else
    struct drm_panthor_tiler_heap_destroy thd = {
       .handle = tiler_heap->context.handle,
@@ -1983,14 +1821,9 @@ panvk_queue_submit_init_waits(struct panvk_queue_submit *submit,
 {
    MESA_TRACE_FUNC();
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：sync-only qsubmit 不建；
-    * waits 拆成两数组，提交前一次 vk_wddm_sync_gpu_wait 带全部对象
-    * */
-   for (uint32_t i = 0; i < vk_submit->wait_count; i++) {
-      submit->wait_syncs[i] = vk_submit->waits[i].sync;
-      submit->wait_values[i] = vk_submit->waits[i].wait_value;
-   }
-   submit->wait_count = vk_submit->wait_count;
+   /* rk3588gpu-win：把等待列表拆成并行数组（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   wddm_init_waits(vk_submit, submit->wait_syncs, submit->wait_values,
+                   &submit->wait_count);
 #else
    if (!submit->wait_queue_mask)
       return;
@@ -2579,18 +2412,11 @@ panvk_queue_submit_ioctl(struct panvk_queue_submit *submit)
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：顺序纪律 = waits（GPU 等）→ SubmitCommand → signals
-    *（先于信号的 WaitFromGpu 被接受，VidSch 扣住
-    * 该上下文后续提交）。等待一次调用带全部对象（d3dkmthk.h） */
-   if (submit->wait_count) {
-      VkResult wres = vk_wddm_sync_gpu_wait(queue->group_handle,
-                                            submit->wait_count,
-                                            (struct vk_sync *const *)
-                                               submit->wait_syncs,
-                                            submit->wait_values);
-      if (wres != VK_SUCCESS)
-         return vk_queue_set_lost(&queue->vk, "WaitFromGpu failed: %d", wres);
-   }
+   /* rk3588gpu-win：在 GPU 侧等外部等待对象（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   VkResult wres = wddm_submit_waits(queue, submit->wait_count,
+                                     submit->wait_syncs, submit->wait_values);
+   if (wres != VK_SUCCESS)
+      return wres;
 
    /* rk3588gpu-win：分页点并进 GPU 等（vm_bind 不再 CPU 等，本批流引用的
     * BO 映射在提交前等生效；没有点/已完成时零内核调用） */
@@ -2599,55 +2425,9 @@ panvk_queue_submit_ioctl(struct panvk_queue_submit *submit)
       return vk_queue_set_lost(&queue->vk,
                                "WaitFromGpu(paging) failed: %d", ret);
 
-   /* 一次 SubmitCommand 至多 PAN_WDDM_MAX_GROUP_QUEUES(=8) 条流，
-    * > 8 按顺序分多次。
-    * rk3588gpu-win：有段时在段末也分包，一段一个包，让系统的进展与超时按段计 */
-   /* 这次提交一个包也没有（例如零条命令缓冲的提交）：标记没有提交包可挂，
-    * 丢弃并写一次原因。 */
-   if (submit->qsubmit_count == 0 && queue->submit_markers != NULL) {
-      if (p_atomic_inc_return(&queue->submit_markers_dropped) == 1)
-         mesa_loge("panvk: queue %p (hContext=0x%x): markers dropped: this "
-                   "submission has no packet (log type %u, "
-                   "RenderCBSequence %u, %u batch(es), %u history buffer(s)); "
-                   "later drops for this reason are only counted",
-                   (void *)queue, queue->group_handle,
-                   queue->submit_markers->log_type,
-                   queue->submit_markers->render_cb_sequence,
-                   queue->submit_markers->batch_count,
-                   queue->submit_markers->history_buffer_count);
-      queue->submit_markers = NULL;
-   }
-
-   for (uint32_t off = 0; off < submit->qsubmit_count;) {
-      const uint32_t n = panvk_submit_packet_streams(
-         submit->cut_after, submit->qsubmit_count, off,
-         PAN_WDDM_MAX_GROUP_QUEUES);
-      /* 标记数据只挂在这次提交的最后一个包上：系统在一个包完成的 DPC 里读这个
-       * 包所带历史缓冲的时间戳，挂在前面的包上时后面的包还没写（模块文档
-       * rk3588gpu-win/docs/d3d12/integration/etw-markers/）。最后一个包是 off + n 到达
-       * qsubmit_count 的那一个。用过即清空：同一次 QueueSubmit2 被拆成几次驱动
-       * 提交时，标记不会挂两次。 */
-      const bool last = off + n == submit->qsubmit_count;
-      const struct pan_wddm_submit_markers *markers =
-         last ? queue->submit_markers : NULL;
-
-      if (last)
-         queue->submit_markers = NULL;
-
-      ret = markers != NULL
-               ? pan_wddm_kmod_group_submit_markers(
-                    dev->kmod.dev, queue->group_handle, n,
-                    &submit->streams[off], markers)
-               : pan_wddm_kmod_group_submit(dev->kmod.dev,
-                                            queue->group_handle, n,
-                                            &submit->streams[off]);
-      if (ret)
-         return vk_queue_set_lost(&queue->vk, "GROUP_SUBMIT failed: %d", ret);
-
-      off += n;
-   }
-
-   return VK_SUCCESS;
+   /* rk3588gpu-win：分包提交命令流并挂标记（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   return wddm_submit_streams(dev, queue, submit->qsubmit_count,
+                              submit->cut_after, submit->streams);
 #else
    struct drm_panthor_group_submit gsubmit = {
       .group_handle = queue->group_handle,
@@ -2674,62 +2454,9 @@ panvk_queue_submit_process_signals(struct panvk_queue_submit *submit,
       return;
 
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：信号直挂用户对象（drmSyncobjTransfer/Reset 块整删）。顺序纪律：
-    * 全在 SubmitCommand 之后，VidSch 保证排在本次各流之后执行
-    */
-   if (submit->force_sync) {
-      /* 原 :1183-1187 的 TimelineWait = gpu_signal 内部时间线新点 + CPU 等 */
-      VkResult res = vk_wddm_sync_gpu_signal(queue->group_handle,
-                                             queue->internal_sync,
-                                             ++queue->internal_point);
-      if (res != VK_SUCCESS) {
-         vk_queue_set_lost(&queue->vk, "force_sync signal failed: %d", res);
-         return;
-      }
-      res = vk_sync_wait(&dev->vk, queue->internal_sync,
-                         queue->internal_point, VK_SYNC_WAIT_COMPLETE,
-                         OS_TIMEOUT_INFINITE);
-      /* TDR 后 fence 饱和 → DEVICE_LOST，不 assert */
-      if (res != VK_SUCCESS) {
-         vk_queue_set_lost(&queue->vk, "force_sync wait failed: %d", res);
-         return;
-      }
-   }
-
-   /* 同一次提交里要发的信号合并成一个信号包（一次 syscall；换算与"已发信号"
-    * 跳过见 vk_wddm_sync_gpu_signal_many，最终落到
-    * pan_wddm_fence_signal_many_from_gpu）。失败时仍照原来的口径按队列丢失上报。 */
-   if (vk_submit->signal_count > 0) {
-      STACK_ARRAY(struct vk_sync *, syncs, vk_submit->signal_count);
-      STACK_ARRAY(uint64_t, values, vk_submit->signal_count);
-
-      for (uint32_t i = 0; i < vk_submit->signal_count; i++) {
-         syncs[i] = vk_submit->signals[i].sync;
-         values[i] = vk_submit->signals[i].signal_value;
-      }
-
-      VkResult res = vk_wddm_sync_gpu_signal_many(
-         queue->group_handle, vk_submit->signal_count, syncs, values);
-
-      STACK_ARRAY_FINISH(syncs);
-      STACK_ARRAY_FINISH(values);
-
-      if (res != VK_SUCCESS)
-         vk_queue_set_lost(&queue->vk, "SignalFromGpu failed: %d", res);
-   }
-
-   if (submit->utrace.queue_mask) {
-      /* 点值同原 :1202-1206（utrace.next_value 递增；flush data 的 CPU 等走
-       * 通用 vk_sync_wait，panvk_utrace.c 不需要改） */
-      VkResult res = vk_wddm_sync_gpu_signal(queue->group_handle,
-                                             queue->utrace.sync,
-                                             queue->utrace.next_value++);
-      if (res != VK_SUCCESS)
-         vk_queue_set_lost(&queue->vk, "SignalFromGpu(utrace) failed: %d", res);
-
-      /* process flushed events after the syncobj is set up */
-      u_trace_context_process(&dev->utrace.utctx, false);
-   }
+   /* rk3588gpu-win：在 GPU 侧发信号（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   wddm_process_signals(dev, queue, vk_submit, submit->force_sync,
+                        submit->utrace.queue_mask);
 #else
    int ret;
 
@@ -2849,30 +2576,6 @@ panvk_queue_submit_process_debug(const struct panvk_queue_submit *submit,
       panvk_per_arch(gpu_queue_check_status)(&queue->vk);
 }
 
-#ifdef PAN_WDDM
-/* D3D12 一侧在 QueueSubmit2 之前记下这次提交的标记数据，之后清空。本函数只写
- * 队列对象的字段，不加锁：同一条队列的提交由 D3D12 前端串行化。 */
-void
-panvk_per_arch(gpu_queue_set_submit_markers)(
-   struct vk_queue *vk_queue, const struct pan_wddm_submit_markers *markers)
-{
-   struct panvk_gpu_queue *queue =
-      container_of(vk_queue, struct panvk_gpu_queue, vk);
-
-   queue->submit_markers = markers;
-}
-
-uint32_t
-panvk_per_arch(gpu_queue_submit_markers_dropped_for_test)(
-   struct vk_queue *vk_queue)
-{
-   struct panvk_gpu_queue *queue =
-      container_of(vk_queue, struct panvk_gpu_queue, vk);
-
-   return p_atomic_read(&queue->submit_markers_dropped);
-}
-#endif
-
 VkResult
 panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_submit *vk_submit)
 {
@@ -2939,18 +2642,10 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
 
    if (panvk_priv_mem_check_alloc(submit.prelude_mem)) {
 #ifdef PAN_WDDM
-      VkResult sres = vk_wddm_sync_gpu_signal(
-         submit.queue->group_handle, submit.queue->prelude.sync,
-         submit.prelude_fence_point);
-      if (sres != VK_SUCCESS) {
-         /* 信号未发出：这个点永远不会被 signal，不能挂进可等待的退休项。
-          * 队列已按丢失标记，直接回退本次点并让 cleanup 释放 prelude 内存。 */
-         result = vk_queue_set_lost(
-            &submit.queue->vk, "prelude fence signal failed: %d", sres);
-         if (submit.queue->prelude.point == submit.prelude_fence_point)
-            submit.queue->prelude.point--;
+      /* rk3588gpu-win：信号 prelude 完成点（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+      result = wddm_signal_prelude(submit.queue, submit.prelude_fence_point);
+      if (result != VK_SUCCESS)
          goto out;
-      }
       submit.prelude_retire->mem = submit.prelude_mem;
       submit.prelude_retire->fence_point = submit.prelude_fence_point;
       submit.prelude_retire->subqueue_mask = submit.prelude_subqueue_mask;
@@ -3253,11 +2948,7 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
 
 #ifdef PAN_WDDM
-   const uint32_t unknown = p_atomic_read(&queue->group_state_unknown_count);
-   if (unknown > 1)
-      mesa_logw("panvk: queue %p (hContext=0x%x): group state query failed "
-                "with err=-ENOMEM %u times in total",
-                (void *)queue, queue->group_handle, unknown);
+   wddm_log_group_state_unknown(queue);
 #endif
 
    panvk_queue_prelude_prune(queue, true);
@@ -3319,33 +3010,8 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
    }
 
 #ifdef PAN_WDDM
-   /* rk3588gpu-win：Escape 0xC0A 按 hContext 定位（见 driver/escape.c）
-    * RKGPU_PANTHOR_GROUP_STATE_* 与 DRM_PANTHOR_GROUP_STATE_*
-    * 同值（rk3588gpu_uapi.h） */
-   uint32_t state = 0, fatal_queues = 0, nt = 0;
-   int ret = pan_wddm_kmod_group_get_state_nt(dev->kmod.dev,
-                                              queue->group_handle, &state,
-                                              &fatal_queues, &nt);
-
-   /* 三种结果的取舍见 panvk_group_state.h。运行时要求返回 VK_ERROR_DEVICE_LOST
-    * 之前已标记丢失，所以判丢的分支一律经 vk_queue_set_lost 返回。 */
-   switch (panvk_group_state_judge(ret, state)) {
-   case PANVK_GROUP_STATE_OK:
-      return VK_SUCCESS;
-
-   case PANVK_GROUP_STATE_UNKNOWN:
-      panvk_group_state_note_unknown(&queue->group_state_unknown_count, queue,
-                                     queue->group_handle, ret, nt);
-      return VK_SUCCESS;
-
-   case PANVK_GROUP_STATE_LOST:
-   default:
-      return vk_queue_set_lost(&queue->vk,
-                               "group state: hContext=0x%x, err=%d, nt=0x%08x, "
-                               "state=0x%x, fatal_queues=0x%x",
-                               queue->group_handle, ret, nt, state,
-                               fatal_queues);
-   }
+   /* rk3588gpu-win：查询并判定调度组状态（钩子见 panvk_vX_gpu_queue_wddm.c）。 */
+   return wddm_check_group_state(dev, queue);
 #else
    struct drm_panthor_group_get_state state = {
       .group_handle = queue->group_handle,
@@ -3364,67 +3030,5 @@ panvk_per_arch(gpu_queue_check_status)(struct vk_queue *vk_queue)
 #endif
 }
 
-/*
- * VK_KHR_win32_keyed_mutex 的入口。只在 Windows 档定义：其余档没有 D3DKMT 的
- * 键控互斥原语，vk_common_QueueSubmit2 照旧接管入口。
- *
- * 队列上的提交可能来自 GPU 队列（有 WDDM 组号，keyed mutex 的 GPU 等与信号
- * 排在它的上下文上）或绑定队列（没有组号，带 keyed mutex 结构的提交拒绝）。
- * 用 driver_submit 区分两者，不按对象类型判：两个队列都是 VkQueue。
- */
-#ifdef _WIN32
-/* 键控互斥的提交上下文：GPU 队列交组号与内部时间线（跨队列释放时，释放队列
- * 等取得队列在取得那次提交之后信号的点）；绑定队列三项都是空 */
-static struct panvk_keyed_mutex_ctx
-panvk_per_arch(keyed_mutex_ctx)(struct vk_queue *queue)
-{
-   struct panvk_device *device = to_panvk_device(queue->base.device);
-   struct panvk_keyed_mutex_ctx ctx = {
-      .kmod_dev = device->kmod.dev,
-      .queue = queue,
-   };
-
-   if (queue->driver_submit == panvk_per_arch(gpu_queue_submit)) {
-      struct panvk_gpu_queue *gpu_queue =
-         panvk_gpu_queue_from_handle((VkQueue)queue);
-
-      ctx.hcontext = gpu_queue->group_handle;
-      ctx.queue_sync = gpu_queue->internal_sync;
-      ctx.queue_point = &gpu_queue->internal_point;
-   }
-   return ctx;
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_per_arch(QueueSubmit2)(VkQueue _queue, uint32_t submitCount,
-                             const VkSubmitInfo2 *pSubmits, VkFence _fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   const struct panvk_keyed_mutex_ctx ctx =
-      panvk_per_arch(keyed_mutex_ctx)(queue);
-
-   return panvk_keyed_mutex_submit2(&ctx, submitCount, pSubmits, _fence,
-                                    &panvk_keyed_mutex_kmod_ops);
-}
-
-/*
- * v1 入口。VK_KHR_win32_keyed_mutex 的结构可以挂在 VkSubmitInfo 与
- * VkSubmitInfo2 上；上游 vk_common_QueueSubmit 转 VkSubmitInfo2 时只复制
- * VkPerformanceQuerySubmitInfoKHR，不复制键控互斥结构，因此 v1 提交的键控
- * 互斥到不了 QueueSubmit2，必须在入口这一层转一次。
- *
- * 转换（字段口径照 vk_common_QueueSubmit）与键控互斥结构的复制在
- * panvk_keyed_mutex_submit_v1 里，本函数只取队列的提交上下文。
- */
-VKAPI_ATTR VkResult VKAPI_CALL
-panvk_per_arch(QueueSubmit)(VkQueue _queue, uint32_t submitCount,
-                            const VkSubmitInfo *pSubmits, VkFence _fence)
-{
-   VK_FROM_HANDLE(vk_queue, queue, _queue);
-   const struct panvk_keyed_mutex_ctx ctx =
-      panvk_per_arch(keyed_mutex_ctx)(queue);
-
-   return panvk_keyed_mutex_submit_v1(&ctx, submitCount, pSubmits, _fence,
-                                      &panvk_keyed_mutex_kmod_ops);
-}
-#endif /* _WIN32 */
+/* rk3588gpu-win：VK_KHR_win32_keyed_mutex 的两个队列入口已搬到
+ * csf/panvk_vX_gpu_queue_win32.c（只在 Windows 档编入）。 */

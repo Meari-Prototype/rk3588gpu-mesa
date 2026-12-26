@@ -205,6 +205,11 @@ panvk_d3d12_internal_cmd_pool_reset(struct panvk_device *device, void *pool)
       return VK_ERROR_INITIALIZATION_FAILED;
    }
 
+   /* 复用检查（ISS-VK-CMD-GFX-T560 的一次性探针，只计数、不改行为）：复位之前比较
+    * 池里每个提交过的命令缓冲最后一次提交是否已在 GPU 上执行完，见
+    * panvk_d3d12_queue.c 的"复用检查"一节。 */
+   panvk_d3d12_internal_queue_reuse_check(device, cmd_pool->pool);
+
    /* flags 0：池里的命令缓冲与资源一并退回初始状态，CS 流块由 PanVK 池的
     * cs_bo_pool 复用。 */
    result = device->vk.dispatch_table.ResetCommandPool(
@@ -229,6 +234,8 @@ panvk_d3d12_internal_cmd_pool_destroy(struct panvk_device *device, void *pool)
    /* 设备取池里记下的那一个：拆池不依赖调用方再交一次设备。销毁池连带收回
     * 池里的全部命令缓冲。 */
    device = cmd_pool->device;
+   /* 复用检查的记录随池删掉，不比较（句柄之后可能被新池复用）。 */
+   panvk_d3d12_internal_queue_reuse_forget(cmd_pool->pool);
    device->vk.dispatch_table.DestroyCommandPool(
       panvk_device_to_handle(device), cmd_pool->pool, NULL);
    vk_free(&device->vk.alloc, cmd_pool);

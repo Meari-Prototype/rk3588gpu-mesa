@@ -25,6 +25,7 @@
 #include <windows.h>
 
 #include "d3d12_log.h"
+#include "kmod/pan_wddm_keylog.h"
 #include "util/u_win32_crt.h"
 
 BOOL WINAPI
@@ -34,8 +35,10 @@ DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 
    if (reason == DLL_PROCESS_ATTACH)
       util_win32_crt_report_to_stderr();
-   else if (reason == DLL_PROCESS_DETACH && reserved == NULL)
+   else if (reason == DLL_PROCESS_DETACH && reserved == NULL) {
       d3d12_log_detach();
+      pan_wddm_keylog_detach();
+   }
 
    return TRUE;
 }

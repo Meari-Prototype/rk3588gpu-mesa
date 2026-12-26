@@ -51,9 +51,20 @@
  * "Portable" 命名，UINT64 字段按 8 字节对齐），本文件按字节偏移写，不依赖编译器
  * 结构布局。
  *
- * 格式只对版本表（pan_wddm_rt_priv_runtime_known）里的运行时核实过：版本不在表
- * 内时导出不写运行时私有数据，按全局句柄导入时不按它打开键控互斥，各写一行原因
- * （取版本见 pan_wddm_rt_version.h）。
+ * 格式只对版本表（pan_wddm_rt_priv_runtime_row）里的运行时核实过。系统运行时的
+ * 版本按 pan_wddm_rt_priv_runtime_class 分三档（取版本见 pan_wddm_rt_version.h）：
+ *
+ *   - 核实（VERIFIED，精确匹配表内一行）：导出写运行时私有数据，按全局句柄导入时
+ *     按它打开键控互斥。
+ *   - 同族未核实修订号（SAME_FAMILY，主次版本与生成号同表内一行，只差修订号）：
+ *     按全局句柄导入时凭结构校验（pan_wddm_rt_priv_keyed_mutex 回 FOUND）打开键控
+ *     互斥，打开失败时降级为不带键控互斥导入；导出只在本进程按 NT 句柄导入过
+ *     D3D12 自建的共享对象、且它的运行时私有数据与 pan_wddm_rt_priv_pack 逐双字
+ *     比对一致（pan_wddm_rt_priv_compare，结论存在 pan_wddm_rt_version.h）时才写。
+ *   - 表外（UNKNOWN，其余版本与读不到版本）：导出不写，按全局句柄导入时不按它
+ *     打开键控互斥。
+ *
+ * 各种不写、不打开都写一行原因。
  *
  * 纯函数，只依赖标准头与 pan_wddm_shared_desc.h，C 与 C++ 都能包含。
  */
@@ -173,7 +184,7 @@ extern "C" {
 /* ---- 核实过的运行时版本 --------------------------------------------------- */
 
 /* 一个核实过的 D3D12Core.dll：VS_FIXEDFILEINFO 的 dwFileVersionMS 与
- * dwFileVersionLS 精确匹配 */
+ * dwFileVersionLS（高 16 位生成号、低 16 位修订号） */
 struct pan_wddm_rt_known_runtime {
    uint32_t ms;
    uint32_t ls;
@@ -186,31 +197,89 @@ struct pan_wddm_rt_known_runtime {
       (unsigned)((ls) >> 16), (unsigned)((ls) & 0xFFFFu)
 
 /*
- * 版本表。一行进表的条件：本文件写的读法与打包取自这一份运行时的反汇编，并且
- * 这一份运行时自建的共享堆、提交缓冲与提交纹理的运行时私有数据原文已经与
- * pan_wddm_rt_priv_pack 逐双字比对过（单测 pan_wddm_rt_priv 的比对一节）。
+ * 版本表（全文件只有这一张）。一行进表的条件：本文件写的读法与打包取自这一份
+ * 运行时的反汇编，并且样本库（单测专用的 pan_wddm_rt_priv_samples.h）里有这一份
+ * 运行时自建的缓冲类与纹理类共享对象的运行时私有数据原文，按
+ * pan_wddm_rt_priv_compare 逐双字比对一致。单测 pan_wddm_rt_priv 对每一行核这
+ * 一条：在表里加行而不贴样本，单测过不了。
  *
  *   - ARM64X 10.0.26100.9457：开发板 System32\D3D12Core.dll（ARM64 与 x64 进程
  *     装载同一份）。读法按它反汇编；开发板实测 ARM64 与 x64 进程里 D3D12 自建的
- *     12 类共享对象各 280 字节，比对结果见单测。
+ *     12 类共享对象各 280 字节，堆、提交缓冲与提交纹理三类的原文在样本库里。
  *
  * 不进表的：开发板 SysWOW64\D3D12Core.dll（x86，10.0.26100.9278，ms=0x000A0000
  * ls=0x65F4243E）与驱动包随 d3d12probe-agility.exe 发布的 Agility 运行时
- * （1.620.2.0，ms=0x0001026C ls=0x00020000）开发板没有取到它们自建对象的
- * 原文。回不为空表示认识。
+ * （1.620.2.0，ms=0x0001026C ls=0x00020000）样本库里还没有它们自建对象的原文
+ * （取样见 d3d12probe -share -rtpriv）。x86 那一份与表内一行同族（见
+ * pan_wddm_rt_priv_runtime_class），Agility 那一份不同族。
+ *
+ * 第 i 行，越界回 NULL。
  */
 static inline const struct pan_wddm_rt_known_runtime *
-pan_wddm_rt_priv_runtime_known(uint32_t ms, uint32_t ls)
+pan_wddm_rt_priv_runtime_row(size_t i)
 {
    static const struct pan_wddm_rt_known_runtime table[] = {
       { 0x000A0000u, 0x65F424F1u, "ARM64X 10.0.26100.9457" },
    };
 
-   for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-      if (table[i].ms == ms && table[i].ls == ls)
-         return &table[i];
+   return i < sizeof(table) / sizeof(table[0]) ? &table[i] : NULL;
+}
+
+/* 精确匹配版本表的一行。回不为空表示核实过（与 pan_wddm_rt_priv_runtime_class
+ * 回 VERIFIED 同义） */
+static inline const struct pan_wddm_rt_known_runtime *
+pan_wddm_rt_priv_runtime_known(uint32_t ms, uint32_t ls)
+{
+   const struct pan_wddm_rt_known_runtime *row;
+
+   for (size_t i = 0; (row = pan_wddm_rt_priv_runtime_row(i)) != NULL; i++) {
+      if (row->ms == ms && row->ls == ls)
+         return row;
    }
    return NULL;
+}
+
+/* 运行时版本的三档（用法见文件头） */
+enum pan_wddm_rt_runtime_class {
+   PAN_WDDM_RT_RUNTIME_UNKNOWN = 0,     /* 表外，或读不到版本 */
+   PAN_WDDM_RT_RUNTIME_SAME_FAMILY = 1, /* 同族，修订号没有核实 */
+   PAN_WDDM_RT_RUNTIME_VERIFIED = 2,    /* 精确匹配表内一行 */
+};
+
+/*
+ * 按版本表判三档：
+ *   - 精确匹配一行：VERIFIED，*ref 指那一行；
+ *   - 否则有一行 ms 相同、ls 的高 16 位（生成号）也相同，只差 ls 的低 16 位
+ *     （修订号）：SAME_FAMILY，*ref 指那一行（多行同族时取第一行）；
+ *   - 其余：UNKNOWN，*ref 为 NULL。
+ * ref 可以为空。同一生成号的累积更新只改修订号（开发板 x86 9278 与 ARM64X 9457、
+ * 电脑上的 9818 都是 10.0.26100.x），Agility 运行时（1.620.2.0）的主次版本不同。
+ * 读不到版本时调用方直接按 UNKNOWN 处理，不调本函数。
+ */
+static inline enum pan_wddm_rt_runtime_class
+pan_wddm_rt_priv_runtime_class(uint32_t ms, uint32_t ls,
+                               const struct pan_wddm_rt_known_runtime **ref)
+{
+   const struct pan_wddm_rt_known_runtime *row, *family = NULL;
+
+   if (ref != NULL)
+      *ref = NULL;
+   for (size_t i = 0; (row = pan_wddm_rt_priv_runtime_row(i)) != NULL; i++) {
+      if (row->ms != ms || (row->ls >> 16) != (ls >> 16))
+         continue;
+      if (row->ls == ls) {
+         if (ref != NULL)
+            *ref = row;
+         return PAN_WDDM_RT_RUNTIME_VERIFIED;
+      }
+      if (family == NULL)
+         family = row;
+   }
+   if (family == NULL)
+      return PAN_WDDM_RT_RUNTIME_UNKNOWN;
+   if (ref != NULL)
+      *ref = family;
+   return PAN_WDDM_RT_RUNTIME_SAME_FAMILY;
 }
 
 /* ---- 小工具 --------------------------------------------------------------- */
@@ -651,6 +720,266 @@ pan_wddm_rt_priv_open_shape_mismatch(const struct pan_wddm_shared_desc *desc,
                "runtime opened a heap without a resource"
              : "the description block is a heap with a buffer over it exported "
                "by Vulkan, the runtime opened a heap without the buffer";
+}
+
+/* ---- 与 D3D12 自建对象的原文比对 ------------------------------------------ */
+
+/*
+ * D3D12 自建的共享对象，运行时私有数据是运行时自己写的 280 字节；同一对象的资源级
+ * 私有数据里的描述块是本项目的 D3D12 用户态驱动写的（不带 VK_EXPORT）。拿描述块
+ * 经 pan_wddm_rt_priv_pack 打包，与运行时写的那份逐双字比，就知道本文件的打包在
+ * 这一份运行时上对不对。两处用它：单测按样本库（pan_wddm_rt_priv_samples.h）里的
+ * 开发板原文比；kmod 按 NT 句柄导入 D3D12 自建对象时在活数据上比，比对结论决定
+ * 同族未核实修订号的运行时能不能导出（见文件头）。
+ *
+ * 比对规则只写在这里：不比的双字（pan_wddm_rt_priv_cmp_skip）、可比对象的分类
+ * （pan_wddm_rt_priv_cmp_class）与各类有意不同的双字（pan_wddm_rt_priv_cmp_own）。
+ */
+
+/* 运行时私有数据的双字个数（70） */
+#define PAN_WDDM_RT_PRIV_DWORDS (PAN_WDDM_RT_PRIV_BYTES / 4u)
+
+/*
+ * 不比的双字（字节偏移，4 的倍数）。依据是运行时的读法（文件头注），不是"值
+ * 不同"：
+ *   - 旧式描述块里除长度、类型、0x1C、0x28、0x30 以外的 21 个双字：有堆块时运行时
+ *     只用后三项。类型 0 时它只拷前 0x38 字节，0x38 起不进 SKernelOwnedData；0x1C
+ *     为 0 时 0x20、0x24 不读。开发板原文里这些位置是进程地址与栈上残留（ARM64 的
+ *     heap 一份在 0x34 起是 UTF-16 串），两个进程不同。
+ *   - 结构里的 7 个对齐填充：堆块与资源块的 0x0C（子类型之后、UINT64 之前）；堆块
+ *     0x2C（D3D12_HEAP_PROPERTIES 之后、Alignment 之前）；堆块 0x3C（D3D12_HEAP_DESC
+ *     的尾部填充：自 0x10 起 44 字节，按 UINT64 对齐到 48，Flags 之后的 4 字节）；
+ *     资源块 0x14（Dimension 之后、Alignment 之前）；两块末尾内部标志之后的 4 字节
+ *     （堆块 0x44、资源块 0x64）。D3D12_HEAP_DESC 与 D3D12_RESOURCE_DESC1 按 UINT64
+ *     对齐 [SDK: um/d3d12.h]。运行时不清这些填充：开发板六份样本的堆块 0x3C 碰巧都
+ *     是 0，电脑 10.0.26100.9818 上同建法的堆与缓冲是 1（x64）与 0x00ffffff（x86），
+ *     同一进程里各适配器也不一样。
+ * 偏移相对整份数据；块内偏移加块起点（堆块 0x68、资源块 0xB0）。回 1 表示不比。
+ */
+static inline int
+pan_wddm_rt_priv_cmp_skip(uint32_t off)
+{
+   const uint32_t heap = PAN_WDDM_RT_CHUNK_LEGACY_BYTES;
+   const uint32_t res = heap + PAN_WDDM_RT_CHUNK_HEAP_BYTES;
+
+   if (off < PAN_WDDM_RT_CHUNK_LEGACY_BYTES)
+      return off != 0x00 && off != 0x04 && off != PAN_WDDM_RT_LEGACY_OFF_KEYED &&
+             off != PAN_WDDM_RT_LEGACY_OFF_FLAG_28 &&
+             off != PAN_WDDM_RT_LEGACY_OFF_FLAG_30;
+   return off == heap + 0x0C || /* 堆块：子类型之后的填充 */
+          off == heap + 0x2C || /* 堆块：Properties 之后的填充 */
+          off == heap + 0x3C || /* 堆块：D3D12_HEAP_DESC 的尾部填充 */
+          off == heap + 0x44 || /* 堆块：内部堆标志之后的填充 */
+          off == res + 0x0C ||  /* 资源块：子类型之后的填充 */
+          off == res + 0x14 ||  /* 资源块：Dimension 之后的填充 */
+          off == res + 0x64;    /* 资源块：内部资源标志之后的填充 */
+}
+
+/* 可比对象的分类：只认样本库覆盖的两类，其余一律 NONE，不下结论 */
+enum pan_wddm_rt_cmp_class {
+   PAN_WDDM_RT_CMP_NONE = 0,
+   PAN_WDDM_RT_CMP_BUFFER = 1,  /* 带资源、资源类型是缓冲（堆与提交缓冲） */
+   PAN_WDDM_RT_CMP_TEXTURE = 2, /* 带资源、二维、单采样、ROW_MAJOR、不带 RT/DS */
+};
+
+/* 有意不同的双字表里"适用的类"的位 */
+#define PAN_WDDM_RT_CMP_CLASS_BIT(cls) (1u << (unsigned)(cls))
+
+/*
+ * 描述块属于哪一类。纹理类的条件取自样本库里的 tex_plain64（64x64
+ * R8G8B8A8_UNORM，不带资源标志）：D3D12 用户态驱动给这类纹理记的 DDI 布局是
+ * ROW_MAJOR；带渲染目标、深度模板或多重采样的纹理布局与对齐另有规则，样本库没有
+ * 它们的原文。desc 为空回 NONE。
+ */
+static inline enum pan_wddm_rt_cmp_class
+pan_wddm_rt_priv_cmp_class(const struct pan_wddm_shared_desc *desc)
+{
+   if (desc == NULL || (desc->flags & PAN_WDDM_SHARED_DESC_F_HAS_RESOURCE) == 0)
+      return PAN_WDDM_RT_CMP_NONE;
+   if (desc->resource_type == PAN_WDDM_SHARED_RT_BUFFER)
+      return PAN_WDDM_RT_CMP_BUFFER;
+   if (desc->resource_type == PAN_WDDM_SHARED_RT_TEXTURE2D &&
+       desc->sample_count == 1 &&
+       desc->layout == PAN_WDDM_SHARED_TEXTURE_LAYOUT_ROW_MAJOR &&
+       (desc->resource_flags & (PAN_WDDM_SHARED_RF_RENDER_TARGET |
+                                PAN_WDDM_SHARED_RF_DEPTH_STENCIL)) == 0)
+      return PAN_WDDM_RT_CMP_TEXTURE;
+   return PAN_WDDM_RT_CMP_NONE;
+}
+
+/* 有意不同的一行：偏移、适用的类（PAN_WDDM_RT_CMP_CLASS_BIT 的或）与理由 */
+struct pan_wddm_rt_cmp_own_row {
+   uint32_t off;
+   uint32_t classes;
+   const char *why; /* 英文 */
+};
+
+/*
+ * 本驱动的打包与 D3D12 自建对象的原文有意不同的双字。这些位置在 D3D12 自建对象
+ * 上记的是应用的 API 参数或运行时解析后的值，描述块里没有，本驱动按导出的需要
+ * 写；运行时比对时不比，单测按样本逐项核本驱动的值与原文确实不同：
+ *   - 0xA0 堆块 Flags：运行时记应用给的 API 堆标志（ALLOW_ONLY_BUFFERS 0xC1、提交
+ *     纹理 0x45），交给 D3D12 用户态驱动的 DDI 堆标志是三类都允许（0x26 或
+ *     0xA6），"不允许"位不能从描述块还原；PanVK 导出三类都允许，写 SHARED。
+ *   - 0xA8 堆块内部堆标志：0x2 由读方按旧式块 0x28 另加，0x100 的含义没有查明，
+ *     本驱动只写隐含堆位（纹理）。
+ *   - 0x110 资源块内部资源标志（缓冲类）：提交缓冲交回资源（原文 0），本驱动的
+ *     缓冲描述块是导出的整块内存，总按堆打开（写 2）；堆的原文也是 2。
+ *   - 0xC8 资源块 Alignment（纹理类）：运行时记解析后的 64 KiB 对齐，本驱动写资源
+ *     描述的 Alignment（ROW_MAJOR 布局取缺省对齐，写 0；见
+ *     pan_wddm_rt_priv_small_texture）。
+ *   - 0xEC 资源块 Layout（纹理类）：描述块记 DDI 的 Layout（运行时按
+ *     pfnCheckResourceAllocationInfo 的答复交 ROW_MAJOR），运行时私有数据记 API 的
+ *     UNKNOWN。
+ * 第 i 行，越界回 NULL。
+ */
+static inline const struct pan_wddm_rt_cmp_own_row *
+pan_wddm_rt_priv_cmp_own_row(size_t i)
+{
+#define PAN_WDDM_RT_CMP_BOTH                                                   \
+   (PAN_WDDM_RT_CMP_CLASS_BIT(PAN_WDDM_RT_CMP_BUFFER) |                        \
+    PAN_WDDM_RT_CMP_CLASS_BIT(PAN_WDDM_RT_CMP_TEXTURE))
+   static const struct pan_wddm_rt_cmp_own_row table[] = {
+      { 0xA0u, PAN_WDDM_RT_CMP_BOTH,
+        "API heap deny bits are not in the DDI heap flags" },
+      { 0xA8u, PAN_WDDM_RT_CMP_BOTH,
+        "internal heap flags 0x2 and 0x100 are not written" },
+      { 0x110u, PAN_WDDM_RT_CMP_CLASS_BIT(PAN_WDDM_RT_CMP_BUFFER),
+        "a buffer description is opened as a heap" },
+      { 0xC8u, PAN_WDDM_RT_CMP_CLASS_BIT(PAN_WDDM_RT_CMP_TEXTURE),
+        "the runtime records the resolved alignment, a row-major texture takes "
+        "the default alignment" },
+      { 0xECu, PAN_WDDM_RT_CMP_CLASS_BIT(PAN_WDDM_RT_CMP_TEXTURE),
+        "the description records the DDI layout" },
+   };
+#undef PAN_WDDM_RT_CMP_BOTH
+
+   return i < sizeof(table) / sizeof(table[0]) ? &table[i] : NULL;
+}
+
+/* off 在 cls 类里是不是有意不同的双字；是时 *why 交回理由（why 可以为空） */
+static inline int
+pan_wddm_rt_priv_cmp_own(enum pan_wddm_rt_cmp_class cls, uint32_t off,
+                         const char **why)
+{
+   const struct pan_wddm_rt_cmp_own_row *row;
+
+   if (why != NULL)
+      *why = NULL;
+   if (cls == PAN_WDDM_RT_CMP_NONE)
+      return 0;
+   for (size_t i = 0; (row = pan_wddm_rt_priv_cmp_own_row(i)) != NULL; i++) {
+      if (row->off == off && (row->classes & PAN_WDDM_RT_CMP_CLASS_BIT(cls))) {
+         if (why != NULL)
+            *why = row->why;
+         return 1;
+      }
+   }
+   return 0;
+}
+
+/* pan_wddm_rt_priv_compare 的结果 */
+enum pan_wddm_rt_cmp_result {
+   PAN_WDDM_RT_CMP_NOT_COMPARABLE = 0,
+   PAN_WDDM_RT_CMP_EQUAL = 1,
+   PAN_WDDM_RT_CMP_DIFFERENT = 2,
+};
+
+struct pan_wddm_rt_cmp {
+   enum pan_wddm_rt_cmp_class cls;
+   const char *why_not;            /* NOT_COMPARABLE 的原因（英文） */
+   uint32_t compared;              /* 比了的双字个数 */
+   uint32_t bad_off, mine, theirs; /* DIFFERENT 时第一个不同的双字 */
+};
+
+/*
+ * 拿 D3D12 自建对象的描述块打包，与运行时交回的运行时私有数据逐双字比。
+ *
+ * 以下情形回 NOT_COMPARABLE，out->why_not 写原因：
+ *   - desc 为空、不带资源，或带 VK_EXPORT（不是 D3D12 自建）；
+ *   - 分类为 NONE；
+ *   - runtime_data 为空，或 size 不是 280（D3D11 建的共享纹理是 104 字节）；
+ *   - 运行时的数据在 0x68 处没有"长度 0x48、类型 6、子类型 0"的堆块头，或在 0xB0
+ *     处没有"长度 0x68、类型 6"的资源块头；
+ *   - pan_wddm_rt_priv_pack 不写。
+ * D3D12 只按 NT 句柄共享，打包时 nt 固定为 1；两类对象都不走类型 4，nt 不影响
+ * 结果。
+ *
+ * 其余情形：70 个双字里去掉不比的与该类有意不同的，逐个比（按现有样本缓冲类 39
+ * 个、纹理类 38 个），全相等回 EQUAL；否则回 DIFFERENT，out 交回第一个不同的偏移
+ * 与两边的值（mine 是打包的、theirs 是运行时的）。out 可以为空。
+ */
+static inline enum pan_wddm_rt_cmp_result
+pan_wddm_rt_priv_compare(const struct pan_wddm_shared_desc *desc,
+                         const void *runtime_data, size_t size,
+                         struct pan_wddm_rt_cmp *out)
+{
+   const unsigned char *theirs = (const unsigned char *)runtime_data;
+   const uint32_t heap = PAN_WDDM_RT_CHUNK_LEGACY_BYTES;
+   const uint32_t res = heap + PAN_WDDM_RT_CHUNK_HEAP_BYTES;
+   unsigned char mine[PAN_WDDM_RT_PRIV_BYTES];
+   enum pan_wddm_rt_cmp_result result = PAN_WDDM_RT_CMP_EQUAL;
+   struct pan_wddm_rt_cmp local;
+
+   if (out == NULL)
+      out = &local;
+   memset(out, 0, sizeof(*out));
+
+#define PAN_WDDM_RT_CMP_NOT(r)                                                 \
+   do {                                                                        \
+      out->why_not = (r);                                                      \
+      return PAN_WDDM_RT_CMP_NOT_COMPARABLE;                                   \
+   } while (0)
+
+   if (desc == NULL)
+      PAN_WDDM_RT_CMP_NOT("there is no description block");
+   if ((desc->flags & PAN_WDDM_SHARED_DESC_F_HAS_RESOURCE) == 0)
+      PAN_WDDM_RT_CMP_NOT("the description block carries no resource");
+   if ((desc->flags & PAN_WDDM_SHARED_DESC_F_VK_EXPORT) != 0)
+      PAN_WDDM_RT_CMP_NOT("the description block is a Vulkan export, not a "
+                          "D3D12-created object");
+   out->cls = pan_wddm_rt_priv_cmp_class(desc);
+   if (out->cls == PAN_WDDM_RT_CMP_NONE)
+      PAN_WDDM_RT_CMP_NOT("the object is neither a buffer nor a single-sampled "
+                          "row-major 2D texture without render target or depth "
+                          "stencil, no samples cover it");
+   if (theirs == NULL)
+      PAN_WDDM_RT_CMP_NOT("there is no runtime private data");
+   if (size != PAN_WDDM_RT_PRIV_BYTES)
+      PAN_WDDM_RT_CMP_NOT("the runtime private data is not 280 bytes");
+   if (pan_wddm_rt_get32(theirs, heap) != PAN_WDDM_RT_CHUNK_HEAP_BYTES ||
+       pan_wddm_rt_get32(theirs, heap + 4) != PAN_WDDM_RT_TYPE_D3D12 ||
+       pan_wddm_rt_get32(theirs, heap + PAN_WDDM_RT_HEAP_OFF_SUBTYPE) !=
+          PAN_WDDM_RT_SUBTYPE_HEAP)
+      PAN_WDDM_RT_CMP_NOT("the runtime private data has no heap chunk at "
+                          "0x68");
+   if (pan_wddm_rt_get32(theirs, res) != PAN_WDDM_RT_CHUNK_RESOURCE_BYTES ||
+       pan_wddm_rt_get32(theirs, res + 4) != PAN_WDDM_RT_TYPE_D3D12)
+      PAN_WDDM_RT_CMP_NOT("the runtime private data has no resource chunk at "
+                          "0xb0");
+   if (!pan_wddm_rt_priv_pack(desc, 1, mine, sizeof(mine)))
+      PAN_WDDM_RT_CMP_NOT("pan_wddm_rt_priv_pack writes nothing for this "
+                          "description block");
+#undef PAN_WDDM_RT_CMP_NOT
+
+   for (uint32_t i = 0; i < PAN_WDDM_RT_PRIV_DWORDS; i++) {
+      const uint32_t off = i * 4u;
+      uint32_t m, t;
+
+      if (pan_wddm_rt_priv_cmp_skip(off) ||
+          pan_wddm_rt_priv_cmp_own(out->cls, off, NULL))
+         continue;
+      m = pan_wddm_rt_get32(mine, off);
+      t = pan_wddm_rt_get32(theirs, off);
+      out->compared++;
+      if (m != t && result == PAN_WDDM_RT_CMP_EQUAL) {
+         result = PAN_WDDM_RT_CMP_DIFFERENT;
+         out->bad_off = off;
+         out->mine = m;
+         out->theirs = t;
+      }
+   }
+   return result;
 }
 
 /* ---- 解析：打开时取键控互斥 ----------------------------------------------- */

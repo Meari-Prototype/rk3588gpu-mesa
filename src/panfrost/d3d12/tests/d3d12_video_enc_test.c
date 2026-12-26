@@ -23,7 +23,7 @@
  *   2. profile 取 HIGH_10：E_INVALIDARG，原因行写 profile 与取值 2。
  *   3. HEVC MAIN、CU 8×8～64×64、TU 4×4～32×32、深度 0/0、SAO：S_OK。
  *   4. HEVC 深度 2/2：E_INVALIDARG，原因行写 max_transform_hierarchy_depth_inter
- *      与取值 2（编码库的拒绝）。
+ *      与取值 2（换算层的拒绝）。
  *   5. AV1、InputFormat P010 与 DXGI_FORMAT_UNKNOWN、NodeMask 2、运动估计精度
  *      FULL_PIXEL：五个都 E_INVALIDARG，各写字段与取值。
  *   6. 两个编码开关都关、只关被测标准的开关（H.264 关而 HEVC 开、反向各一次）：

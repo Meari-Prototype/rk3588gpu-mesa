@@ -66,6 +66,7 @@
 
 #include "d3d12_cmd_draw.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_bundle.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
@@ -960,7 +961,7 @@ draw_bind_shaders(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_pipeline_gfx_get_fragment_shader_variant(pipeline, variant);
    HRESULT hr;
 
-   if (dev->backend == NULL || dev->backend->cmd_bind_gfx_shaders == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_bind_gfx_shaders == NULL) {
       d3d12_log_once(entry, "draw no bind shaders backend",
                      "%s: command list %p: this build has no backend to bind "
                      "the graphics shaders, the draw is not recorded",
@@ -968,7 +969,7 @@ draw_bind_shaders(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_bind_gfx_shaders(dev, cmdbuf, vertex_shader,
+   hr = dev->backend->cmd->cmd_bind_gfx_shaders(dev, cmdbuf, vertex_shader,
                                            task_shader, mesh_shader,
                                            hull_shader, domain_shader,
                                            geometry_shader, fragment_shader);
@@ -1395,7 +1396,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
        * 后端失败处理（列表进出错态），这一次绘制不录。 */
       if (!d3d12_cmd_so_before_pipeline_change(hCommandList, entry, dev, cmdbuf))
          return false;
-      if (dev->backend == NULL || dev->backend->cmd_set_gfx_state == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_set_gfx_state == NULL) {
          d3d12_log_once(entry, "draw no graphics state backend",
                         "%s: command list %p: this build has no backend to "
                         "set the graphics state, the draw is not recorded",
@@ -1406,7 +1407,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       if (!draw_bind_shaders(hCommandList, entry, list, dev, cmdbuf, pipeline,
                              variant))
          return false;
-      hr = dev->backend->cmd_set_gfx_state(dev, cmdbuf, &info, view_mask);
+      hr = dev->backend->cmd->cmd_set_gfx_state(dev, cmdbuf, &info, view_mask);
       if (FAILED(hr)) {
          d3d12_log_once(entry, "draw set graphics state failed",
                         "%s: command list %p: backend cmd_set_gfx_state "
@@ -1495,7 +1496,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                }
             }
             if (dev->backend == NULL ||
-                dev->backend->cmd_set_vertex_attribute_formats == NULL) {
+                dev->backend->cmd->cmd_set_vertex_attribute_formats == NULL) {
                d3d12_log_once(entry, "draw no attribute format backend",
                               "%s: command list %p: this build has no "
                               "attribute format backend, the draw is not "
@@ -1504,7 +1505,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
                return false;
             }
-            hr = dev->backend->cmd_set_vertex_attribute_formats(
+            hr = dev->backend->cmd->cmd_set_vertex_attribute_formats(
                dev, cmdbuf, mask, formats, offsets);
             if (FAILED(hr)) {
                d3d12_log_once(entry, "draw set attribute formats failed",
@@ -1563,7 +1564,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                         (unsigned)state->topology, index_bits);
       }
       vk_topology = d3d12_draw_topology_to_vk(cls);
-      if (dev->backend == NULL || dev->backend->cmd_set_topology == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_set_topology == NULL) {
          d3d12_log_once(entry, "draw no topology backend",
                         "%s: command list %p: this build has no topology "
                         "backend, the draw is not recorded",
@@ -1571,7 +1572,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = dev->backend->cmd_set_topology(dev, cmdbuf, vk_topology, restart);
+      hr = dev->backend->cmd->cmd_set_topology(dev, cmdbuf, vk_topology, restart);
       if (FAILED(hr)) {
          d3d12_log_once(entry, "draw set topology failed",
                         "%s: command list %p: backend cmd_set_topology returned "
@@ -1604,7 +1605,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                            control_points, info.hull_input_control_points);
          }
          if (dev->backend == NULL ||
-             dev->backend->cmd_set_patch_control_points == NULL) {
+             dev->backend->cmd->cmd_set_patch_control_points == NULL) {
             d3d12_log_once(entry, "draw no patch control points backend",
                            "%s: command list %p: this build has no patch "
                            "control points backend, the draw is not recorded",
@@ -1612,7 +1613,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return false;
          }
-         hr = dev->backend->cmd_set_patch_control_points(dev, cmdbuf,
+         hr = dev->backend->cmd->cmd_set_patch_control_points(dev, cmdbuf,
                                                          control_points);
          if (FAILED(hr)) {
             d3d12_log_once(entry, "draw set patch control points failed",
@@ -1640,7 +1641,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
        (state->dirty & D3D12_CMD_DRAW_DIRTY_VERTEX_BUFFERS) != 0) {
       if (info.vertex_input.binding_count > 0) {
          if (dev->backend == NULL ||
-             dev->backend->cmd_bind_vertex_buffers == NULL) {
+             dev->backend->cmd->cmd_bind_vertex_buffers == NULL) {
             d3d12_log_once(entry, "draw no vertex buffer backend",
                            "%s: command list %p: this build has no vertex buffer "
                            "bind backend, the draw is not recorded",
@@ -1684,7 +1685,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                stride = (uint64_t)slot->stride;
             }
 
-            hr = dev->backend->cmd_bind_vertex_buffers(
+            hr = dev->backend->cmd->cmd_bind_vertex_buffers(
                dev, cmdbuf, slot_index, 1, &buffer, &offset, &size, &stride);
             if (FAILED(hr)) {
                d3d12_log_once(entry, "draw bind vertex buffer failed",
@@ -1714,7 +1715,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    if (!has_mesh && (state->dirty & D3D12_CMD_DRAW_DIRTY_INDEX_BUFFER) != 0) {
       if (state->index_set) {
          if (dev->backend == NULL ||
-             dev->backend->cmd_bind_index_buffer == NULL) {
+             dev->backend->cmd->cmd_bind_index_buffer == NULL) {
             d3d12_log_once(entry, "draw no index buffer backend",
                            "%s: command list %p: this build has no index "
                            "buffer bind backend, the draw is not recorded",
@@ -1722,7 +1723,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return false;
          }
-         hr = dev->backend->cmd_bind_index_buffer(
+         hr = dev->backend->cmd->cmd_bind_index_buffer(
             dev, cmdbuf, state->index_buffer, state->index_offset,
             state->index_size, state->index_type);
          if (FAILED(hr)) {
@@ -1780,7 +1781,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       if (!state->ds_write_set || state->ds_depth_write != depth_write ||
           state->ds_stencil_mask != stencil_mask) {
          if (dev->backend == NULL ||
-             dev->backend->cmd_set_depth_stencil_write == NULL) {
+             dev->backend->cmd->cmd_set_depth_stencil_write == NULL) {
             d3d12_log_once(entry, "draw no depth stencil write backend",
                            "%s: command list %p: this build has no depth "
                            "stencil write backend, the draw is not recorded",
@@ -1788,7 +1789,7 @@ d3d12_cmd_draw_prepare(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return false;
          }
-         hr = dev->backend->cmd_set_depth_stencil_write(
+         hr = dev->backend->cmd->cmd_set_depth_stencil_write(
             dev, cmdbuf, depth_write, stencil_mask);
          if (FAILED(hr)) {
             d3d12_log_once(entry, "draw set depth stencil write failed",
@@ -1928,7 +1929,7 @@ draw_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    HRESULT hr;
 
    if (indexed) {
-      if (dev->backend == NULL || dev->backend->cmd_draw_indexed == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_draw_indexed == NULL) {
          d3d12_log_once(entry, "draw no draw backend",
                         "%s: command list %p: this build has no indexed draw "
                         "backend, the draw is not recorded",
@@ -1936,7 +1937,7 @@ draw_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = dev->backend->cmd_draw_indexed(dev, cmdbuf, count, instance_count,
+      hr = dev->backend->cmd->cmd_draw_indexed(dev, cmdbuf, count, instance_count,
                                           first, vertex_offset,
                                           first_instance);
       if (FAILED(hr)) {
@@ -1959,7 +1960,7 @@ draw_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                         (unsigned)instance_count, (unsigned)first,
                         (int)vertex_offset, (unsigned)first_instance, pipeline);
    } else {
-      if (dev->backend == NULL || dev->backend->cmd_draw == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_draw == NULL) {
          d3d12_log_once(entry, "draw no draw backend",
                         "%s: command list %p: this build has no draw backend, "
                         "the draw is not recorded",
@@ -1967,7 +1968,7 @@ draw_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = dev->backend->cmd_draw(dev, cmdbuf, count, instance_count, first,
+      hr = dev->backend->cmd->cmd_draw(dev, cmdbuf, count, instance_count, first,
                                   first_instance);
       if (FAILED(hr)) {
          d3d12_log_once(entry, "draw backend failed",
@@ -2006,7 +2007,7 @@ dispatch_mesh_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
 {
    HRESULT hr;
 
-   if (dev->backend == NULL || dev->backend->cmd_draw_mesh == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_draw_mesh == NULL) {
       d3d12_log_once(entry, "mesh dispatch no draw backend",
                      "%s: command list %p: this build has no mesh draw backend, "
                      "the dispatch is not recorded",
@@ -2014,7 +2015,7 @@ dispatch_mesh_record_one(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_draw_mesh(dev, cmdbuf, group_count_x, group_count_y,
+   hr = dev->backend->cmd->cmd_draw_mesh(dev, cmdbuf, group_count_x, group_count_y,
                                     group_count_z);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "mesh dispatch backend failed",
@@ -2223,11 +2224,11 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
    HRESULT hr;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_set_viewports == NULL ||
-       dev->backend->cmd_set_scissors == NULL ||
-       dev->backend->cmd_set_blend_constants == NULL ||
-       dev->backend->cmd_set_stencil_reference == NULL ||
-       dev->backend->cmd_set_depth_bias == NULL) {
+       dev->backend->cmd->cmd_set_viewports == NULL ||
+       dev->backend->cmd->cmd_set_scissors == NULL ||
+       dev->backend->cmd->cmd_set_blend_constants == NULL ||
+       dev->backend->cmd->cmd_set_stencil_reference == NULL ||
+       dev->backend->cmd->cmd_set_depth_bias == NULL) {
       D3D12_LOG_ONCE("flush dynamic no backend",
                      "d3d12_cmd_draw_flush_dynamic: this build has no command "
                      "backend, the dynamic state of command list %p cannot "
@@ -2249,7 +2250,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
       const struct d3d12_draw_viewport *viewports =
          count > 0 ? state->viewport : &placeholder;
 
-      hr = backend->cmd_set_viewports(dev, cmdbuf, count > 0 ? count : 1,
+      hr = backend->cmd->cmd_set_viewports(dev, cmdbuf, count > 0 ? count : 1,
                                       viewports);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("flush viewports backend failed",
@@ -2282,7 +2283,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
             i < state->scissor_count ? &state->scissor[i] : &empty, area_width,
             area_height, &clamped[i]);
       }
-      hr = backend->cmd_set_scissors(dev, cmdbuf, count > 0 ? count : 1,
+      hr = backend->cmd->cmd_set_scissors(dev, cmdbuf, count > 0 ? count : 1,
                                      clamped);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("flush scissors backend failed",
@@ -2311,7 +2312,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
       const float *constants =
          state != NULL ? state->blend_constants : blend_defaults;
 
-      hr = backend->cmd_set_blend_constants(dev, cmdbuf, constants);
+      hr = backend->cmd->cmd_set_blend_constants(dev, cmdbuf, constants);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("flush blend backend failed",
                         "d3d12_cmd_draw_flush_dynamic: command list %p: "
@@ -2338,7 +2339,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
          min_depth_bounds = -FLT_MAX;
          max_depth_bounds = FLT_MAX;
       }
-      if (backend->cmd_set_depth_bounds == NULL) {
+      if (backend->cmd->cmd_set_depth_bounds == NULL) {
          D3D12_LOG_ONCE("flush depth bounds no backend",
                         "d3d12_cmd_draw_flush_dynamic: command list %p: this "
                         "build has no depth bounds backend, the dynamic state "
@@ -2347,7 +2348,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return false;
       }
-      hr = backend->cmd_set_depth_bounds(dev, cmdbuf, min_depth_bounds,
+      hr = backend->cmd->cmd_set_depth_bounds(dev, cmdbuf, min_depth_bounds,
                                          max_depth_bounds);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("flush depth bounds backend failed",
@@ -2374,7 +2375,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
       uint32_t front = state != NULL ? state->stencil_ref_front : 0;
       uint32_t back = state != NULL ? state->stencil_ref_back : 0;
 
-      hr = backend->cmd_set_stencil_reference(dev, cmdbuf, front, back);
+      hr = backend->cmd->cmd_set_stencil_reference(dev, cmdbuf, front, back);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("flush stencil backend failed",
                         "d3d12_cmd_draw_flush_dynamic: command list %p: "
@@ -2410,7 +2411,7 @@ d3d12_cmd_draw_flush_dynamic(struct d3d12_cmd_draw_state *state,
       }
       enable = bias.constant_factor != 0.0f || bias.slope_factor != 0.0f;
 
-      hr = backend->cmd_set_depth_bias(dev, cmdbuf, enable,
+      hr = backend->cmd->cmd_set_depth_bias(dev, cmdbuf, enable,
                                        bias.constant_factor, bias.clamp,
                                        bias.slope_factor);
       if (FAILED(hr)) {

@@ -31,6 +31,7 @@
 
 #include "d3d12_cmd_predicate.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_cmd_rules.h"
@@ -133,7 +134,7 @@ predicate_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return false; /* 派发助手已经按后端失败报过列表错误。 */
 
    /* 解析结果写进临时缓冲，其后的条件渲染读它：屏障把着色器写接到条件渲染读。 */
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("predicate no barrier backend",
                      "%s: command list %p: this build has no barrier backend, "
                      "the predicate cannot be resolved, the predicate is "
@@ -141,7 +142,7 @@ predicate_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_barrier(
+   hr = dev->backend->cmd->cmd_barrier(
       dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER, D3D12_CMD_ACCESS_SHADER_WRITE,
       D3D12_CMD_STAGE_CONDITIONAL_RENDERING,
       D3D12_CMD_ACCESS_CONDITIONAL_RENDERING_READ);
@@ -313,7 +314,7 @@ d3d12_cmd_predicate_begin(struct d3d12_cmd_list *list,
       return false;
 
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_set_predicate == NULL) {
+       dev->backend->cmd->cmd_set_predicate == NULL) {
       D3D12_LOG_ONCE("predicate begin no backend",
                      "d3d12_cmd_predicate_begin: command list %p: this build has "
                      "no command backend for setting a predicate, the commands "
@@ -322,7 +323,7 @@ d3d12_cmd_predicate_begin(struct d3d12_cmd_list *list,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_set_predicate(dev, cmdbuf, predicate->buffer,
+   hr = dev->backend->cmd->cmd_set_predicate(dev, cmdbuf, predicate->buffer,
                                         predicate->offset, cover_meta);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("predicate begin failed",
@@ -345,14 +346,14 @@ d3d12_cmd_predicate_end(D3D12DDI_HCOMMANDLIST hCommandList,
    if (!begun)
       return;
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_set_predicate == NULL) {
+       dev->backend->cmd->cmd_set_predicate == NULL) {
       D3D12_LOG_ONCE("predicate end no backend",
                      "d3d12_cmd_predicate_end: this build has no command backend "
                      "for clearing a predicate, report E_FAIL (0x80004005)");
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_set_predicate(dev, cmdbuf, NULL, 0, false);
+   hr = dev->backend->cmd->cmd_set_predicate(dev, cmdbuf, NULL, 0, false);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("predicate end failed",
                      "d3d12_cmd_predicate_end: backend cmd_set_predicate returned "

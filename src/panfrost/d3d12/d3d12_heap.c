@@ -69,9 +69,18 @@
  * 的资源随后把同一分配的属主改成本资源（d3d12_resource.c）。销毁时在放掉内存对象
  * 之前把属主清 0。属主记在 kmod 的 BO 记录里，堆对象不另存。
  *
- * 日志：每个拒绝写出对象、字段与取值，按"只写一次再计数"登记；建成行与销毁行
- * 写出大小、内存池、CPU 页属性、标志、分配句柄与 GPU 地址，供开发板上核对
- * （模块文档 reference.md 的"日志行"）。
+ * GPU 地址从哪本账取（模块文档 rk3588gpu-win/docs/d3d12/memory/gpu-va/）：运行时交下
+ * 的应用堆（create_at 为 0 且带运行时堆句柄：CreateHeap、提交资源的隐含堆、放置
+ * 资源所在的堆、交换链的可显示堆）导入时交 app_data，地址从数据窗取，数据窗不可用
+ * 或用尽时退回首窗；驱动自建的堆（句柄为空）、按给定地址重建的堆与打开的堆留在
+ * 首窗或预留池。容纳判定对应用堆按单个数据窗判。
+ *
+ * 日志：每个拒绝写出对象、字段与取值，按"只写一次再计数"登记；导入失败、
+ * pfnAllocateCb 失败与放不下三类失败行前 8 次逐条写、之后在 2 的幂次写（E 级），
+ * 导入失败行带原因与两个地址堆的水位；两个地址堆的已用量第一次跨过
+ * 50/75/90/95% 时各写一行跨档行。建成行与销毁行写出大小、内存池、CPU 页属性、
+ * 标志、分配句柄与 GPU 地址，建成行另写地址来自哪本账，供开发板上核对（模块文档
+ * reference.md 的"日志行"）。
  *
  * 文档：D12-MEM-HEAP
  */
@@ -84,12 +93,14 @@
 #include "d3d12_device.h"
 #include "d3d12_heap_rules.h"
 #include "d3d12_log.h"
+#include "d3d12_queue.h"
 #include "d3d12_resource.h"
 #include "d3d12_resource_rules.h"
 #include "d3d12_shared.h"
 #include "d3d12_tile_map.h"
 #include "d3d12_va_map.h"
 #include "d3d12_video_backend.h"
+#include "kmod/pan_wddm_keylog.h"
 
 /* 缓冲 Width 的上限与放缓冲的堆的 VkBuffer 上限同一口径：Width 按 64 KiB 取整后
  * 的分配大小必须放得进一个 VkBuffer。 */
@@ -174,6 +185,11 @@ struct d3d12_heap {
    SRWLOCK tile_lock;
    volatile LONG64 mapped_tiles;
    struct d3d12_heap_tile_ref *tile_refs;
+   /* rk3588gpu-win（UMC-KMOD.T564）：关键通道 heap-destroy 行的释放原因，
+    * enum pan_wddm_keylog_heap_destroy_reason；0 表示由 d3d12_heap_destroy
+    * 按设备是否已移除自动判（app 或 device-teardown）。回滚路径经
+    * d3d12_heap_set_destroy_reason 标成 create-rollback 等。 */
+   unsigned keylog_destroy_reason;
 };
 
 SIZE_T
@@ -237,15 +253,185 @@ d3d12_heap_deallocate(D3D12DDI_HDEVICE hDevice, HANDLE h_rt_resource,
    }
 }
 
+/* 后端两个地址堆的统计（memory/gpu-va/ 的 address_stats）。后端没有这一项或回假
+ * 时返回假，调用方按首窗口径处理。 */
+static bool
+d3d12_heap_address_stats(struct d3d12_device *dev, bool with_largest_free,
+                         struct d3d12_address_stats *out)
+{
+   memset(out, 0, sizeof(*out));
+   if (dev->backend == NULL || dev->backend->address_stats == NULL)
+      return false;
+   return dev->backend->address_stats(dev, with_largest_free, out);
+}
+
+/* 导入失败的原因（struct d3d12_memory_import_info 的 fail）写进失败行的名字。 */
+static const char *
+d3d12_heap_import_fail_name(uint32_t fail)
+{
+   switch (fail) {
+   case D3D12_MEMORY_IMPORT_FAIL_PARAMS:
+      return "params";
+   case D3D12_MEMORY_IMPORT_FAIL_MEMORY_TYPE:
+      return "memory_type";
+   case D3D12_MEMORY_IMPORT_FAIL_HOST_MEMORY:
+      return "host_memory";
+   case D3D12_MEMORY_IMPORT_FAIL_VA_HEAP:
+      return "va_heap";
+   case D3D12_MEMORY_IMPORT_FAIL_VA_AT:
+      return "va_at";
+   case D3D12_MEMORY_IMPORT_FAIL_BO_IMPORT:
+      return "bo_import";
+   case D3D12_MEMORY_IMPORT_FAIL_BO_SIZE:
+      return "bo_size";
+   case D3D12_MEMORY_IMPORT_FAIL_VM_BIND:
+      return "vm_bind";
+   default:
+      return "unknown";
+   }
+}
+
+/* 地址取自哪本账（struct d3d12_memory_import_info 的 heap）的名字。应用堆自选地址
+ * 失败时后端交 DATA（数据堆与首窗都试过），失败行写 data+first。成功时没有来源
+ * （旧路或 kmod 自选地址）写 unknown。 */
+static const char *
+d3d12_heap_va_heap_name(uint32_t heap, bool failed, uint32_t fail)
+{
+   switch (heap) {
+   case D3D12_MEMORY_VA_HEAP_FIRST:
+      return "first";
+   case D3D12_MEMORY_VA_HEAP_DATA:
+      return failed && fail == D3D12_MEMORY_IMPORT_FAIL_VA_HEAP ? "data+first"
+                                                                 : "data";
+   case D3D12_MEMORY_VA_HEAP_POOL:
+      return "pool";
+   default:
+      return failed ? "none" : "unknown";
+   }
+}
+
+/* 导入失败行追加的一段：原因、本该取址的那本账与两个地址堆的水位（memory/gpu-va/
+ * reference.md 的"导入失败行"）。info 为空（后端没有 memory_import_ex，走旧的两项）
+ * 时只写 reason=unknown。 */
+static void
+d3d12_heap_import_detail(char *buf, size_t size,
+                         const struct d3d12_memory_import_info *info)
+{
+   int n;
+
+   if (info == NULL) {
+      snprintf(buf, size, "; reason=unknown");
+      return;
+   }
+
+   n = snprintf(
+      buf, size,
+      "; reason=%s heap=%s; first window 0x%016llx+0x%llx used 0x%llx peak "
+      "0x%llx largest free 0x%llx; data heap windows %u/%u size 0x%llx used "
+      "0x%llx peak 0x%llx largest free 0x%llx",
+      d3d12_heap_import_fail_name(info->fail),
+      d3d12_heap_va_heap_name(info->heap, true, info->fail),
+      (unsigned long long)info->stats.as_start,
+      (unsigned long long)info->stats.as_size,
+      (unsigned long long)info->stats.as_used,
+      (unsigned long long)info->stats.as_peak,
+      (unsigned long long)info->stats.as_largest_free,
+      (unsigned)info->stats.data_windows,
+      (unsigned)info->stats.data_window_max,
+      (unsigned long long)info->stats.data_size,
+      (unsigned long long)info->stats.data_used,
+      (unsigned long long)info->stats.data_peak,
+      (unsigned long long)info->stats.data_largest_free);
+   if (info->fail == D3D12_MEMORY_IMPORT_FAIL_BO_SIZE && n > 0 &&
+       (size_t)n < size)
+      snprintf(buf + n, size - (size_t)n,
+               "; the BO is 0x%llx bytes, the GPU address range was 0x%llx",
+               (unsigned long long)info->bo_size,
+               (unsigned long long)info->va_size);
+}
+
+/* 一个地址堆跨档的那一行（memory/gpu-va/ reference.md 的"跨档行"）。 */
+static void
+d3d12_heap_log_va_level(const char *which, uint64_t used, uint64_t capacity,
+                        unsigned level, uint64_t peak, uint64_t largest_free,
+                        const struct d3d12_address_stats *st,
+                        const struct d3d12_heap *heap, uint64_t size)
+{
+   const unsigned percent =
+      capacity != 0 ? (unsigned)((double)used * 100.0 / (double)capacity) : 0;
+
+   d3d12_log("pfnCreateHeapAndResource: GPU address heap level: %s used 0x%llx "
+             "of 0x%llx (%u%%) crossed %u%%: peak 0x%llx, largest free 0x%llx, "
+             "data windows %u/%u; after heap %p size=%llu",
+             which, (unsigned long long)used, (unsigned long long)capacity,
+             percent, level, (unsigned long long)peak,
+             (unsigned long long)largest_free, (unsigned)st->data_windows,
+             (unsigned)st->data_window_max, (void *)heap,
+             (unsigned long long)size);
+}
+
+/* 每次导入之后（成功与失败都算）调一次：按两个地址堆的已用量算出已到的档
+ * （d3d12_heap_va_level_bits），新跨过的位用 InterlockedOr 占住，占到的每一位写
+ * 一行跨档行（每位每台设备一行）。首窗按 as_used / as_size 算，数据堆按
+ * data_used / (data_window_max × data_window_size) 算，容量为 0 时不算这个堆的
+ * 档。内部对象（着色器、命令池）引起的跨档在下一次建堆时报出。要写时再取一次
+ * 带最大空洞的统计。 */
+static void
+d3d12_heap_log_va_levels(struct d3d12_device *dev,
+                         const struct d3d12_heap *heap, uint64_t size)
+{
+   struct d3d12_address_stats st;
+   const unsigned *percents = d3d12_heap_va_level_percents();
+   uint64_t data_capacity;
+   LONG want, fresh, prev;
+
+   if (!d3d12_heap_address_stats(dev, false, &st))
+      return;
+
+   data_capacity = (uint64_t)st.data_window_max * st.data_window_size;
+   want = (LONG)(d3d12_heap_va_level_bits(st.as_used, st.as_size) |
+                 (d3d12_heap_va_level_bits(st.data_used, data_capacity)
+                  << D3D12_HEAP_VA_LEVEL_COUNT));
+   fresh = want & ~dev->va_levels_logged;
+   if (fresh == 0)
+      return;
+   prev = InterlockedOr(&dev->va_levels_logged, fresh);
+   fresh &= ~prev;
+   if (fresh == 0)
+      return;
+
+   /* 写行之前再取一次带最大空洞的统计（遍历空洞链表只在要写时做） */
+   if (!d3d12_heap_address_stats(dev, true, &st))
+      return;
+   data_capacity = (uint64_t)st.data_window_max * st.data_window_size;
+   for (unsigned i = 0; i < D3D12_HEAP_VA_LEVEL_COUNT; i++) {
+      if (fresh & (1L << i))
+         d3d12_heap_log_va_level("first window", st.as_used, st.as_size,
+                                 percents[i], st.as_peak, st.as_largest_free,
+                                 &st, heap, size);
+   }
+   for (unsigned i = 0; i < D3D12_HEAP_VA_LEVEL_COUNT; i++) {
+      if (fresh & (1L << (i + D3D12_HEAP_VA_LEVEL_COUNT)))
+         d3d12_heap_log_va_level("data heap", st.data_used, data_capacity,
+                                 percents[i], st.data_peak,
+                                 st.data_largest_free, &st, heap, size);
+   }
+}
+
 /* 建这一块堆的核心层分配与后端内存对象，并把它记进堆对象。extras 为空时两级
  * 私有数据、私有标志与大小与加入可显示资源之前逐字节相同；非空时可显示资源的
  * 资源级私有数据、私有标志、分配的 PRIMARY 位与显示源号都按它填（分配附加项，
  * d3d12_heap_rules.h）。调用前堆描述已校验、h_rt_resource 已记下。
  *
  * create_at 非 0 时把堆建在这个 GPU 地址上（重建）：先按 d3d12_heap_create_at_check
- * 判对齐与地址堆，再建分配，最后由后端按给定地址导入（memory_import_at）。两条
- * 判定都在建分配之前；后端取址失败在分配建出之后，按导入失败的收尾拆掉分配。
- * create_at 为 0 时与加入重建之前逐字节相同。
+ * 判对齐与地址堆，再建分配，最后由后端按给定地址导入（memory_import_ex，旧表是
+ * memory_import_at）。两条判定都在建分配之前；后端取址失败在分配建出之后，按导入
+ * 失败的收尾拆掉分配。后端能扩数据窗时（address_stats 的 data_window_size 非 0）
+ * 给定地址可以在首窗外（数据窗里的预留范围），这一步只判对齐与回绕，其余交给
+ * PanVK。
+ *
+ * create_at 为 0 且带运行时堆句柄的是应用堆：导入时交 app_data，地址从数据窗取；
+ * 容纳判定按单个数据窗判（d3d12_heap_fits_app_range）。其余照旧按首窗。
  *
  * 成功时分配计数加一并写一行建成行。失败时堆对象的分配字段保持 0（没有可拆的
  * 东西）；导入在 BO 被 kmod 接管之前失败时收回分配。 */
@@ -260,10 +446,17 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
    RKG_ALLOC_PRIV2 priv;
    D3D12DDI_ALLOCATION_INFO_0022 info;
    D3D12DDICB_ALLOCATE_0022 allocate;
+   struct d3d12_memory_import_info import_info;
    void *memory = NULL;
    UINT64 address = 0;
    bool owned = false;
    HRESULT hr;
+   /* 应用堆与驱动自建的堆的分界只有这一条：运行时交下的堆都带运行时堆句柄，驱动
+    * 自建的一律传空句柄；按给定地址重建的堆不经数据窗自选地址 */
+   const bool app_heap = create_at == 0 && heap->h_rt_resource != NULL;
+   const bool have_import_ex =
+      dev->backend != NULL && dev->backend->memory_import_ex != NULL;
+   unsigned long fail_count;
 
    if (dev->um_callbacks.pfnAllocateCb == NULL) {
       D3D12_LOG_ONCE("no pfnAllocateCb",
@@ -275,7 +468,8 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
       return E_FAIL;
    }
    if (create_at != 0) {
-      if (dev->backend == NULL || dev->backend->memory_import_at == NULL) {
+      if (dev->backend == NULL ||
+          (!have_import_ex && dev->backend->memory_import_at == NULL)) {
          D3D12_LOG_ONCE("no import at a given address",
                         "pfnCreateHeapAndResource: this build has no import at a "
                         "given GPU address backend, hResource=%p "
@@ -286,7 +480,8 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
                            desc->ByteSize));
          return E_INVALIDARG;
       }
-   } else if (dev->backend == NULL || dev->backend->memory_import == NULL) {
+   } else if (dev->backend == NULL ||
+              (!have_import_ex && dev->backend->memory_import == NULL)) {
       D3D12_LOG_ONCE("no memory import",
                      "pfnCreateHeapAndResource: this build has no memory "
                      "import backend, hResource=%p size=%llu is not allocated, "
@@ -310,19 +505,32 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
     * 按给定地址建堆时改判"这个地址放不放得下"（d3d12_heap_create_at_check）：
     * 先判对齐，再判地址加大小在地址堆里。这一步代替上面的容纳判定。地址堆读
     * 不到时按原因拒绝：没有区间就判不出地址合不合法，而地址是运行时指定的，
-    * 不能由后端另选一个。 */
+    * 不能由后端另选一个。
+    *
+    * 数据窗口径（后端的 address_stats 回真且 data_window_size 非 0）：应用堆的
+    * 地址从数据窗取，容纳判定按"放得进一个数据窗"判；按给定地址建堆只判对齐与
+    * 回绕（区间传整个 64 位地址空间），地址在首窗外时由 PanVK 按预留范围与数据窗
+    * 判。"后端读不到区间时跳过判定"仍以 address_range 为门。 */
    {
       uint64_t as_start = 0, as_size = 0;
+      struct d3d12_address_stats st;
       bool have_range = dev->backend->address_range != NULL &&
                         dev->backend->address_range(dev, &as_start, &as_size);
+      const bool have_stats =
+         have_range && d3d12_heap_address_stats(dev, false, &st);
+      const uint64_t data_window_size = have_stats ? st.data_window_size : 0;
 
       if (create_at != 0) {
          struct d3d12_heap_create_at_error at_err;
+         const bool by_window = data_window_size != 0;
+         const uint64_t check_start = by_window ? 0 : as_start;
+         const uint64_t check_size = by_window ? ~(uint64_t)0 : as_size;
 
          if (have_range &&
              d3d12_heap_create_at_check(create_at, priv.Size,
                                         d3d12_heap_gpu_va_alignment(desc),
-                                        as_start, as_size, &at_err) == 0) {
+                                        check_start, check_size,
+                                        &at_err) == 0) {
             D3D12_LOG_ONCE(at_err.key,
                            "pfnCreateHeapAndResource: heap desc rejected: %s; "
                            "heap ByteSize=%llu rounds to %llu, Alignment=%u "
@@ -349,24 +557,41 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
                            (unsigned long long)priv.Size, h_rt_resource);
             return E_INVALIDARG;
          }
-      } else if (have_range &&
-                 !d3d12_heap_fits_address_range(
+      } else if (have_range) {
+         /* 应用堆在数据窗口径下按单个数据窗判，其余（内部堆、后端没有统计、
+          * 退路单窗）按首窗判 */
+         const bool by_window = app_heap && have_stats && data_window_size != 0;
+         const bool fits =
+            app_heap && have_stats
+               ? d3d12_heap_fits_app_range(priv.Size,
+                                           d3d12_heap_gpu_va_alignment(desc),
+                                           data_window_size, as_start, as_size)
+               : d3d12_heap_fits_address_range(
                     priv.Size, d3d12_heap_gpu_va_alignment(desc), as_start,
-                    as_size)) {
-         D3D12_LOG_ONCE("heap does not fit the address heap",
-                        "pfnCreateHeapAndResource: heap desc rejected: "
-                        "ByteSize=%llu rounds to %llu, Alignment=%u gives the "
-                        "GPU address alignment %llu, the device's GPU address "
-                        "heap is 0x%016llx + 0x%016llx: the heap does not fit, "
-                        "hResource=%p is not allocated, return E_OUTOFMEMORY "
-                        "(0x8007000e)",
-                        (unsigned long long)desc->ByteSize,
-                        (unsigned long long)priv.Size,
-                        (unsigned)desc->Alignment,
-                        (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
-                        (unsigned long long)as_start,
-                        (unsigned long long)as_size, h_rt_resource);
-         return E_OUTOFMEMORY;
+                    as_size);
+
+         if (!fits) {
+            fail_count =
+               d3d12_log_count(__func__, "heap does not fit the address heap");
+            if (d3d12_log_burst_wanted(fail_count))
+               d3d12_log_error(
+                  "pfnCreateHeapAndResource: heap desc rejected: "
+                  "ByteSize=%llu rounds to %llu, Alignment=%u gives the GPU "
+                  "address alignment %llu, the device's GPU address heap is "
+                  "0x%016llx + 0x%016llx: the heap does not fit, hResource=%p "
+                  "is not allocated, return E_OUTOFMEMORY (0x8007000e); "
+                  "checked against %s 0x%016llx bytes; failure #%lu",
+                  (unsigned long long)desc->ByteSize,
+                  (unsigned long long)priv.Size, (unsigned)desc->Alignment,
+                  (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
+                  (unsigned long long)as_start, (unsigned long long)as_size,
+                  h_rt_resource,
+                  by_window ? "one data window of"
+                            : "the first-window GPU address heap of",
+                  (unsigned long long)(by_window ? data_window_size : as_size),
+                  fail_count);
+            return E_OUTOFMEMORY;
+         }
       }
    }
 
@@ -398,12 +623,13 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
 
    hr = dev->um_callbacks.pfnAllocateCb(dev->hRTDevice, &allocate);
    if (FAILED(hr)) {
-      D3D12_LOG_ONCE("allocate failed",
-                     "pfnCreateHeapAndResource: pfnAllocateCb failed for "
-                     "hResource=%p size=%llu (HRESULT 0x%08x), no allocation "
-                     "was created, return 0x%08x",
-                     h_rt_resource,
-                     (unsigned long long)priv.Size, (unsigned)hr, (unsigned)hr);
+      fail_count = d3d12_log_count(__func__, "allocate failed");
+      if (d3d12_log_burst_wanted(fail_count))
+         d3d12_log_error("pfnCreateHeapAndResource: pfnAllocateCb failed for "
+                         "hResource=%p size=%llu (HRESULT 0x%08x), no "
+                         "allocation was created, return 0x%08x; failure #%lu",
+                         h_rt_resource, (unsigned long long)priv.Size,
+                         (unsigned)hr, (unsigned)hr, fail_count);
       d3d12_device_note_callback_hr(dev, "pfnAllocateCb", hr);
       return hr;
    }
@@ -416,7 +642,16 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
       return E_FAIL;
    }
 
-   if (create_at != 0)
+   /* 导入：有 memory_import_ex 时自选地址与给定地址都经它，应用堆交 app_data；
+    * 没有时（单测自带的后端表、只编前端库的构建）照旧分两项。 */
+   memset(&import_info, 0, sizeof(import_info));
+   if (have_import_ex)
+      hr = dev->backend->memory_import_ex(
+         dev, info.hAllocation, h_rt_resource, priv.Size, create_at,
+         d3d12_heap_gpu_va_alignment(desc),
+         d3d12_heap_vk_memory_properties(desc), heap->runtime_residency, &memory,
+         &address, &owned, app_heap, &import_info);
+   else if (create_at != 0)
       hr = dev->backend->memory_import_at(
          dev, info.hAllocation, h_rt_resource, priv.Size, create_at,
          d3d12_heap_gpu_va_alignment(desc),
@@ -428,31 +663,42 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
          d3d12_heap_gpu_va_alignment(desc),
          d3d12_heap_vk_memory_properties(desc), heap->runtime_residency, &memory,
          &address, &owned);
+   /* 跨档行：每次导入之后（成功与失败都算）按两个地址堆的已用量判一次 */
+   d3d12_heap_log_va_levels(dev, heap, priv.Size);
    if (FAILED(hr) || memory == NULL) {
-      if (create_at != 0)
-         D3D12_LOG_ONCE("memory import at failed",
-                        "pfnCreateHeapAndResource: importing hAllocation=0x%08x "
-                        "hResource=%p size=%llu at CreateAtVirtualAddress="
-                        "0x%016llx alignment=%llu failed (HRESULT 0x%08x, "
-                        "memory is %s); the address is taken, straddles a "
-                        "reserved range or is outside the device's GPU address "
-                        "heap",
-                        (unsigned)info.hAllocation, h_rt_resource,
-                        (unsigned long long)priv.Size,
-                        (unsigned long long)create_at,
-                        (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
-                        (unsigned)(FAILED(hr) ? hr : E_FAIL),
-                        memory == NULL ? "NULL" : "valid");
-      else
-         D3D12_LOG_ONCE("memory import failed",
-                        "pfnCreateHeapAndResource: importing hAllocation=0x%08x "
-                        "hResource=%p size=%llu alignment=%llu failed (HRESULT "
-                        "0x%08x, memory is %s)",
-                        (unsigned)info.hAllocation, h_rt_resource,
-                        (unsigned long long)priv.Size,
-                        (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
-                        (unsigned)(FAILED(hr) ? hr : E_FAIL),
-                        memory == NULL ? "NULL" : "valid");
+      /* 十六进制字段都取满 16 位时，BO_SIZE 的后缀也放得下 */
+      char detail[512];
+
+      d3d12_heap_import_detail(detail, sizeof(detail),
+                               have_import_ex ? &import_info : NULL);
+      /* 现有原文逐字保留，原因与水位追加在后面；前 8 次逐条写，之后只在 2 的
+       * 幂次写，其余只计数 */
+      fail_count = d3d12_log_count(__func__, create_at != 0
+                                                ? "memory import at failed"
+                                                : "memory import failed");
+      if (d3d12_log_burst_wanted(fail_count) && create_at != 0)
+         d3d12_log_error("pfnCreateHeapAndResource: importing "
+                         "hAllocation=0x%08x hResource=%p size=%llu at "
+                         "CreateAtVirtualAddress=0x%016llx alignment=%llu "
+                         "failed (HRESULT 0x%08x, memory is %s); the address "
+                         "is taken, straddles a reserved range or is outside "
+                         "the device's GPU address heap%s; failure #%lu",
+                         (unsigned)info.hAllocation, h_rt_resource,
+                         (unsigned long long)priv.Size,
+                         (unsigned long long)create_at,
+                         (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
+                         (unsigned)(FAILED(hr) ? hr : E_FAIL),
+                         memory == NULL ? "NULL" : "valid", detail, fail_count);
+      else if (d3d12_log_burst_wanted(fail_count))
+         d3d12_log_error("pfnCreateHeapAndResource: importing "
+                         "hAllocation=0x%08x hResource=%p size=%llu "
+                         "alignment=%llu failed (HRESULT 0x%08x, memory is "
+                         "%s)%s; failure #%lu",
+                         (unsigned)info.hAllocation, h_rt_resource,
+                         (unsigned long long)priv.Size,
+                         (unsigned long long)d3d12_heap_gpu_va_alignment(desc),
+                         (unsigned)(FAILED(hr) ? hr : E_FAIL),
+                         memory == NULL ? "NULL" : "valid", detail, fail_count);
       /* BO 被 kmod 接管之前失败：分配还在核心层，本模块收回。接管之后失败：
        * PanVK 已经把 BO 放掉，kmod 随最后一次放 BO 拆分配。 */
       if (!owned)
@@ -473,6 +719,24 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
                      (unsigned long long)address, (unsigned)info.hAllocation,
                      h_rt_resource, (unsigned long long)create_at,
                      (unsigned long long)priv.Size);
+#ifdef PAN_WDDM
+      /* rk3588gpu-win（UMC-KMOD.T564）：重建堆因地址不一致回滚，关键通道记
+       * 一行释放记录（没有建成行，只有这次失败收尾）。 */
+      {
+         struct pan_wddm_keylog_heap_destroy_info kd = {
+            .heap = heap,
+            .size = priv.Size,
+            .address = address,
+            .h_allocation = info.hAllocation,
+            .live_alloc = 0,
+            .reason = PAN_WDDM_KEYLOG_HEAP_DESTROY_MISMATCH,
+            .opened = 0,
+            .runtime_residency = heap->runtime_residency ? 1 : 0,
+         };
+
+         pan_wddm_keylog_heap_destroy(&kd);
+      }
+#endif
       if (dev->backend->memory_free != NULL)
          dev->backend->memory_free(dev, memory);
       if (!owned)
@@ -495,16 +759,46 @@ d3d12_heap_allocate(struct d3d12_device *dev, D3D12DDI_HDEVICE hDevice,
    heap->log_owned = heap->h_rt_resource != NULL;
 
    d3d12_device_live_add(dev, D3D12_DEVICE_LIVE_ALLOCATION, 1);
-   d3d12_log("pfnCreateHeapAndResource: heap %p created: size=%llu, "
-             "MemoryPool=%u, CPUPageProperty=%u, Flags=0x%08x, "
-             "hAllocation=0x%08x, GPU address=0x%016llx, hResource=%p, "
-             "allocation owned by kmod=%s, residency=%s",
-             (void *)heap, (unsigned long long)heap->size,
-             (unsigned)desc->MemoryPool, (unsigned)desc->CPUPageProperty,
-             (unsigned)desc->Flags, (unsigned)info.hAllocation,
-             (unsigned long long)address, h_rt_resource,
-             owned ? "yes" : "no",
-             heap->runtime_residency ? "runtime" : "kmod");
+   {
+      const char *heap_name =
+         have_import_ex
+            ? d3d12_heap_va_heap_name(import_info.heap, false, import_info.fail)
+            : "unknown";
+
+      d3d12_log("pfnCreateHeapAndResource: heap %p created: size=%llu, "
+                "MemoryPool=%u, CPUPageProperty=%u, Flags=0x%08x, "
+                "hAllocation=0x%08x, GPU address=0x%016llx, hResource=%p, "
+                "allocation owned by kmod=%s, residency=%s, GPU address heap=%s",
+                (void *)heap, (unsigned long long)heap->size,
+                (unsigned)desc->MemoryPool, (unsigned)desc->CPUPageProperty,
+                (unsigned)desc->Flags, (unsigned)info.hAllocation,
+                (unsigned long long)address, h_rt_resource,
+                owned ? "yes" : "no",
+                heap->runtime_residency ? "runtime" : "kmod", heap_name);
+#ifdef PAN_WDDM
+      /* rk3588gpu-win（UMC-KMOD.T564）：关键级独立通道的建堆记录（不受主日志
+       * 64 MiB 详细上限影响；字段含原 K 行的全部信息）。 */
+      {
+         struct pan_wddm_keylog_heap_create_info kc = {
+            .dev = dev,
+            .heap = heap,
+            .h_rt_resource = h_rt_resource,
+            .size = heap->size,
+            .address = address,
+            .pool = (uint32_t)desc->MemoryPool,
+            .cpu_page = (uint32_t)desc->CPUPageProperty,
+            .flags = (uint32_t)desc->Flags,
+            .h_allocation = (uint32_t)info.hAllocation,
+            .create_at = heap->create_at ? 1u : 0u,
+            .heap_name = heap_name,
+            .owned = owned ? 1 : 0,
+            .runtime_residency = heap->runtime_residency ? 1 : 0,
+         };
+
+         pan_wddm_keylog_heap_create(&kc);
+      }
+#endif
+   }
    /* 按给定地址建成的堆另在详细开关下记一行：重建时堆的地址来自运行时，排障
     * 要与抓帧文件里的地址对照。 */
    if (heap->create_at)
@@ -750,8 +1044,10 @@ d3d12_heap_create_runtime_at(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
 
    hr = d3d12_heap_create_buffer((struct d3d12_device *)hDevice.pDrvPrivate,
                                  heap, "pfnCreateHeapAndResource");
-   if (FAILED(hr))
+   if (FAILED(hr)) {
+      heap->keylog_destroy_reason = PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK;
       d3d12_heap_destroy(hDevice, hHeap);
+   }
    return hr;
 }
 
@@ -881,6 +1177,7 @@ d3d12_heap_open(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
       hr = d3d12_heap_create_buffer(dev, heap, "pfnOpenHeapAndResource");
       if (FAILED(hr)) {
          /* 相反次序：刚打开的堆只放内存对象（不调核心层分配回调）。 */
+         heap->keylog_destroy_reason = PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK;
          d3d12_heap_destroy(hDevice, hHeap);
          return E_OUTOFMEMORY;
       }
@@ -952,6 +1249,16 @@ d3d12_heap_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
       /* 没有建出的堆：失败路径上运行时会调本入口，这里不改变计数。 */
       return;
    }
+
+   /* rk3588gpu-win（UMC-KMOD.T564）：应用堆的 BO 在下面解除映射并销毁，WDDM 的
+    * UNMAP 是立即改页表，必须等引用它的已提交工作完成。最多等 10 秒；超时照旧
+    * 继续拆（不挂死），写一行原因。 */
+   if (!d3d12_queue_wait_all_points(dev, 10000u))
+      D3D12_LOG_ONCE("heap destroy wait timeout",
+                     "pfnDestroyHeapAndResource: heap %p: the device last "
+                     "submission points did not complete within 10000 ms, the "
+                     "heap is still released and the GPU may still reference it",
+                     (void *)heap);
 
    /* 仍挂在堆上的资源先拆：它们的缓冲与图像绑在下面要放掉的内存对象上，资源
     * 对象里还存着本堆的指针。 */
@@ -1056,7 +1363,45 @@ d3d12_heap_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
              (unsigned long long)heap->gpu_address,
              heap->opened ? "yes" : "no", (unsigned)counts.allocations,
              heap->runtime_residency ? "runtime" : "kmod");
+#ifdef PAN_WDDM
+   /* rk3588gpu-win（UMC-KMOD.T564）：关键级独立通道的拆堆记录（保留原 K 行的
+    * 字段，另带释放原因与释放前等待的栅栏值；今天驱动拆堆不等栅栏，记 none，
+    * 没等这件事本身写进日志）。 */
+   {
+      unsigned reason = heap->keylog_destroy_reason;
+
+      if (reason == 0)
+         reason = InterlockedCompareExchange(&dev->removed, 0, 0) != 0
+                     ? PAN_WDDM_KEYLOG_HEAP_DESTROY_DEVICE
+                     : PAN_WDDM_KEYLOG_HEAP_DESTROY_APP;
+      struct pan_wddm_keylog_heap_destroy_info kd = {
+         .heap = heap,
+         .size = heap->size,
+         .address = heap->gpu_address,
+         .h_allocation = (uint32_t)heap->h_allocation,
+         .live_alloc = (uint32_t)counts.allocations,
+         .reason = reason,
+         .opened = heap->opened ? 1 : 0,
+         .runtime_residency = heap->runtime_residency ? 1 : 0,
+         .has_wait_fence = 0,
+         .wait_fence = 0,
+         .has_wait_queue = 0,
+         .wait_queue = 0,
+      };
+
+      pan_wddm_keylog_heap_destroy(&kd);
+   }
+#endif
    memset(heap, 0, sizeof(*heap));
+}
+
+void
+d3d12_heap_set_destroy_reason(D3D12DDI_HHEAP hHeap, unsigned reason)
+{
+   struct d3d12_heap *heap = (struct d3d12_heap *)hHeap.pDrvPrivate;
+
+   if (heap != NULL)
+      heap->keylog_destroy_reason = reason;
 }
 
 HRESULT APIENTRY
@@ -1308,6 +1653,7 @@ d3d12_heap_create_embedded_with_extras(D3D12DDI_HDEVICE hDevice,
                      "%s: %s %p embedded heap %p map failed (HRESULT 0x%08x), "
                      "the embedded heap is released",
                      entry, owner_kind, owner, (void *)heap, (unsigned)hr);
+      heap->keylog_destroy_reason = PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK;
       d3d12_heap_destroy(hDevice, hHeap);
       return hr;
    }
@@ -1321,6 +1667,7 @@ d3d12_heap_create_embedded_with_extras(D3D12DDI_HDEVICE hDevice,
                      entry, owner_kind, owner, (void *)heap,
                      (unsigned long long)map_bytes, map_ptr);
       d3d12_heap_unmap(hDevice, hHeap);
+      heap->keylog_destroy_reason = PAN_WDDM_KEYLOG_HEAP_DESTROY_ROLLBACK;
       d3d12_heap_destroy(hDevice, hHeap);
       return E_OUTOFMEMORY;
    }

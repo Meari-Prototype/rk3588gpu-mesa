@@ -725,7 +725,7 @@ const char *rusticl_d3d11_shared_handle(void *resource, uint64_t *handle,
 const char *rusticl_d3d11_check_resource_device(void *resource, void *device);
 
 /* 关掉 CreateSharedHandle 给的 NT 句柄。导入得到的 BO 自己持有打开的引用，关句柄不
- * 影响它（src/vulkan/wsi/wsi_common_win32.cpp 的 wsi_win32_create_d3d11_image_mem） */
+ * 影响它（src/vulkan/wsi/wsi_win32_d3d11.cpp 的 wsi_win32_create_d3d11_image_mem） */
 void rusticl_d3d11_close_handle(uint64_t handle);
 
 /* ---- acquire 与 release 的同步 ------------------------------------------------

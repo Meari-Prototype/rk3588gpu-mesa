@@ -551,6 +551,77 @@ test_deferred_barrier_flush_real(void)
    fake_destroy(f);
 }
 
+/* Three-stream mode (state.force_all_streams, set by the D3D12 blt present,
+ * ISS-D12-LAYR-ON12-T525): the three predicates fall back to the "three streams
+ * per command buffer" values when force is true and are bit-identical to the
+ * single-stream optimisation when it is false. */
+static void
+test_three_stream_mode_predicates(void)
+{
+   const uint32_t comp = SQ_BIT(PANVK_SUBQUEUE_COMPUTE);
+
+   /* finish_cs: an empty, unsegmented stream is only ended in force mode. */
+   CHECK(!panvk_cs_stream_needs_end(true, false, false),
+         "empty stream without force: no end instructions");
+   CHECK(panvk_cs_stream_needs_end(true, false, true),
+         "empty stream with force: end instructions");
+   CHECK(panvk_cs_stream_needs_end(false, false, false) &&
+            panvk_cs_stream_needs_end(true, true, false),
+         "non-empty or segmented stream: end instructions without force");
+
+   /* Barrier source gate: narrowed only for compute-only buffers without
+    * force. */
+   CHECK(panvk_barrier_src_subqueue_gate(true, comp, false) == comp,
+         "compute-only without force keeps only the live subqueues");
+   CHECK(panvk_barrier_src_subqueue_gate(true, comp, true) == SQ_ALL,
+         "compute-only with force keeps every source subqueue");
+   CHECK(panvk_barrier_src_subqueue_gate(true, 0, true) == SQ_ALL,
+         "an empty compute-only buffer with force keeps every source "
+         "subqueue");
+   CHECK(panvk_barrier_src_subqueue_gate(false, comp, false) == SQ_ALL &&
+            panvk_barrier_src_subqueue_gate(false, comp, true) == SQ_ALL,
+         "graphics buffers keep every source subqueue either way");
+
+   /* Barrier destination: an empty VT/FRAG is only deferred without force. */
+   CHECK(panvk_barrier_dst_can_defer(true, false, false, false),
+         "empty primary destination without force is deferred");
+   CHECK(!panvk_barrier_dst_can_defer(true, false, false, true),
+         "empty primary destination with force is not deferred");
+   CHECK(!panvk_barrier_dst_can_defer(true, false, true, false) &&
+            !panvk_barrier_dst_can_defer(false, false, false, false) &&
+            !panvk_barrier_dst_can_defer(true, true, false, false),
+         "secondary, non-empty or segmented destinations are never deferred");
+}
+
+/* Real emit_barrier in three-stream mode: the same barrier that leaves VT/FRAG
+ * empty in test_deferred_barrier_flush_real writes its waits straight into the
+ * VT and FRAG streams, nothing is parked in pending. */
+static void
+test_three_stream_mode_barrier_real(void)
+{
+   struct fake_cmd *f = fake_create(false, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   struct panvk_cmd_buffer *c = f->c;
+
+   c->state.force_all_streams = true;
+   trigger_deferred_barrier(c);
+
+   CHECK(!cs_is_empty(&c->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].builder),
+         "force: the barrier writes into the VT stream");
+   CHECK(!cs_is_empty(&c->state.cs[PANVK_SUBQUEUE_FRAGMENT].builder),
+         "force: the barrier writes into the FRAG stream");
+   CHECK(c->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].pending_wait_subqueue_mask ==
+               0 &&
+            c->state.cs[PANVK_SUBQUEUE_FRAGMENT].pending_wait_subqueue_mask ==
+               0,
+         "force: nothing is parked in pending");
+   CHECK(builder_has_opcode(
+            &c->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].builder,
+            MALI_CS_OPCODE_SYNC_WAIT64),
+         "force: the VT stream waits for COMPUTE with a SYNC64_WAIT");
+
+   fake_destroy(f);
+}
+
 static void
 test_cross_cmdbuf_progress_ledger_real(void)
 {
@@ -1193,6 +1264,315 @@ test_event_cross_submit_order_real(void)
    fake_destroy(r);
 }
 
+/* Abstract view of one subqueue stream for the event reset deadlock check:
+ * event slot waits/writes and the barrier's progress adds/waits, in stream
+ * order. */
+enum abs_op_kind {
+   ABS_EV_WAIT,  /* SYNC_WAIT32 on an event slot: passes when slot > value */
+   ABS_EV_SET,   /* SYNC_SET32 on an event slot */
+   ABS_P_ADD,    /* SYNC_ADD64 on this subqueue's progress syncobj */
+   ABS_P_WAIT,   /* SYNC_WAIT64 on subqueue j's progress: j's adds >= target */
+};
+
+struct abs_op {
+   enum abs_op_kind kind;
+   uint32_t idx;     /* event slot, or progress subqueue */
+   uint64_t value;   /* compared/written value, or relative progress target */
+};
+
+#define ABS_MAX_OPS 64
+
+/* Decode the subset of instructions the event and barrier paths emit. The
+ * progress syncobj address comes from LOAD_MULTIPLE (subqueue context ->
+ * syncobjs) into scratch d0 plus ADD_IMMEDIATE64 by j * sizeof(sync64); the
+ * wait target is ADD_IMMEDIATE64 progress_seqno(j) + relative_sync_point into
+ * scratch d2. The event slot address is a MOVE48 into scratch d0. */
+static unsigned
+stream_abs_ops(struct cs_builder *b, uint64_t ev_base, struct abs_op *ops,
+               unsigned max_ops, bool *unknown)
+{
+   const uint32_t words =
+      (b->cur_chunk.buffer.cpu == b->root_chunk.buffer.cpu)
+         ? b->cur_chunk.pos
+         : b->root_chunk.size;
+   const uint64_t *code =
+      (b->cur_chunk.buffer.cpu == b->root_chunk.buffer.cpu)
+         ? b->cur_chunk.buffer.cpu
+         : b->root_chunk.buffer.cpu;
+   const uint32_t d0 = PANVK_CS_REG_SCRATCH_START;
+   const uint32_t d2 = PANVK_CS_REG_SCRATCH_START + 2;
+   enum { ADDR_NONE, ADDR_EVENT, ADDR_PROGRESS } addr_kind = ADDR_NONE;
+   uint64_t addr = 0;
+   uint32_t move32_val = 0;
+   int wait_sq = -1;
+   uint64_t wait_rel = 0;
+   unsigned n = 0;
+
+   *unknown = false;
+   for (uint32_t ip = 0; ip < words; ip++) {
+      pan_cast_and_unpack(&code[ip], CS_BASE, base);
+      struct abs_op op = {0};
+      bool emit = false;
+
+      switch (base.opcode) {
+      case MALI_CS_OPCODE_MOVE48: {
+         pan_cast_and_unpack(&code[ip], CS_MOVE48, instr);
+         if (instr.destination == d0) {
+            addr_kind = ADDR_EVENT;
+            addr = instr.immediate;
+         }
+         break;
+      }
+      case MALI_CS_OPCODE_MOVE32: {
+         pan_cast_and_unpack(&code[ip], CS_MOVE32, instr);
+         if (instr.destination == d2)
+            move32_val = instr.immediate;
+         break;
+      }
+      case MALI_CS_OPCODE_LOAD_MULTIPLE: {
+         pan_cast_and_unpack(&code[ip], CS_LOAD_MULTIPLE, instr);
+         if (instr.base_register == d0 &&
+             instr.address == PANVK_CS_REG_SUBQUEUE_CTX_START &&
+             instr.offset ==
+                offsetof(struct panvk_cs_subqueue_context, syncobjs)) {
+            addr_kind = ADDR_PROGRESS;
+            addr = 0;
+         } else if (instr.base_register <= d0 + 1 &&
+                    instr.base_register + util_last_bit(instr.mask) > d0) {
+            addr_kind = ADDR_NONE;
+         }
+         break;
+      }
+      case MALI_CS_OPCODE_ADD_IMMEDIATE64: {
+         pan_cast_and_unpack(&code[ip], CS_ADD_IMM64, instr);
+         if (instr.destination == d0 && instr.source == d0 &&
+             addr_kind == ADDR_PROGRESS) {
+            addr += instr.immediate;
+         } else if (instr.destination == d2 &&
+                    instr.source >= PANVK_CS_REG_PROGRESS_SEQNO_START &&
+                    instr.source < PANVK_CS_REG_PROGRESS_SEQNO_START +
+                                      2 * PANVK_SUBQUEUE_COUNT) {
+            wait_sq = (int)(instr.source - PANVK_CS_REG_PROGRESS_SEQNO_START) / 2;
+            wait_rel = (uint64_t)instr.immediate;
+         }
+         break;
+      }
+      case MALI_CS_OPCODE_SYNC_ADD64:
+         if (addr_kind == ADDR_PROGRESS) {
+            op = (struct abs_op){ABS_P_ADD,
+                                 (uint32_t)(addr / sizeof(struct panvk_cs_sync64)),
+                                 0};
+            emit = true;
+         }
+         break;
+      case MALI_CS_OPCODE_SYNC_WAIT64:
+         if (addr_kind == ADDR_PROGRESS && wait_sq >= 0) {
+            op = (struct abs_op){ABS_P_WAIT,
+                                 (uint32_t)(addr / sizeof(struct panvk_cs_sync64)),
+                                 wait_rel};
+            emit = (int)op.idx == wait_sq;
+            *unknown |= !emit;
+         }
+         break;
+      case MALI_CS_OPCODE_SYNC_SET32:
+      case MALI_CS_OPCODE_SYNC_WAIT32:
+         if (addr_kind == ADDR_EVENT && addr >= ev_base &&
+             addr < ev_base + PANVK_SUBQUEUE_COUNT * sizeof(struct panvk_cs_sync32)) {
+            op = (struct abs_op){
+               base.opcode == MALI_CS_OPCODE_SYNC_WAIT32 ? ABS_EV_WAIT : ABS_EV_SET,
+               (uint32_t)((addr - ev_base) / sizeof(struct panvk_cs_sync32)),
+               move32_val};
+            emit = true;
+         } else {
+            *unknown = true;
+         }
+         break;
+      default:
+         break;
+      }
+
+      if (emit) {
+         if (n == max_ops) {
+            *unknown = true;
+            return n;
+         }
+         ops[n++] = op;
+      }
+   }
+
+   return n;
+}
+
+/* Worst-case scheduling for one priority order: the highest-priority stream
+ * that can make progress runs as far as it can, then scheduling restarts from
+ * the top. Returns false on deadlock with the blocked op of every stream in
+ * why. Event slots start set (the event was signaled by an earlier command
+ * buffer). */
+static bool
+abs_run(struct abs_op ops[PANVK_SUBQUEUE_COUNT][ABS_MAX_OPS],
+        const unsigned n[PANVK_SUBQUEUE_COUNT],
+        const uint32_t order[PANVK_SUBQUEUE_COUNT], char *why, size_t why_sz)
+{
+   unsigned ip[PANVK_SUBQUEUE_COUNT] = {0};
+   uint64_t slots[PANVK_SUBQUEUE_COUNT] = {1, 1, 1};
+   uint64_t adds[PANVK_SUBQUEUE_COUNT] = {0};
+
+   for (;;) {
+      bool progressed = false;
+
+      for (uint32_t k = 0; k < PANVK_SUBQUEUE_COUNT && !progressed; k++) {
+         const uint32_t s = order[k];
+
+         while (ip[s] < n[s]) {
+            const struct abs_op *op = &ops[s][ip[s]];
+
+            if (op->kind == ABS_EV_WAIT && !(slots[op->idx] > op->value))
+               break;
+            if (op->kind == ABS_P_WAIT && adds[op->idx] < op->value)
+               break;
+            if (op->kind == ABS_EV_SET)
+               slots[op->idx] = op->value;
+            if (op->kind == ABS_P_ADD)
+               adds[s]++;
+            ip[s]++;
+            progressed = true;
+         }
+      }
+
+      bool done = true;
+      for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++)
+         done &= ip[s] == n[s];
+      if (done)
+         return true;
+
+      if (!progressed) {
+         size_t off = 0;
+         for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT && off < why_sz; s++) {
+            if (ip[s] == n[s])
+               continue;
+            const struct abs_op *op = &ops[s][ip[s]];
+            off += snprintf(why + off, why_sz - off,
+                            " subqueue %u blocked at op %u (%s idx %u value %" PRIu64
+                            ", slots %" PRIu64 "/%" PRIu64 "/%" PRIu64 ");",
+                            s, ip[s],
+                            op->kind == ABS_EV_WAIT ? "event wait" : "progress wait",
+                            op->idx, op->value, slots[0], slots[1], slots[2]);
+         }
+         return false;
+      }
+   }
+}
+
+static void
+test_event_reset_after_wait_real(void)
+{
+   /* The UE split-barrier tail that hung Satisfactory on Vulkan:
+    *   vkCmdWaitEvents2(E, src=VERTEX_INPUT, dst=FS|CS|TS|MS)
+    *   vkCmdResetEvent(E, ALL_COMMANDS)
+    * in one command buffer, with E set by an earlier one. FRAG and COMPUTE
+    * wait on E's VT slot; the reset must not clear any slot before every
+    * other subqueue has passed its wait. Before the fix VT cleared its slot
+    * right after its own wait, FRAG/COMPUTE stayed in SYNC_WAIT32 and the job
+    * timed out. Every priority order must finish. */
+   const uint32_t orders[6][PANVK_SUBQUEUE_COUNT] = {
+      {0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0},
+   };
+   struct fake_cmd *f = fake_create(true, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   struct panvk_cmd_buffer *c = f->c;
+   struct fake_event ev;
+   VkEvent eh = fake_event_handle(f, &ev);
+   VkCommandBuffer ch = fake_cmd_handle(f);
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
+                      VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+
+   panvk_per_arch(CmdWaitEvents2)(ch, 1, &eh, &info);
+   panvk_per_arch(CmdResetEvent2)(ch, eh, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+
+   struct abs_op ops[PANVK_SUBQUEUE_COUNT][ABS_MAX_OPS];
+   unsigned n[PANVK_SUBQUEUE_COUNT];
+   for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
+      bool unknown = false;
+      n[s] = stream_abs_ops(panvk_get_cs_builder(c, s), 0x300000, ops[s],
+                            ABS_MAX_OPS, &unknown);
+      CHECK(!unknown, "subqueue %u: undecodable sync op in the stream", s);
+
+      unsigned ev_writes = 0;
+      for (unsigned i = 0; i < n[s]; i++) {
+         if (ops[s][i].kind == ABS_EV_SET) {
+            CHECK(ops[s][i].idx == s && ops[s][i].value == 0,
+                  "subqueue %u must only clear its own slot (slot %u value %"
+                  PRIu64 ")", s, ops[s][i].idx, ops[s][i].value);
+            ev_writes++;
+         }
+         if (ops[s][i].kind == ABS_P_ADD)
+            CHECK(ops[s][i].idx == s,
+                  "subqueue %u must only add to its own progress (got %u)", s,
+                  ops[s][i].idx);
+      }
+      CHECK(ev_writes == 1, "subqueue %u must clear its slot once (got %u)", s,
+            ev_writes);
+   }
+   CHECK(n[PANVK_SUBQUEUE_FRAGMENT] > 0 && ops[PANVK_SUBQUEUE_FRAGMENT][0].kind ==
+            ABS_EV_WAIT &&
+            ops[PANVK_SUBQUEUE_FRAGMENT][0].idx == PANVK_SUBQUEUE_VERTEX_TILER,
+         "FRAG must first wait on the event's VT slot");
+   CHECK(n[PANVK_SUBQUEUE_COMPUTE] > 0 && ops[PANVK_SUBQUEUE_COMPUTE][0].kind ==
+            ABS_EV_WAIT &&
+            ops[PANVK_SUBQUEUE_COMPUTE][0].idx == PANVK_SUBQUEUE_VERTEX_TILER,
+         "COMPUTE must first wait on the event's VT slot");
+
+   for (unsigned o = 0; o < ARRAY_SIZE(orders); o++) {
+      char why[512] = "";
+      const bool ok = abs_run(ops, n, orders[o], why, sizeof(why));
+      CHECK(ok, "order %u/%u/%u deadlocks:%s", orders[o][0], orders[o][1],
+            orders[o][2], why);
+   }
+
+   fake_destroy(f);
+
+   /* Same shape across command buffers: the wait was recorded earlier and
+    * this command buffer only resets. VT/FRAG are empty here; the reset must
+    * still make every subqueue wait for the others (their streams run after
+    * their earlier work, where the waits are). */
+   struct fake_cmd *r = fake_create(true, VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   struct fake_event rev;
+   VkEvent reh = fake_event_handle(r, &rev);
+   panvk_per_arch(CmdResetEvent2)(fake_cmd_handle(r), reh,
+                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+   for (uint32_t s = 0; s < PANVK_SUBQUEUE_COUNT; s++) {
+      struct abs_op rops[ABS_MAX_OPS];
+      bool unknown = false;
+      const unsigned rn = stream_abs_ops(panvk_get_cs_builder(r->c, s), 0x300000,
+                                         rops, ABS_MAX_OPS, &unknown);
+      uint32_t waited = 0;
+      int clear_at = -1;
+
+      for (unsigned i = 0; i < rn; i++) {
+         if (rops[i].kind == ABS_P_WAIT && clear_at < 0)
+            waited |= BITFIELD_BIT(rops[i].idx);
+         if (rops[i].kind == ABS_EV_SET)
+            clear_at = (int)i;
+      }
+      CHECK(!unknown && clear_at >= 0,
+            "cross-cmdbuf reset: subqueue %u must clear its slot", s);
+      CHECK(waited == (SQ_ALL & ~SQ_BIT(s)),
+            "cross-cmdbuf reset: subqueue %u must wait for the other two "
+            "subqueues before clearing its slot (waited 0x%x)", s, waited);
+   }
+   fake_destroy(r);
+}
+
 static void
 test_mesh_xfb_gs_entry_flush_real(void)
 {
@@ -1475,6 +1855,12 @@ real_env_init(void)
 
    real_offline.dev.kmod.dev = &real_offline.kmod_dev;
    real_offline.dev.kmod.vm = &real_vm;
+#ifdef PAN_WDDM
+   /* 真设备在 panvk_vX_device.c 里初始化私有 BO 的延迟释放表；这里的设备是手搭
+    * 的，补上，否则建 BO 前顺手回收（panvk_priv_bo_retire_flush）会遍历全零的
+    * 链表头。 */
+   panvk_retire_init(&real_offline.dev.retire);
+#endif
    real_offline.pdev.compute_core_mask = 1;
    real_offline.dev.csf.sb.count = 8;
    real_offline.dev.csf.sb.all_mask = 0xff;
@@ -1786,9 +2172,12 @@ main(void)
    test_cross_cmdbuf_timestamp_masks();
    test_timestamp_slot_emitter_real();
    test_deferred_barrier_flush_real();
+   test_three_stream_mode_predicates();
+   test_three_stream_mode_barrier_real();
    test_cross_cmdbuf_progress_ledger_real();
    test_event_commands_real();
    test_event_cross_submit_order_real();
+   test_event_reset_after_wait_real();
    test_mesh_xfb_gs_entry_flush_real();
    test_secondary_progress_propagation_real();
    test_blocker1_real_dispatch_paths();

@@ -6,7 +6,7 @@
 /*
  * VideoVp9State.h --
  *    VP9 解码器状态的纯逻辑。入口（解码器公共层 vcore_decode.cpp 的建块与
- *    结束帧，D3D11 与 D3D9 两侧共用）用本头做六件事：
+ *    vcore_decode_vp9.cpp 的结束帧，D3D11 与 D3D9 两侧共用）用本头做六件事：
  *      1. 一帧的缓冲集合核对：图像参数一份、片控制恰 1 项、码流一份；量化矩阵
  *         与其它类型拒绝；片控制多于 1 项拒绝。判定是三种格式共用的
  *         CheckBufferSet（VideoDecoderState.h），本头只给 VP9 的规则。

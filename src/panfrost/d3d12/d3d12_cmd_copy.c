@@ -42,6 +42,7 @@
 
 #include "d3d12_cmd_copy.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_bundle.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
@@ -206,7 +207,7 @@ copy_buffer_region_common(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    if (!d3d12_cmd_list_track_reserved_write(hCommandList, entry, dst_resource))
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_buffer == NULL) {
       D3D12_LOG_ONCE("no command copy backend",
                      "%s: command list %p: this build has no command copy "
                      "backend, the copy is not recorded",
@@ -221,7 +222,7 @@ copy_buffer_region_common(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
     * 的图形或计算路径时同样跳过。没有谓词时两个区间函数都不调后端。 */
    begun = predicated &&
            d3d12_cmd_predicate_begin(list, hCommandList, dev, cmdbuf, true);
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_offset,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_offset,
                                       src_buffer, src_offset, num_bytes);
    d3d12_cmd_predicate_end(hCommandList, dev, cmdbuf, begun);
    if (FAILED(hr)) {
@@ -293,7 +294,7 @@ resource_copy_buffers(D3D12DDI_HCOMMANDLIST hCommandList,
    num_bytes = dst_desc->Width < src_desc->Width ? dst_desc->Width
                                                  : src_desc->Width;
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_buffer == NULL) {
       D3D12_LOG_ONCE("no command copy backend",
                      "pfnResourceCopy: command list %p: this build has no "
                      "command copy backend, the copy is not recorded",
@@ -301,7 +302,7 @@ resource_copy_buffers(D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_base,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_base,
                                       src_buffer, src_base, num_bytes);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend copy failed",
@@ -405,7 +406,7 @@ resource_copy_feedback(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    region.extent[1] = (uint32_t)info.padded_height;
    region.extent[2] = 1;
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
       D3D12_LOG_ONCE("no command copy image backend",
                      "%s: command list %p: no command copy image backend, "
                      "the feedback copy is not recorded",
@@ -413,7 +414,7 @@ resource_copy_feedback(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_copy_image(dev, cmdbuf, src_resource->texture.image,
+   hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src_resource->texture.image,
                                     dst_resource->texture.image, 1, &region);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend feedback copy image failed",
@@ -569,7 +570,7 @@ resource_copy_textures(D3D12DDI_HCOMMANDLIST hCommandList,
       }
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_image == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_image == NULL) {
       D3D12_LOG_ONCE("no command copy image backend",
                      "pfnResourceCopy: command list %p: this build has no "
                      "command copy image backend, the copy is not recorded",
@@ -578,7 +579,7 @@ resource_copy_textures(D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_copy_image(dev, cmdbuf, src_image, dst_image,
+   hr = dev->backend->cmd->cmd_copy_image(dev, cmdbuf, src_image, dst_image,
                                      region_count, regions);
    free(regions);
    if (FAILED(hr)) {
@@ -730,7 +731,7 @@ d3d12_cmd_list_write_buffer_immediate(
       /* MARKER_OUT 先录一条全局屏障：这一项之前的命令全部完成，写与读对
        * 后续命令与 CPU 可见（常量与关闭列表的那条相同）。 */
       if (mode == D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT) {
-         if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+         if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
             D3D12_LOG_ONCE("no command barrier backend",
                            "pfnWriteBufferImmediate: command list %p: this "
                            "build has no command barrier backend, the MARKER_OUT "
@@ -739,7 +740,7 @@ d3d12_cmd_list_write_buffer_immediate(
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return;
          }
-         hr = dev->backend->cmd_barrier(
+         hr = dev->backend->cmd->cmd_barrier(
             dev, cmdbuf, D3D12_CMD_STAGE_ALL_COMMANDS,
             D3D12_CMD_ACCESS_MEMORY_WRITE,
             D3D12_CMD_STAGE_ALL_COMMANDS | D3D12_CMD_STAGE_HOST,
@@ -805,7 +806,7 @@ d3d12_cmd_list_write_buffer_immediate(
                                                reserved))
          return;
 
-      if (dev->backend == NULL || dev->backend->cmd_update_buffer == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_update_buffer == NULL) {
          D3D12_LOG_ONCE("no command update backend",
                         "pfnWriteBufferImmediate: command list %p: this build "
                         "has no command update backend, the write of pParams[%u]"
@@ -816,7 +817,7 @@ d3d12_cmd_list_write_buffer_immediate(
       }
       /* 数据指针直接指向调用方的参数数组：后端在录制时同步复制，调用返回后
        * 数组就归调用方了（假后端的记录不复制数据，单测在返回前核对）。 */
-      hr = dev->backend->cmd_update_buffer(dev, cmdbuf, buffer, offset,
+      hr = dev->backend->cmd->cmd_update_buffer(dev, cmdbuf, buffer, offset,
                                            sizeof(param->Value), &param->Value);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("backend update failed",

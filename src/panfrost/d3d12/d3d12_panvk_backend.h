@@ -14,7 +14,8 @@
  * 包含方：d3d12_device_panvk.c（填后端表）与实现各项的 *_panvk.c。定义文件包含
  * 本头之后，定义与原型的签名不一致时编译失败；后端表的成员类型与原型不一致时，
  * d3d12_device_panvk.c 的初始化同样编译失败。因此后端表某一项改签名时，只改
- * d3d12_device.h 的成员、本头的原型与定义三处，编译器核对三处是否一致。
+ * 那一项所在的表头（主表 d3d12_device_backend.h 或五个子表头之一）的成员、本头的
+ * 原型与定义三处，编译器核对三处是否一致。
  *
  * 本头只给 libd3d12_panvk_dev 那一份静态库用（src/panfrost/d3d12/meson.build）：
  * 它引 PanVK 的接口头与 Vulkan 头，设备模块与不带 PanVK 的单测不包含它。
@@ -103,8 +104,8 @@ d3d12_panvk_has_device(const struct d3d12_device *dev, const char *entry)
 /* ---- 补丁描述的换算 -------------------------------------------------------- */
 
 /* 补丁项由前端填（d3d12_device.h 的 struct d3d12_istat_op）、由 PanVK 按同布局读
- * （panvk_d3d12.h 的 struct panvk_d3d12_istat_op）：下面换算补丁描述时把指向补丁项
- * 数组的指针直接转型。字段错开一格就会写错推常量或顶点槽，因此在编译期逐字段钉住；
+ * （panvk_d3d12_core.h 的 struct panvk_d3d12_istat_op，经 panvk_d3d12.h 包含）：
+ * 下面换算补丁描述时把指向补丁项数组的指针直接转型。字段错开一格就会写错推常量或顶点槽，因此在编译期逐字段钉住；
  * 两边的头改了一处而没改另一处时编译失败。四个字段都是 32 位整数，与指针的宽度
  * 无关，各个目标上都成立。 */
 #define D3D12_ISTAT_ASSERT_OP_FIELD(field)                                     \
@@ -248,8 +249,22 @@ d3d12_panvk_sample_count(uint32_t sample_count)
  * 声明并取它作默认表。 */
 extern const struct d3d12_device_backend d3d12_device_backend_panvk;
 
-/* 以下各节的原型与 d3d12_device.h 中 struct d3d12_device_backend 的同名成员
- * 一一对应，行为与调用条件写在那里与各定义文件的文件头注释里。 */
+/* 编译设备的建法（d3d12_device_panvk.c）：离线编译设备（d3d12_compile_device.c）的
+ * 后端建立入口，不是后端表的成员。与 d3d12_device.c 的 pfnCreateDevice 的后端各步
+ * 相同，区别只在第 1 步：kmod 设备由调用方在离线传输上建好、经 preset_kmod_device
+ * 交进来，本入口不读运行时句柄与两张回调表；也没有预留地址范围那一步。
+ *
+ * 建成之后 dev->backend 指向 PanVK 后端表、dev->kmod_device 为 NULL（交进内部物理
+ * 设备，由它的销毁路径删除）、dev->instance/physical_device/logical_device 三项
+ * 非空、零顶点缓冲已分配，四套内部绑定布局登记在 d3d12_shader_panvk.c 的表里。
+ * 任一步失败时按建立的逆序拆掉已建成的部分并返回该步的 HRESULT；kmod 设备若还没
+ * 交出去（物理设备的结构都无法创建出来），仍归调用方，dev->kmod_device 保持非空。 */
+HRESULT
+d3d12_panvk_device_create_with_preset(struct d3d12_device *dev,
+                                      struct pan_kmod_dev *preset_kmod_device);
+
+/* 以下各节的原型与后端表（主表 d3d12_device_backend.h 与 d3d12_<域>_backend.h 的五个
+ * 子表）的同名成员一一对应，行为与调用条件写在那里与各定义文件的文件头注释里。 */
 
 /* 内存（d3d12_memory_panvk.c）。 */
 HRESULT
@@ -284,6 +299,44 @@ d3d12_panvk_memory_offer(struct d3d12_device *dev, void *memory,
 HRESULT
 d3d12_panvk_memory_reclaim(struct d3d12_device *dev, void *memory);
 
+/* 打开（memory_open）、分配日志的属主（memory_set_log_owner）与按给定地址导入
+ * （memory_import_at）三项，次序同 d3d12_device_backend.h 的成员。定义文件与装表处
+ * （d3d12_device_panvk.c）都包含本头，签名不一致时编译失败。 */
+HRESULT
+d3d12_panvk_memory_open(struct d3d12_device *dev, uint32_t h_allocation,
+                        uint64_t size, uint64_t va_alignment,
+                        uint32_t vk_memory_properties, bool no_mmap,
+                        void **out_memory, uint64_t *out_address);
+
+void
+d3d12_panvk_memory_set_log_owner(struct d3d12_device *dev, void *memory,
+                                 uint64_t owner);
+
+HRESULT
+d3d12_panvk_memory_import_at(struct d3d12_device *dev, uint32_t h_allocation,
+                             void *h_rt_resource, uint64_t size,
+                             uint64_t address, uint64_t va_alignment,
+                             uint32_t vk_memory_properties,
+                             bool runtime_residency, void **out_memory,
+                             uint64_t *out_address, bool *out_allocation_owned);
+
+/* 导入（memory_import_ex）与两个地址堆的统计（address_stats），主表末尾两项，
+ * 都在 d3d12_memory_panvk.c：应用堆从数据窗取地址，交回取址来源与失败原因、
+ * 水位。 */
+bool
+d3d12_panvk_address_stats(struct d3d12_device *dev, bool with_largest_free,
+                          struct d3d12_address_stats *out);
+
+HRESULT
+d3d12_panvk_memory_import_ex(struct d3d12_device *dev, uint32_t h_allocation,
+                             void *h_rt_resource, uint64_t size,
+                             uint64_t address, uint64_t va_alignment,
+                             uint32_t vk_memory_properties,
+                             bool runtime_residency, void **out_memory,
+                             uint64_t *out_address, bool *out_allocation_owned,
+                             bool app_data,
+                             struct d3d12_memory_import_info *out_info);
+
 /* 着色器与图形着色器（d3d12_shader_panvk.c）。按设备取四套布局的
  * d3d12_panvk_layouts_get 声明在 d3d12_panvk_layouts.h。 */
 HRESULT
@@ -300,6 +353,19 @@ d3d12_panvk_shader_compile(struct d3d12_device *dev, const void *spirv,
 
 void
 d3d12_panvk_shader_destroy(struct d3d12_device *dev, void *shader);
+
+/* 着色器序列化两项（d3d12_shader_panvk.c，模块文档
+ * rk3588gpu-win/docs/d3d12/cache/shader-cache/）：装进后端表的 shader_serialize 与
+ * shader_deserialize，转给 panvk_d3d12.h 着色器缓存一节的
+ * panvk_d3d12_shader_serialize / _deserialize。设备或内部逻辑设备不在时写一行
+ * 原因、返回 E_FAIL；其余返回码经 d3d12_panvk_hr 折算。 */
+HRESULT
+d3d12_panvk_shader_serialize(struct d3d12_device *dev, void *shader,
+                             struct blob *out);
+
+HRESULT
+d3d12_panvk_shader_deserialize(struct d3d12_device *dev, const void *data,
+                               size_t size, void **out_shader);
 
 HRESULT
 d3d12_panvk_gfx_shader_compile(struct d3d12_device *dev,
@@ -788,7 +854,7 @@ d3d12_panvk_draw_dsv_formats(uint32_t dxgi_format, VkFormat *depth,
                              VkFormat *stencil);
 
 /* 稀疏一节（d3d12_tile_panvk.c，模块文档 rk3588gpu-win/docs/d3d12/tiled/reserved/ 与
- * rk3588gpu-win/docs/d3d12/tiled/tile-mappings/）。原型与 d3d12_device.h 的同名成员一一对应，
+ * rk3588gpu-win/docs/d3d12/tiled/tile-mappings/）。原型与 d3d12_sparse_backend.h 的同名成员一一对应，
  * 行为与调用条件写在那里。 */
 HRESULT
 d3d12_panvk_sparse_buffer_create(struct d3d12_device *dev, uint32_t usage,

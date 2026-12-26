@@ -18,15 +18,23 @@
 #include <windows.h>
 
 #include "util/u_win32_crt.h"
+#ifdef PAN_WDDM
+#include "kmod/pan_wddm_keylog.h"
+#endif
 
 BOOL WINAPI
 DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
    (void)instance;
-   (void)reserved;
 
    if (reason == DLL_PROCESS_ATTACH)
       util_win32_crt_report_to_stderr();
+#ifdef PAN_WDDM
+   else if (reason == DLL_PROCESS_DETACH && reserved == NULL)
+      pan_wddm_keylog_detach();
+#else
+   (void)reserved;
+#endif
 
    return TRUE;
 }

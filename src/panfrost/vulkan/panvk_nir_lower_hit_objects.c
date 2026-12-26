@@ -23,6 +23,9 @@
  * execute_shader 要按组句柄分派最近命中或未命中，需要管线与状态变量：
  * trace_ray 复用 trace_ray 降低的两段（写状态变量 + 遍历），随后把状态拷进命中
  * 对象；execute_shader 把命中对象拷回状态变量再调着色那一段，空对象不跑。
+ * 这两类的降低（panvk_nir_lower_hit_object_calls）在 panvk_nir_rt_pipeline.c，用
+ * 的是那里的遍历与着色两段；本文件给它字段读写的两个函数
+ * （panvk_nir_rt_hit_object_store_state、panvk_nir_rt_hit_object_load_state）。
  *
  * 从光线查询记出的命中对象没有实例地址（rq_load 不提供）：它的实例号与自定义号
  * 按光线查询的已提交值记下，执行时由状态变量交给最近命中；物体空间的读取方法与
@@ -774,57 +777,6 @@ panvk_nir_lower_hit_objects(nir_shader *shader,
                                     nir_metadata_control_flow, &ctx);
 }
 
-/* ===== 整条管线：trace_ray 与 execute_shader ===== */
-
-static nir_intrinsic_instr *
-panvk_hit_object_find_call(nir_function_impl *impl)
-{
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-
-         if (intr->intrinsic == nir_intrinsic_hit_object_trace_ray ||
-             intr->intrinsic == nir_intrinsic_hit_object_execute_shader)
-            return intr;
-      }
-   }
-
-   return NULL;
-}
-
-/* hit_object_trace_ray 的操作数：对象、加速结构、标志、掩码、两个下标（打包在
- * uvec2）、未命中下标、起点、tmin、方向、tmax、载荷。两个下标按 trace_ray 的
- * 同一掩码截位。 */
-static void
-panvk_hit_object_trace_ray(nir_builder *b, nir_intrinsic_instr *intr,
-                           const struct panvk_nir_rt_trace_opts *opts,
-                           nir_deref_instr *object)
-{
-   struct panvk_nir_rt_state *state = opts->state;
-   nir_def *sbt = intr->src[4].ssa;
-   const struct panvk_rt_trace_ray_args args = {
-      .accel = intr->src[1].ssa,
-      .flags = intr->src[2].ssa,
-      .cull_mask = intr->src[3].ssa,
-      .sbt_offset = nir_iand_imm(b, nir_channel(b, sbt, 0), 0xfu),
-      .sbt_stride = nir_iand_imm(b, nir_channel(b, sbt, 1), 0xfu),
-      .miss_index = nir_iand_imm(b, intr->src[5].ssa, 0xffffu),
-      .origin = intr->src[6].ssa,
-      .tmin = intr->src[7].ssa,
-      .dir = intr->src[8].ssa,
-      .tmax = intr->src[9].ssa,
-      .payload = intr->src[10].ssa,
-   };
-
-   panvk_nir_rt_trace_ray_set_args(b, state, &args);
-   panvk_nir_rt_trace_ray_traverse(b, opts);
-
-   panvk_nir_rt_hit_object_store_state(b, object, state);
-}
-
 /* 命中对象拷回状态变量：空对象取零值，读写它没有副作用。执行前把命中属性写回命中
  * 属性区（最近命中按那一块读命中属性）。载荷基址取调用方交来的值。返回命中对象的
  * 种类，调用方据此决定要不要跑着色、以及按哪一类表项跑。
@@ -882,53 +834,4 @@ panvk_nir_rt_hit_object_load_state(nir_builder *b, nir_deref_instr *object,
    panvk_hit_object_attributes_copy_out(b, object, state);
 
    return kind;
-}
-
-/* hit_object_execute_shader（单体路径）：把命中对象拷回状态变量，再在非空时按状态
- * 变量分派最近命中或未命中。拷回不做条件分支：最近命中或未命中的内联代码写在条件
- * 里，状态变量与载荷基址在条件之外一次写定。 */
-static void
-panvk_hit_object_execute_shader(nir_builder *b, nir_intrinsic_instr *intr,
-                                const struct panvk_nir_rt_trace_opts *opts,
-                                nir_deref_instr *object)
-{
-   struct panvk_nir_rt_state *state = opts->state;
-   nir_def *kind = panvk_nir_rt_hit_object_load_state(b, object, state,
-                                                      intr->src[1].ssa);
-
-   nir_push_if(b, nir_ine_imm(b, kind, PANVK_HIT_OBJECT_EMPTY));
-   {
-      panvk_nir_rt_trace_ray_shade(b, opts, nir_load_var(b, state->flags));
-   }
-   nir_pop_if(b, NULL);
-}
-
-void
-panvk_nir_lower_hit_object_calls(nir_shader *shader,
-                                 const struct panvk_nir_rt_trace_opts *opts)
-{
-   nir_intrinsic_instr *intr;
-
-   /* execute_shader 会内联最近命中或未命中阶段，那些阶段里可能还有命中对象
-    * （最近的命中里再发一条光线的写法）。每轮只降一条、从头再扫；轮数有界，
-    * 上限按阶段数的常见量级给出，超过时留给后端报未处理的指令。 */
-   for (unsigned round = 0; round < 64; round++) {
-      intr = panvk_hit_object_find_call(nir_shader_get_entrypoint(shader));
-
-      if (intr == NULL)
-         return;
-
-      nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
-
-      nir_deref_instr *object = nir_src_as_deref(intr->src[0]);
-
-      assert(object != NULL);
-
-      if (intr->intrinsic == nir_intrinsic_hit_object_trace_ray)
-         panvk_hit_object_trace_ray(&b, intr, opts, object);
-      else
-         panvk_hit_object_execute_shader(&b, intr, opts, object);
-
-      nir_instr_remove(&intr->instr);
-   }
 }

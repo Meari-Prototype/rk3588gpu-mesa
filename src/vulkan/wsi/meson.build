@@ -39,6 +39,9 @@ endif
 
 if with_platform_windows
   files_vulkan_wsi += files('wsi_common_win32.cpp')
+  # rk3588gpu-win：wsi_common_win32.cpp 的自有部分，与它同条件编入
+  files_vulkan_wsi += files('wsi_win32_d3d11.cpp', 'wsi_win32_fse.cpp', 'wsi_win32_hdr.cpp',
+                            'wsi_win32_pwait.cpp', 'wsi_win32_surface.cpp')
   platform_deps += dep_dxheaders
 else
   files_vulkan_wsi += files('wsi_common_headless.c')

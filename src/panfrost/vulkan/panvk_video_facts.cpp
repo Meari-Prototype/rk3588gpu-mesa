@@ -17,8 +17,9 @@
  *      的 REG_DWORD，归类与公共层 VideoCaps.h 的 SwitchKind 同值。
  *   4. 实验开关 RK_VK_VIDEO（不设与其它取值不影响，只有 "0" 关闭全部视频能力）。
  *
- * 不再枚举适配器、不按名取 gdi32：PanVK 已按 LUID 打开适配器，适配器句柄与传输
- * 表就在 kmod 设备里（D3D12 一侧的做法是因为它的适配器对象没有 LUID）。
+ * 不再枚举适配器、不按名取 gdi32：PanVK 已按 LUID 打开适配器，查询与 Escape 经
+ * kmod 公开头的入口在这个设备上发（pan_wddm_kmod_query_adapter_info、
+ * pan_wddm_kmod_adapter_escape；D3D12 一侧的做法是因为它的适配器对象没有 LUID）。
  *
  * 读失败的项按"没有"处理（节点序 0、开关 kind = MISSING、e08_ok 假），失败的
  * 步骤与原因记在事实里，读完写一行汇总。不是 KMT 传输（D3D12 的内部设备，它的
@@ -34,18 +35,22 @@
 
 #include "util/log.h"
 
-/* pan_wddm_kmod_priv.h 与 pan_wddm_xport.h 会带进 windows.h 与 d3dkmthk.h
- * （同 kmod 的约定）。两份头没有 extern "C" 守卫，不能整体按 C 链接包含（它们带进
- * 的 util 头有模板）；本文件只读设备结构与传输表，Escape 经传输表的函数指针调用，
- * 不按名字调 kmod 的 C 入口。 */
+/* 只经 kmod 公开头的入口查适配器、发 Escape，不读设备结构、不碰传输表。
+ * 节点元数据与注册表查询的 WDK 布局由本文件自己填（windows.h、d3dkmthk.h）；
+ * RKGPU_ESC_VIDEO_STATE 取自主仓库 driver/ 的契约头。pan_wddm_kmod.h 自带
+ * extern "C" 守卫，包含它不用另包一层（它带进的 util 头有模板，不能整体按 C 链接）。 */
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "lib/kmod/pan_wddm_kmod_priv.h"
-#include "lib/kmod/pan_wddm_xport.h"
+#include <windows.h>
+#include <winternl.h>      /* NTSTATUS（d3dkmthk.h 用它但自己不定义） */
+#include <d3dkmthk.h>
+
+#include "rk3588gpu_wddm.h"   /* RKGPU_ESC_VIDEO_STATE */
+#include "lib/kmod/pan_wddm_kmod.h"
 
 /* 节点元数据里 FriendlyName 的长度（DXGK_MAX_METADATA_NAME_LENGTH）。 */
 #define PANVK_VIDEO_NODE_NAME_MAX 32
@@ -67,13 +72,12 @@ static unsigned panvk_video_e08_fail_calls;
 static unsigned panvk_video_env_unknown_calls;
 
 static struct panvk_video_switch_fact
-panvk_video_read_switch(struct pan_wddm_kmod_dev *wdev, const WCHAR *name)
+panvk_video_read_switch(struct pan_kmod_dev *dev, const WCHAR *name)
 {
    struct {
       D3DDDI_QUERYREGISTRY_INFO info;
       BYTE extra[8];
    } q;
-   D3DKMT_QUERYADAPTERINFO query;
    struct panvk_video_switch_fact out = {
       .kind = PANVK_VIDEO_SWITCH_CALL_FAILED,
       .value = 0,
@@ -87,13 +91,8 @@ panvk_video_read_switch(struct pan_wddm_kmod_dev *wdev, const WCHAR *name)
    q.info.PhysicalAdapterIndex = 0;
    memcpy(q.info.ValueName, name, (wcslen(name) + 1) * sizeof(WCHAR));
 
-   memset(&query, 0, sizeof(query));
-   query.hAdapter = wdev->hAdapter;
-   query.Type = KMTQAITYPE_QUERYREGISTRY;
-   query.pPrivateDriverData = &q;
-   query.PrivateDriverDataSize = sizeof(q);
-
-   nt = wdev->xport->query_adapter_info(wdev->xctx, &query);
+   nt = pan_wddm_kmod_query_adapter_info(dev, KMTQAITYPE_QUERYREGISTRY, &q,
+                                         (uint32_t)sizeof(q));
    if (nt != 0) {
       if ((uint32_t)nt == 0xc0000034u) /* STATUS_OBJECT_NAME_NOT_FOUND */
          out.kind = PANVK_VIDEO_SWITCH_MISSING;
@@ -126,7 +125,7 @@ panvk_video_read_switch(struct pan_wddm_kmod_dev *wdev, const WCHAR *name)
 }
 
 static void
-panvk_video_read_nodes(struct pan_wddm_kmod_dev *wdev,
+panvk_video_read_nodes(struct pan_kmod_dev *dev,
                        struct panvk_video_facts *out)
 {
    struct VcoreCNodeMap map;
@@ -135,7 +134,6 @@ panvk_video_read_nodes(struct pan_wddm_kmod_dev *wdev,
    out->nodes_read = 1;
 
    for (unsigned ordinal = 1; ordinal < PANVK_VIDEO_NODE_QUERY_MAX; ordinal++) {
-      D3DKMT_QUERYADAPTERINFO query;
       D3DKMT_NODEMETADATA md;
       WCHAR wname[PANVK_VIDEO_NODE_NAME_MAX + 1];
       char name[PANVK_VIDEO_NODE_NAME_MAX * 4 + 1];
@@ -144,13 +142,9 @@ panvk_video_read_nodes(struct pan_wddm_kmod_dev *wdev,
 
       memset(&md, 0, sizeof(md));
       md.NodeOrdinalAndAdapterIndex = ordinal; /* 高 16 位：物理适配器序 0 */
-      memset(&query, 0, sizeof(query));
-      query.hAdapter = wdev->hAdapter;
-      query.Type = KMTQAITYPE_NODEMETADATA;
-      query.pPrivateDriverData = &md;
-      query.PrivateDriverDataSize = sizeof(md);
 
-      nt = wdev->xport->query_adapter_info(wdev->xctx, &query);
+      nt = pan_wddm_kmod_query_adapter_info(dev, KMTQAITYPE_NODEMETADATA, &md,
+                                            (uint32_t)sizeof(md));
       /* 只有负值是错误码：0 与正值（成功与提示类状态）都算答复了。 */
       if (nt < 0) {
          out->nodes_stop_nt = (uint32_t)nt;
@@ -184,25 +178,17 @@ panvk_video_read_nodes(struct pan_wddm_kmod_dev *wdev,
 }
 
 static void
-panvk_video_read_e08(struct pan_wddm_kmod_dev *wdev,
+panvk_video_read_e08(struct pan_kmod_dev *dev,
                      struct panvk_video_facts *out,
                      char *why, size_t why_size)
 {
    uint64_t buf[VCORE_C_E08_BUF_WORDS];
-   D3DKMT_ESCAPE escape;
    struct VcoreCVideoState state;
    NTSTATUS nt;
 
    vcore_c_e08_request(buf);
 
-   memset(&escape, 0, sizeof(escape));
-   escape.hAdapter = wdev->hAdapter;
-   escape.hDevice = wdev->hDevice;
-   escape.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
-   escape.pPrivateDriverData = buf;
-   escape.PrivateDriverDataSize = (UINT)sizeof(buf);
-   escape.hContext = 0;
-   nt = wdev->xport->escape(wdev->xctx, &escape, 0);
+   nt = pan_wddm_kmod_adapter_escape(dev, buf, (uint32_t)sizeof(buf));
    if (nt != 0) {
       out->e08_nt = (uint32_t)nt;
       out->e08_ok = 0;
@@ -269,7 +255,6 @@ panvk_video_write_summary(const struct panvk_video_facts *facts)
 void
 panvk_video_facts_read(struct pan_kmod_dev *dev, struct panvk_video_facts *out)
 {
-   struct pan_wddm_kmod_dev *wdev;
    static const WCHAR *const switch_names[PANVK_VIDEO_SWITCH_COUNT] = {
       L"VideoDecodeH264", L"VideoDecodeHevc",
       L"VideoEncodeH264", L"VideoEncodeHevc",
@@ -307,35 +292,36 @@ panvk_video_facts_read(struct pan_kmod_dev *dev, struct panvk_video_facts *out)
       return;
    }
 
-   wdev = to_wddm_dev(dev);
-   /* 回调传输（D3D12 内部设备）的适配器句柄为 0，没有可查的适配器；
-    * KMT 传输的传输上下文为 NULL。两条同时成立才是本函数要读的那种设备。 */
-   if (wdev->xport == NULL || wdev->hAdapter == 0 || wdev->xctx != NULL) {
+   /* 只读 KMT 传输建的设备（D3D12 的内部设备走回调传输，适配器句柄为 0） */
+   if (pan_wddm_kmod_dev_xport_kind(dev) != PAN_WDDM_KMOD_XPORT_KMT ||
+       pan_wddm_kmod_dev_get_hadapter(dev) == 0) {
       snprintf(out->fail_step, sizeof(out->fail_step), "transport");
       snprintf(out->fail_why, sizeof(out->fail_why),
-               "not a KMT adapter (hAdapter=%u)", (unsigned)wdev->hAdapter);
+               "not a KMT adapter (hAdapter=%u)",
+               (unsigned)pan_wddm_kmod_dev_get_hadapter(dev));
       return;
    }
 
-   panvk_video_read_nodes(wdev, out);
+   panvk_video_read_nodes(dev, out);
 
    {
       char why[192] = "";
 
-      panvk_video_read_e08(wdev, out, why, sizeof(why));
+      panvk_video_read_e08(dev, out, why, sizeof(why));
       if (!out->e08_ok) {
          snprintf(out->fail_step, sizeof(out->fail_step), "e08");
          snprintf(out->fail_why, sizeof(out->fail_why), "%s", why);
          if (panvk_video_e08_fail_calls++ == 0)
             mesa_logw("video: facts e08 read failed (object=adapter "
                       "hAdapter=0x%x field=E08 value=0x%x) %s",
-                      (unsigned)wdev->hAdapter, (unsigned)RKGPU_ESC_VIDEO_STATE,
+                      (unsigned)pan_wddm_kmod_dev_get_hadapter(dev),
+                      (unsigned)RKGPU_ESC_VIDEO_STATE,
                       why);
       }
    }
 
    for (i = 0; i < PANVK_VIDEO_SWITCH_COUNT; i++)
-      out->sw[i] = panvk_video_read_switch(wdev, switch_names[i]);
+      out->sw[i] = panvk_video_read_switch(dev, switch_names[i]);
 
    panvk_video_write_summary(out);
 }

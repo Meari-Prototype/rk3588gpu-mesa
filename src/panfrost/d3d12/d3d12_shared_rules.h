@@ -38,7 +38,7 @@
 #include "stdalloc.h"
 #include "surfdesc.h"
 
-#include "../lib/kmod/pan_wddm_display.h"
+#include "../win32_umd_common/pan_wddm_display.h"
 #include "../lib/kmod/pan_wddm_shared_desc.h"
 
 #include <stdbool.h>
@@ -53,26 +53,58 @@
 #endif
 
 /* 两个前端共用的头部与主仓库契约头的 RKG_SURF_PRIV 逐字节相同：d3d12_shared_rules.h
- * 把头部按契约头的类型交给 RkgSurfValidate，本断言保证这个转换安全。 */
+ * 把头部按契约头的类型交给 RkgSurfValidate，下面的断言保证这个转换安全。大小与
+ * 14 个字段的偏移逐个对照：契约头改字段次序（含同宽字段换位）时这里编译失败。 */
 D3D12_SHARED_STATIC_ASSERT(sizeof(struct pan_wddm_shared_head) == sizeof(RKG_SURF_PRIV),
                            "the shared head is the RKG_SURF_PRIV layout");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, magic) ==
+                              offsetof(RKG_SURF_PRIV, Magic),
+                           "shared head magic mirrors RKG_SURF_PRIV.Magic");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, version) ==
+                              offsetof(RKG_SURF_PRIV, Version),
+                           "shared head version mirrors RKG_SURF_PRIV.Version");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, flags) ==
+                              offsetof(RKG_SURF_PRIV, Flags),
+                           "shared head flags mirror RKG_SURF_PRIV.Flags");
 D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, width) ==
                               offsetof(RKG_SURF_PRIV, Width),
                            "shared head width mirrors RKG_SURF_PRIV.Width");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, height) ==
+                              offsetof(RKG_SURF_PRIV, Height),
+                           "shared head height mirrors RKG_SURF_PRIV.Height");
 D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, pitch) ==
                               offsetof(RKG_SURF_PRIV, Pitch),
                            "shared head pitch mirrors RKG_SURF_PRIV.Pitch");
 D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, format) ==
                               offsetof(RKG_SURF_PRIV, Format),
                            "shared head format mirrors RKG_SURF_PRIV.Format");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, bind_flags) ==
+                              offsetof(RKG_SURF_PRIV, BindFlags),
+                           "shared head bind flags mirror RKG_SURF_PRIV.BindFlags");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, misc_flags) ==
+                              offsetof(RKG_SURF_PRIV, MiscFlags),
+                           "shared head misc flags mirror RKG_SURF_PRIV.MiscFlags");
 D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, mip_levels) ==
                               offsetof(RKG_SURF_PRIV, MipLevels),
                            "shared head mip levels mirror RKG_SURF_PRIV.MipLevels");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, array_size) ==
+                              offsetof(RKG_SURF_PRIV, ArraySize),
+                           "shared head array size mirrors RKG_SURF_PRIV.ArraySize");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, sample_count) ==
+                              offsetof(RKG_SURF_PRIV, SampleCount),
+                           "shared head sample count mirrors RKG_SURF_PRIV.SampleCount");
+D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, reserved) ==
+                              offsetof(RKG_SURF_PRIV, RightOffset),
+                           "shared head reserved mirrors RKG_SURF_PRIV.RightOffset");
 D3D12_SHARED_STATIC_ASSERT(offsetof(struct pan_wddm_shared_head, modifier) ==
                               offsetof(RKG_SURF_PRIV, Modifier),
                            "shared head modifier mirrors RKG_SURF_PRIV.Modifier");
 D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_HEAD_MAGIC == RKG_SURF_PRIV_MAGIC,
                            "the shared head magic is RKG_SURF_PRIV_MAGIC");
+D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_HEAD_VERSION == RKG_SURF_PRIV_VERSION,
+                           "the shared head version is RKG_SURF_PRIV_VERSION");
+D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_HEAD_F_STEREO == RKG_SURF_PRIV_F_STEREO,
+                           "the shared head stereo flag is RKG_SURF_PRIV_F_STEREO");
 D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_MOD_LINEAR == RKG_SURF_MOD_LINEAR,
                            "the linear modifier matches the contract header");
 D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_MOD_AFBC_0X51 == RKG_SURF_MOD_AFBC,
@@ -86,6 +118,15 @@ D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_DESC_VERSION == 3,
  * 头部带这一位时会落成"未知位"，整份分配都打不开。 */
 D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_BIND_POSSIBLE == 0x7FFu,
                            "the possible bind flag table is the eleven bits");
+/* 线性行距的两种口径（契约头 §15）：pan_wddm_display.h 只含标准头，按设计不引契约头，
+ * 它的创建口径与 pan_wddm_shared_desc.h 的导入下限在这里钉到契约头；stdalloc.h 的
+ * 别名改回别的字面值时同样编不过。 */
+D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_DISPLAY_PITCH_ALIGN == RKG_SURF_PITCH_ALIGN,
+                           "the display pitch is the contract creation pitch");
+D3D12_SHARED_STATIC_ASSERT(PAN_WDDM_SHARED_PITCH_ALIGN == RKG_SURF_IMPORT_PITCH_ALIGN,
+                           "the description block pitch is the contract import pitch");
+D3D12_SHARED_STATIC_ASSERT(RKG_STD_PITCH_ALIGN == RKG_SURF_PITCH_ALIGN,
+                           "the standard allocation pitch is the contract creation pitch");
 
 /* 描述块的取值集合与 DDI 枚举、与本驱动建堆和建资源时收下的已知位集相同。共用头
  * 不能包含 DDI 头，数值在那里按 WDK 28000 抄写；这里核成相同，建方收下的位开方
@@ -321,7 +362,7 @@ d3d12_shared_format_d3d11_openable(unsigned format)
 /* ---- 三、D3D11 可共享形状 ------------------------------------------------ */
 
 /* 判定次序与原因串照 D3D 用户态驱动的 SharedRejectFor 与 SharedAllocShapeOk
- * （src/gallium/frontends/d3d10umd/UmdPolicy.h），把 D3D12 描述上没有
+ * （src/gallium/frontends/d3d10umd/common/UmdPolicy.h），把 D3D12 描述上没有
  * 对应项的两条（MISC_RESOURCE_CLAMP、TEXTURECUBE 维度）略去，另加 CROSS_ADAPTER
  * 一条（单适配器上不支持跨适配器纹理）。返回 1 表示可共享，*reason 不写；返回 0
  * 时 *reason 是第一处不合格的英文原因短语（reason 可以为空）。
@@ -901,7 +942,7 @@ d3d12_shared_head_open(const struct pan_wddm_shared_head *head,
    if (head->format == D3D12_SHARED_FORMAT_NV12 ||
        head->format == D3D12_SHARED_FORMAT_P010) {
       /* 两平面视频格式的色度起点按 D3D 用户态驱动打开方的同一公式
-       * （rockchip/vcore/VideoFormat.h 的 vfmtLayoutWithPitch，对齐高度与 P010 的
+       * （rockchip/vcore/VideoFormatLayout.h 的 vfmtLayoutWithPitch，对齐高度与 P010 的
        * 紧凑区随 BIND_DECODER；driver/surfdesc.h 的 RkgSurfYuvLayout 是同一份公式
        * 的内核一侧）。 */
       RkgSurfYuvLayout(head->format, head->width, head->height, head->pitch,

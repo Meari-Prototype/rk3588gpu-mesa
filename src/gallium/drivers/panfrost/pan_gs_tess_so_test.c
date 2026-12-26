@@ -29,7 +29,7 @@
  * 与 Asahi 的 hk_nir_passthrough_gs 相同。
  *
  * 分工：编译与缓存（pan_gs.c 的 pan_gs_build_programs、pan_gs_passthrough_get 要
- * 上下文）与绘制接线（pan_cmdstream.c 的 panfrost_tess_draw_vbo）不在单测范围内，
+ * 上下文）与绘制接线（pan_cmdstream_tess.c 的 panfrost_tess_draw_vbo）不在单测范围内，
  * 由 d3d10umd 着色器单测（域经 poly 编过 panfrost v10）与离线编译用例覆盖。
  * 文档：D11-TESS-TGSO
  */

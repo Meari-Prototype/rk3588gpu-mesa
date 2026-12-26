@@ -125,6 +125,7 @@
 #include "d3d12_pipeline_trace.h"
 #include "d3d12_policy.h"
 #include "d3d12_root_signature.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_rt_state_object.h"
 #include "d3d12_rtp_probe_lib.h"
 #include "d3d12_sampler.h"
@@ -156,8 +157,7 @@
 #include <string.h>
 
 /* 不连适配器的编译设备（d3d12_compile_device.h）：那个头带 PanVK 与 kmod 的包含
- * 路径，本目标的包含目录里没有，这里按同一份签名前置声明（与
- * d3d12_compile_device.c 声明 d3d12_panvk_device_create_with_preset 的做法相同）。 */
+ * 路径，本目标的包含目录里没有，这里按同一份签名前置声明。 */
 struct d3d12_compile_device;
 struct pan_wddm_offline_props;
 HRESULT
@@ -3970,6 +3970,7 @@ build_addable_pipeline(struct rtp_build *b, D3D12DDI_HROOTSIGNATURE global,
  * 靠它（假后端注入的失败对两次建立都生效，那样第一步就失败了）。表本身是假后端表
  * 的副本，其余入口不变。 */
 static struct d3d12_device_backend additions_backend;
+static struct d3d12_rt_backend additions_rt;
 static HRESULT (*additions_create_orig)(
    struct d3d12_device *dev, const struct d3d12_rt_pipeline_desc *desc,
    void **out_pipeline);
@@ -4100,8 +4101,10 @@ case_additions_library(void)
    d3d12_fake_backend_reset();
    sink_reset();
    additions_backend = *d3d12_fake_backend_table();
-   additions_create_orig = additions_backend.rt_pipeline_create;
-   additions_backend.rt_pipeline_create = additions_rt_pipeline_create;
+   additions_create_orig = additions_backend.rt->rt_pipeline_create;
+   additions_rt = *additions_backend.rt;
+   additions_rt.rt_pipeline_create = additions_rt_pipeline_create;
+   additions_backend.rt = &additions_rt;
    additions_create_calls = 0;
    additions_fail_call = 2;
    additions_fail_hr = (long)E_FAIL;
@@ -4203,6 +4206,7 @@ struct capture_stack_query {
 };
 
 static struct d3d12_device_backend capture_backend;
+static struct d3d12_rt_backend capture_rt;
 static uint64_t (*capture_stack_orig)(struct d3d12_device *dev, void *pipeline,
                                       uint32_t group, unsigned group_shader);
 static struct capture_stack_query capture_stack_queries[CAPTURE_STACK_QUERIES];
@@ -4410,9 +4414,11 @@ case_additions_group_index(void)
     * 并链接集合的库；第二条只链接第一条。取栈大小一项换成捕获包装（见上）。 */
    sink_reset();
    capture_backend = *d3d12_fake_backend_table();
-   capture_stack_orig = capture_backend.rt_pipeline_group_stack_size;
-   capture_backend.rt_pipeline_group_stack_size =
+   capture_stack_orig = capture_backend.rt->rt_pipeline_group_stack_size;
+   capture_rt = *capture_backend.rt;
+   capture_rt.rt_pipeline_group_stack_size =
       capture_rt_pipeline_group_stack_size;
+   capture_backend.rt = &capture_rt;
    capture_stack_query_count = 0;
    dev->backend = &capture_backend;
    build_offset_pipeline(&b, hCollection);
@@ -4529,6 +4535,7 @@ struct add_pipeline_record {
 #define ADD_DESTROY_RECORDS 24
 
 static struct d3d12_device_backend add_backend;
+static struct d3d12_rt_backend add_rt;
 static HRESULT (*add_create_orig)(
    struct d3d12_device *dev, const struct d3d12_rt_pipeline_desc *desc,
    void **out_pipeline);
@@ -4669,13 +4676,15 @@ static void
 add_capture_begin(void)
 {
    add_backend = *d3d12_fake_backend_table();
-   add_create_orig = add_backend.rt_pipeline_create;
-   add_destroy_orig = add_backend.rt_pipeline_destroy;
-   add_stack_orig = add_backend.rt_pipeline_group_stack_size;
-   add_backend.rt_pipeline_create = add_rt_pipeline_create;
-   add_backend.rt_pipeline_destroy = add_rt_pipeline_destroy;
-   add_backend.rt_pipeline_group_stack_size =
+   add_create_orig = add_backend.rt->rt_pipeline_create;
+   add_destroy_orig = add_backend.rt->rt_pipeline_destroy;
+   add_stack_orig = add_backend.rt->rt_pipeline_group_stack_size;
+   add_rt = *add_backend.rt;
+   add_rt.rt_pipeline_create = add_rt_pipeline_create;
+   add_rt.rt_pipeline_destroy = add_rt_pipeline_destroy;
+   add_rt.rt_pipeline_group_stack_size =
       add_rt_pipeline_group_stack_size;
+   add_backend.rt = &add_rt;
    add_create_count = 0;
    add_destroy_count = 0;
    add_stack_query_count = 0;
@@ -6817,6 +6826,7 @@ case_handle_pointer_invariance(void)
 static struct panvk_device *ser_ldev;
 static const struct d3d12_device_backend *ser_saved_backend;
 static struct d3d12_device_backend ser_backend;
+static struct d3d12_rt_backend ser_rt;
 /* 上一次建管线时扫过的光线生成码流：能力 5388 在不在、SER 指令的种类数、码流
  * 字节数。译出的码流在状态对象建成之后由前端放掉，因此扫描在包装里做。 */
 static int ser_capability;
@@ -6877,7 +6887,7 @@ ser_rt_pipeline_create(struct d3d12_device *d3d_dev,
       }
       ralloc_free(nir);
    }
-   return ser_saved_backend->rt_pipeline_create(d3d_dev, desc, out_pipeline);
+   return ser_saved_backend->rt->rt_pipeline_create(d3d_dev, desc, out_pipeline);
 }
 
 /* SER 语料的状态对象：一份交出 ser_rgen、ser_miss 与 ser_chit 三个导出的库、一个三角形
@@ -7419,7 +7429,9 @@ case_ser(void)
    /* 后端建管线一项换成逐阶段编译：其余各项照假后端。 */
    ser_saved_backend = dev->backend;
    ser_backend = *ser_saved_backend;
-   ser_backend.rt_pipeline_create = ser_rt_pipeline_create;
+   ser_rt = *ser_backend.rt;
+   ser_rt.rt_pipeline_create = ser_rt_pipeline_create;
+   ser_backend.rt = &ser_rt;
    dev->backend = &ser_backend;
 
    /* 第一遍：扩展没有启用。层级 1.2 的两项随光追总开关常开，物理设备缺省就报这个

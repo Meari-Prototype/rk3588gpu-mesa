@@ -65,6 +65,7 @@
 #include <string.h>
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_root.h"
 #include "d3d12_ddi_areas.h"
@@ -81,6 +82,7 @@
 #include "d3d12_policy.h"
 #include "d3d12_root_signature.h"
 #include "d3d12_shader.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_video_vp_rules.h"
 
 #include "panvk_d3d12.h"
@@ -1649,6 +1651,7 @@ static const struct d3d12_internal_predicate_push predicate_push_sample = {
  * 假后端的绑定记录只存阶段与双字数，不存推常量的字节；本用例要核对助手交出
  * 去的 src、dst 与 invert 三个字段，因此在自建的设备对象上装这张表。 */
 static struct d3d12_device_backend capture_backend;
+static struct d3d12_cmd_backend capture_cmd;
 static HRESULT (*capture_push_orig)(struct d3d12_device *, void *, uint32_t,
                                     const uint32_t *, uint32_t);
 static uint32_t capture_push_dwords[16];
@@ -1681,8 +1684,10 @@ case_predicate_dispatch(void)
    d3d12_fake_rt_reset_records(&rt);
 
    capture_backend = *d3d12_fake_backend_table();
-   capture_push_orig = capture_backend.cmd_push_root;
-   capture_backend.cmd_push_root = capture_cmd_push_root;
+   capture_push_orig = capture_backend.cmd->cmd_push_root;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_push_root = capture_cmd_push_root;
+   capture_backend.cmd = &capture_cmd;
    capture_push_count = 0u;
 
    memset(dev4, 0, sizeof(*dev4));
@@ -1789,8 +1794,10 @@ case_query_gather_fields(void)
    d3d12_fake_rt_reset_records(&rt);
 
    capture_backend = *d3d12_fake_backend_table();
-   capture_push_orig = capture_backend.cmd_push_root;
-   capture_backend.cmd_push_root = capture_cmd_push_root;
+   capture_push_orig = capture_backend.cmd->cmd_push_root;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_push_root = capture_cmd_push_root;
+   capture_backend.cmd = &capture_cmd;
    capture_push_count = 0u;
 
    memset(dev5, 0, sizeof(*dev5));
@@ -2841,13 +2848,13 @@ case_real_backend_compile(void)
          struct d3d12_device_shader_info compiled_info;
 
          memset(&compiled_info, 0, sizeof(compiled_info));
-         CHECK(real_dev.backend->shader_compile(
+         CHECK(real_dev.backend->shader->shader_compile(
                   &real_dev, sfb_spirv[i].spirv, sfb_spirv[i].size,
                   D3D12_INTERNAL_SPIRV_ENTRY_POINT, sfb_spirv[i].push_bytes,
                   &compiled, &compiled_info) == S_OK);
          CHECK(compiled != NULL);
          if (compiled != NULL)
-            real_dev.backend->shader_destroy(&real_dev, compiled);
+            real_dev.backend->shader->shader_destroy(&real_dev, compiled);
       }
    }
    CHECK(real_errors == 0);
@@ -3000,10 +3007,12 @@ case_sfb_dispatch(void)
    d3d12_fake_rt_reset_records(&rt);
 
    capture_backend = *d3d12_fake_backend_table();
-   sfb_push_orig = capture_backend.cmd_push_root;
-   capture_backend.cmd_push_root = sfb_capture_push_root;
-   sfb_update_orig = capture_backend.cmd_update_buffer;
-   capture_backend.cmd_update_buffer = sfb_capture_update_buffer;
+   sfb_push_orig = capture_backend.cmd->cmd_push_root;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_push_root = sfb_capture_push_root;
+   sfb_update_orig = capture_backend.cmd->cmd_update_buffer;
+   capture_cmd.cmd_update_buffer = sfb_capture_update_buffer;
+   capture_backend.cmd = &capture_cmd;
 
    memset(sfb_dev, 0, sizeof(*sfb_dev));
    sfb_dev->backend = &capture_backend;

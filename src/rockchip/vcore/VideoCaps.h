@@ -24,6 +24,10 @@
  *    的 d3d10umddi.h：DDI 的枚举与配置结构按原值写出并注明出处，VideoCaps.cpp
  *    用 static_assert 对齐。
  *
+ *    命名：包含守卫 D3D10UMD_VIDEO_CAPS_H 与命名空间 d3d10umd_vidcaps 沿用迁到
+ *    src/rockchip/vcore 之前的名字，不改：包含方横跨 D3D11、D3D9、D3D12、PanVK
+ *    与 vcore 本身，改名牵动面大。
+ *
  *    覆盖五块：
  *      1. profile 表与"要报哪些、每行为何不报"。H.264、HEVC Main / Main10、
  *         VP9 profile 0 / 2 与 AV1 Main 的寄存器库与输出就绪。HEVC Main10 与 VP9
@@ -49,9 +53,11 @@
  *      2. 专利开关的常量与"缺省关"判定：值名 VideoDecodeH264、VideoDecodeHevc，
  *         适配器键 REG_DWORD；值不存在为关、1 为开、其它值按关。读适配器键、
  *         类型核对与回调缺失在 VideoCaps.cpp 的解析里，本头只判一个读数"存不存在 + 取值"。
- *         VideoCaps.cpp 的接线映射（ParseAdapterRegistrySwitch 的读数 → 这里的入参、
- *         0xE08 一次转义的结果 → VideoState、每行状态的汇总短词）也放本头，
- *         纯输入纯输出、电脑上逐值单测（时机未到与回调缺失按关）。视频处理另有
+ *         VideoCaps.cpp 的接线映射里，开关读数换算成种类的一步（SwitchKindFromRead）
+ *         在 d3d10umd 一侧的 VideoCapsWire.h（读数类型属于 d3d10umd，公共层不含
+ *         前端的头）；从种类到这里的入参、0xE08 一次转义的结果 → VideoState、
+ *         每行状态的汇总短词仍放本头，纯输入纯输出、电脑上逐值单测（时机未到与
+ *         回调缺失按关）。视频处理另有
  *         一个同键的 VideoVpHw：只有读到 DWORD 且值为 0 时为关，其余都为开
  *         （VpHwAllowed，缺省打开）。
  *      3. 解码配置：三个加密 GUID 取 DXVA_NoEncrypt、其余字段 0；按格式取
@@ -90,11 +96,6 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
-
-/* 接线映射要用适配器键开关的读数类型 RegSwitchRead 与解析
- * ParseAdapterRegistrySwitch；UmdPolicy.h 只含标准头与本目录的 TileLayout.h，
- * 不拉 WDK / windows.h，纯逻辑单测（VideoCaps_test.cpp）仍然编译。 */
-#include "UmdPolicy.h"
 
 /* dxva.h 里本头只用解码结构：H.264 的 DXVA_PicParams_H264 /
  * DXVA_Qmatrix_H264 / DXVA_Slice_H264_Short，VP9 的 DXVA_PicParams_VP9 /
@@ -343,16 +344,17 @@ SwitchName(int idx)
 }
 
 /* 开关读数：present = 值是否存在（不存在、类型不对、回调缺失都按不存在，解析在
- * 解析在 VideoCaps.cpp）；value = 读到的 DWORD。缺省关；1 为开；其它值按关。 */
+ * VideoCaps.cpp）；value = 读到的 DWORD。缺省关；1 为开；其它值按关。 */
 inline bool
 SwitchOn(bool present, uint32_t value)
 {
    return present && value == 1;
 }
 
-/* 接线映射（VideoCaps.cpp）：一次 ParseAdapterRegistrySwitch 的读数换成
- * BuildProfilePlan 的入参与汇总行的短词。缺省归类：不是"读到 1 / 读到别的值"
- * 的读数一律 present = false（按关），值清零。 */
+/* 接线映射（VideoCaps.cpp）：开关的种类换成 BuildProfilePlan 的入参与汇总行的
+ * 短词。一次读数换算成种类（SwitchKindFromRead）在 d3d10umd 一侧的
+ * VideoCapsWire.h。缺省归类：不是"读到 1 / 读到别的值"的种类一律
+ * present = false（按关），值清零。 */
 enum SwitchKind {
    SWITCH_KIND_ON,          /* 读到 REG_DWORD = 1：开 */
    SWITCH_KIND_OFF_VALUE,   /* 读到 REG_DWORD 但值不是 1：关，值原样带出 */
@@ -363,29 +365,6 @@ enum SwitchKind {
    SWITCH_KIND_NOT_READY,   /* 打开适配器途中回 INVALIDHANDLE：时机未到，按关 */
    SWITCH_KIND_BAD_STATUS,  /* Status 是 SDK 之外的取值 */
 };
-
-inline int
-SwitchKindFromRead(const ::d3d10umd_policy::RegSwitchRead &r)
-{
-   if (r.state == ::d3d10umd_policy::REG_SWITCH_ON)
-      return SWITCH_KIND_ON;
-   if (r.state == ::d3d10umd_policy::REG_SWITCH_OFF)
-      return SWITCH_KIND_OFF_VALUE;
-   switch (r.why) {
-   case ::d3d10umd_policy::REG_SWITCH_WHY_INVALID_HANDLE:
-      return SWITCH_KIND_NOT_READY;
-   case ::d3d10umd_policy::REG_SWITCH_WHY_NOT_DWORD:
-      return SWITCH_KIND_WRONG_TYPE;
-   case ::d3d10umd_policy::REG_SWITCH_WHY_NO_CALLBACK:
-      return SWITCH_KIND_NO_CALLBACK;
-   case ::d3d10umd_policy::REG_SWITCH_WHY_CALL_FAILED:
-      return SWITCH_KIND_CALL_FAILED;
-   case ::d3d10umd_policy::REG_SWITCH_WHY_STATUS:
-      return SWITCH_KIND_BAD_STATUS;
-   default: /* NO_VALUE_HANDLE / NOT_FOUND / WRONG_QUERY / NOT_READ 都按键里没值 */
-      return SWITCH_KIND_MISSING;
-   }
-}
 
 /* 读数 → SwitchOn 的 (present, value)：只有确认读到了 DWORD 值才算"存在"；
  * 时机未到、回调缺失、类型不对都按不存在（"做法"第 3 条）。 */

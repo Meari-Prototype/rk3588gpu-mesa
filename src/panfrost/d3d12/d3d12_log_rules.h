@@ -8,6 +8,8 @@
  *
  * 详细开关、大小上限、写盘时机与"打开时追加还是截断"的判定不含系统调用、不读
  * 模块状态，只用参数算出结果，全收在本头文件（header-only，static inline）。
+ * 上限之上的余量（错误行、"只写一次"首行等另有 256 KiB）、写满时"写、写说明、
+ * 丢"的三分判定与"前 N 条写关键行、之后计数"的判定也在这里。
  * 使用者是 d3d12_log.c 与编译器插件自己的日志（plugin/d3d12_plugin.c），
  * 单测直接 include 本文件逐个输入边界取值。不引 windows.h，电脑上可单独编译；
  * 两个文件属性常量在这里自持一份取值（winnt.h 的同名值）。
@@ -19,6 +21,7 @@
 #define D3D12_LOG_RULES_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <string.h>
 
 /* 详细开关关闭时的日志大小上限：1 MiB（README"文件与开关"表）。 */
@@ -86,6 +89,76 @@ static inline int
 d3d12_log_line_fits(size_t cur, size_t len, size_t cap)
 {
    return cur <= cap && len <= cap - cur;
+}
+
+/* 上限之上的余量：256 KiB（README"文件与开关"表）。open 行、详细开关变化行、
+ * 登记表分配失败的说明行、错误行（E）与"只写一次"（d3d12_log_once）的首行走
+ * "上限 + 余量"；汇总行、详细行、d3d12_log_first 的首行与普通关键行只走上限。
+ * 游戏负载下 1 MiB 缺省上限一分钟就写满，以前写满之后错误行与建堆、导入失败的
+ * 首行一行都留不下（ISS-D12-LOAD-LOG-T557）。 */
+#define D3D12_LOG_RESERVE_BYTES ((size_t)256 * 1024)
+
+/* 一行可用的上限：走余量的行（reserve_line 非 0）是 cap + reserve，加法按
+ * SIZE_MAX 饱和；其余行是 cap。 */
+static inline size_t
+d3d12_log_line_limit(int reserve_line, size_t cap, size_t reserve)
+{
+   if (!reserve_line)
+      return cap;
+   return reserve > SIZE_MAX - cap ? SIZE_MAX : cap + reserve;
+}
+
+/* 两种说明行的正文（reference.md"日志行"表），参数是写说明行时的上限值
+ * （d3d12_log_line_limit 的结果）。用户态驱动与编译器插件的日志共用。 */
+#define D3D12_LOG_CAP_NOTE                                                    \
+   "log cap reached (%llu bytes), further key and verbose lines dropped"
+#define D3D12_LOG_RESERVE_NOTE                                                \
+   "log reserve reached (%llu bytes), further lines dropped"
+
+/* 一行到了上限附近时的三种去处（d3d12_log_cap_decide）。 */
+enum d3d12_log_cap_action {
+   D3D12_LOG_CAP_WRITE, /* 照写，记字节 */
+   D3D12_LOG_CAP_MARK,  /* 本行放不下：不写本行，改写一行说明（不计字节） */
+   D3D12_LOG_CAP_DROP,  /* 这个上限下已写过说明：丢弃 */
+};
+
+/* 一行的去留。cur 是已写字节数，len 是本行字节数（含行尾换行），limit 是本行
+ * 可用的上限（d3d12_log_line_limit），marked 是这一类行（走不走余量各一个标记）
+ * 上次写说明行时的上限值，0 表示还没写过（上限不会是 0：单测上限 0 表示没设）。
+ * marked 等于 limit 时说明行就是这个上限下的最后一行，回 DROP；否则放得下回
+ * WRITE，放不下回 MARK，调用方写说明行并把 marked 记成 limit。上限一变（运行中
+ * 打开或关闭详细开关）marked 就不等于新上限，按新上限重新判定：抬高后恢复写入；
+ * 放回写说明时的那个值时仍丢弃，不再写说明。写法照
+ * win32_umd_common/UmdDeny.h 的 CapDecide，区别在标记：这里记"写说明行时的上限
+ * 值"，CapDecide 记"写过"。 */
+static inline enum d3d12_log_cap_action
+d3d12_log_cap_decide(size_t cur, size_t len, size_t limit, size_t marked)
+{
+   if (marked == limit)
+      return D3D12_LOG_CAP_DROP;
+   return d3d12_log_line_fits(cur, len, limit) ? D3D12_LOG_CAP_WRITE
+                                               : D3D12_LOG_CAP_MARK;
+}
+
+/* "前 N 条写关键行"的 N（d3d12_log_first_n）：同一调用点、同一键的前 8 次写
+ * 关键行，之后详细开关打开时写详细行、关闭时只计数。 */
+#define D3D12_LOG_FIRST_N 8u
+
+/* 累计次数 count（登记返回值，含本次）这一次写不写关键行：前 N 次写；count 为
+ * 0（登记失败，没有计数）时照写。 */
+static inline int
+d3d12_log_first_n_key(unsigned long count)
+{
+   return count == 0 || count <= D3D12_LOG_FIRST_N;
+}
+
+/* 累计次数 count 这一次要不要先写一行计数行：过了前 N 次之后，count 是 2 的幂
+ * （16、32、64……）时写。没有汇总时（游戏进程的主设备一直不拆）也能从计数行读出
+ * 已经建了多少个。 */
+static inline int
+d3d12_log_first_n_count_line(unsigned long count)
+{
+   return count > D3D12_LOG_FIRST_N && (count & (count - 1)) == 0;
 }
 
 /* 详细开关是否到了复核时间：now、last 都是 GetTickCount 式的毫秒计数，减法

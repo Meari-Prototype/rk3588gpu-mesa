@@ -372,8 +372,9 @@ struct d3d12_vp_iep2_rec {
 };
 
 /* IEP2 硬件段开启、执行与执行表登记入口（实现在 d3d12_vp_iep2.c 与
- * d3d12_vp_hw.c）。未链接 PanVK 设备库的纯前端档仅在 D3D12_WITH_PANVK_DEVICE
- * 下引用执行表回调，其余调用点不引入未定义符号。 */
+ * d3d12_vp_hw.c）。前端库的录制经视频子表的 iep2_seg_begin 调段开启
+ * （d3d12_video_backend.h），不点名直调；执行表回调只在 d3d12_vp_hw.c 按地址登记，
+ * 无 PanVK 档不登记，其余调用点不引入未定义符号。 */
 HRESULT
 d3d12_video_vp_iep2_seg_begin(
    D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_video_processor *proc,

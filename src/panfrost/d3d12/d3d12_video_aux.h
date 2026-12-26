@@ -163,6 +163,14 @@ HRESULT
 d3d12_video_aux_exec_end_query(struct d3d12_video_exec *ex,
                                const void *payload);
 
+/* 执行器表 RESOLVE_QUERY_DATA 的一行（d3d12_video_aux.c 解析一节的执行一侧）。载荷
+ * 的形状只在录制与执行两处使用（都在 d3d12_video_aux.c），结构不对外声明，这里按
+ * const void * 收。汇集的复制已经录在它前面的伴随段命令缓冲里，执行时只写一行详细
+ * 行并成功返回；载荷为空返回 E_INVALIDARG。 */
+HRESULT
+d3d12_video_aux_exec_resolve_query_data(struct d3d12_video_exec *ex,
+                                        const void *payload);
+
 /* ---- 设谓词的记录与工作线程一侧的三处使用 -------------------------------- */
 
 /* SET_PREDICATION 一条记录的载荷：应用谓词值的 GPU 地址、快照格的 GPU 地址与

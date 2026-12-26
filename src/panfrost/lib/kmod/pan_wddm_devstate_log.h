@@ -7,7 +7,7 @@
 /*
  * 设备被系统置成错误态时补读 D3DKMT 设备状态的日志拼行。
  *
- * pan_wddm_kmod.c 的 pan_wddm_kmod_note_nt 收到
+ * pan_wddm_kmod_util.c 的 pan_wddm_kmod_note_nt 收到
  * STATUS_GRAPHICS_GPU_EXCEPTION_ON_DEVICE（0xC01E0200，系统已把这个 D3DKMT 设备
  * 置错、它的全部上下文都不再执行）时，经 D3DKMTGetDeviceState 按执行状态与页错误
  * 两类各查一次，把读数接在原有那行之后写出。这是设备丢失后系统一侧实际状态的

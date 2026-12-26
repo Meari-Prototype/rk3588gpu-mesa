@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "venc_rc_default.h"   /* 先单独包含：窄头必须自足，HMFT 只包含它 */
 #include "venc_rc.h"
 
 static int failures;

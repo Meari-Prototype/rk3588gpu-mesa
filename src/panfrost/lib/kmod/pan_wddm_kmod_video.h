@@ -39,6 +39,10 @@
 
 #include "pan_wddm_kmod_video_paging.h"   /* 提交之前要等的分页点 */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct pan_kmod_dev;          /* 只当不透明句柄传给下面的入口（fence.h 同款约定） */
 struct pan_wddm_fence;        /* 视频监视栅栏快照（pan_wddm_fence.h） */
 
@@ -843,5 +847,9 @@ pan_wddm_kmod_video_dec_result_dev(struct pan_kmod_dev *dev, uint64_t hcontext,
 int
 pan_wddm_kmod_video_dec_result(uint64_t hcontext, uint64_t seq,
                                rkgpu_video_dec_result *out, int32_t *out_nt);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PAN_WDDM */

@@ -40,14 +40,15 @@
 #include "d3d12_log.h"
 #include "d3d12_pipeline.h"
 #include "d3d12_pipeline_gfx.h"
+#include "d3d12_shader_backend.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* 每段最多五个：顶点、外壳、域、几何、片段（计算与图形两路共用一个缓冲）。 */
-#define D3D12_SHADER_COMMENT_STAGES 5u
+/* 段表的长度上限 D3D12_SHADER_COMMENT_STAGES 在 d3d12_shader_comment.h：桥
+ * （d3d12_device_panvk.c）换算 PanVK 一侧的段表时用同一个数。 */
 
 /* 拼文本的缓冲：按需要翻倍。failed 置位后不再分配，也不写。 */
 struct comment_text {
@@ -57,8 +58,9 @@ struct comment_text {
    bool failed;
 };
 
-/* 本进程的反汇编快照（RK_D3D12_SHADER_ASM）。OpenAdapter12 读一次写它，PanVK
- * 一侧建管线时读；同一进程的适配器来自同一台机器，按最后一次打开记一份。 */
+/* 本进程的反汇编快照（RK_D3D12_SHADER_ASM）。OpenAdapter12 读一次写它，桥
+ * （d3d12_shader_panvk.c）在两个编译项里读、经 capture_ir 交给 PanVK；同一进程的
+ * 适配器来自同一台机器，按最后一次打开记一份。 */
 static bool asm_capture_snapshot;
 
 static bool
@@ -312,7 +314,7 @@ d3d12_shader_comment_retrieve(
    sink.stat = comment_sink_stat;
    sink.assembly = comment_sink_assembly;
 
-   if (dev->backend == NULL || dev->backend->pipeline_describe == NULL) {
+   if (dev->backend == NULL || dev->backend->shader->pipeline_describe == NULL) {
       free(text.data);
       D3D12_LOG_ONCE("no pipeline describe entry",
                      "pfnRetrieveShaderComment: pipeline state %p, device %p: "
@@ -321,7 +323,7 @@ d3d12_shader_comment_retrieve(
                      state, (void *)dev, (void *)dev->backend);
       return E_FAIL;
    }
-   hr = dev->backend->pipeline_describe(dev, &pipeline, &sink);
+   hr = dev->backend->shader->pipeline_describe(dev, &pipeline, &sink);
    if (hr != S_OK || text.failed) {
       free(text.data);
       if (hr != S_OK)

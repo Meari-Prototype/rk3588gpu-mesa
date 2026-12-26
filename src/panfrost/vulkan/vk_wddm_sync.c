@@ -1019,7 +1019,7 @@ vk_wddm_sync_gpu_signal(D3DKMT_HANDLE hContext, struct vk_sync *sync, uint64_t v
 #ifdef _WIN32
    /* 共享栅栏：二值对象没有时间线点（signal_value 恒 0），目标点按奇偶在
     * vk_wddm_fence_gpu_signal 里取。队列提交的对栅栏信号经这里进来
-    * （csf/panvk_vX_gpu_queue.c 的 panvk_queue_submit_process_signals 调本函数） */
+    * （csf/panvk_vX_gpu_queue_wddm.c 的 process_signals 钩子 调本函数） */
    if (vk_sync_type_is_wddm_fence(sync->type))
       return vk_wddm_fence_gpu_signal(hContext, sync);
 #endif

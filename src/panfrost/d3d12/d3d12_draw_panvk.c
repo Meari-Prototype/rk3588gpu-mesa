@@ -7,8 +7,8 @@
  * 文档：D12-PVK-DEV
  * D12-DRAW-TUCLR（后端表与转接）、D12-X12-ISTAT（后端表与转接）
  *
- * 后端表"绘制"一节的各项与解析一项（d3d12_device.h 的
- * struct d3d12_device_backend）：
+ * 后端表"绘制"一节的各项与解析一项（d3d12_cmd_backend.h 的
+ * struct d3d12_cmd_backend）：
  * 把前端结构换成 PanVK 一侧收的 Vulkan 结构，随后调 panvk_d3d12.h"绘制"一节
  * 的入口，并把 VkResult 折算成 HRESULT。渲染参数换 VkRenderingInfo（颜色附件
  * 按槽位、深度与模板两面各以自己的挂载标志为条件各一个附件，存储一律 STORE，

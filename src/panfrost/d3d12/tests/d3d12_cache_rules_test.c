@@ -158,8 +158,9 @@ _Static_assert(D3D12_CACHE_RSIG_MAX_PARAMETERS == 64u, "at most 64 parameters");
 _Static_assert(D3D12_GFX_SHADER_PIXEL == 0, "the pixel stage is 0");
 _Static_assert(D3D12_GFX_SHADER_VERTEX == 1, "the vertex stage is 1");
 
-/* 编译器标识里的版本号个数：翻译库的版本号就是这三个 32 位数，取值由
- * DXIL_SPV_API_VERSION_* 宏给出（升级子项目时随宏变化，不写死数值）。 */
+/* 编译器标识里的版本号个数：翻译库的版本号就是这三个 32 位数，取值由生成头
+ * d3d12_dxil_spirv_version.h 的 D3D12_DXIL_SPV_API_VERSION_* 宏给出（构建时从翻译库头
+ * dxil_spirv_c.h 取出，升级子项目时随之变化，不写死数值）。 */
 _Static_assert(D3D12_CACHE_DXIL_VERSION_WORDS == 3u, "three version words");
 
 /* 开发板实测的一份 ShaderCodeHash。 */
@@ -347,11 +348,11 @@ case_key_stable(void)
    CHECK(memcmp(a.bytes + D3D12_CACHE_KEY_OFF_BUILD_ID, PACKAGE_VERSION,
                 strlen(PACKAGE_VERSION)) == 0);
    CHECK(d3d12_cache_read_u32(a.bytes + D3D12_CACHE_KEY_OFF_DXIL_VERSION) ==
-         DXIL_SPV_API_VERSION_MAJOR);
+         D3D12_DXIL_SPV_API_VERSION_MAJOR);
    CHECK(d3d12_cache_read_u32(a.bytes + D3D12_CACHE_KEY_OFF_DXIL_VERSION + 4) ==
-         DXIL_SPV_API_VERSION_MINOR);
+         D3D12_DXIL_SPV_API_VERSION_MINOR);
    CHECK(d3d12_cache_read_u32(a.bytes + D3D12_CACHE_KEY_OFF_DXIL_VERSION + 8) ==
-         DXIL_SPV_API_VERSION_PATCH);
+         D3D12_DXIL_SPV_API_VERSION_PATCH);
 
    /* 像素键同样稳定，且与顶点键不同。 */
    make_pixel_key(&gfx);
@@ -523,7 +524,7 @@ case_key_parts(void)
 
    /* dxil-spirv 的修订号。 */
    in = base_in;
-   in.compiler.dxil_spirv_version[2] = DXIL_SPV_API_VERSION_PATCH + 1u;
+   in.compiler.dxil_spirv_version[2] = D3D12_DXIL_SPV_API_VERSION_PATCH + 1u;
    d3d12_cache_key_make(&key, &in);
    CHECK(!d3d12_cache_key_equal(&base, &key));
 
@@ -941,7 +942,7 @@ case_library_header(void)
          D3D12_CACHE_CHECK_BAD_COMPILER);
    memcpy(value, base, sizeof(value));
    d3d12_cache_write_u32(value + D3D12_CACHE_LIBRARY_HEADER_OFF_DXIL_VERSION + 4,
-                         DXIL_SPV_API_VERSION_MINOR + 1u);
+                         D3D12_DXIL_SPV_API_VERSION_MINOR + 1u);
    CHECK(d3d12_cache_library_header_check(value, sizeof(value), &compiler,
                                          &device, NULL) ==
          D3D12_CACHE_CHECK_BAD_COMPILER);
@@ -1014,9 +1015,9 @@ case_compiler_id(void)
    CHECK(memcmp(id.build_id, PACKAGE_VERSION, strlen(PACKAGE_VERSION)) == 0);
    CHECK(id.build_id[strlen(PACKAGE_VERSION)] == 0u);
    CHECK(strcmp((const char *)id.build_id, PACKAGE_VERSION) == 0);
-   CHECK(id.dxil_spirv_version[0] == DXIL_SPV_API_VERSION_MAJOR);
-   CHECK(id.dxil_spirv_version[1] == DXIL_SPV_API_VERSION_MINOR);
-   CHECK(id.dxil_spirv_version[2] == DXIL_SPV_API_VERSION_PATCH);
+   CHECK(id.dxil_spirv_version[0] == D3D12_DXIL_SPV_API_VERSION_MAJOR);
+   CHECK(id.dxil_spirv_version[1] == D3D12_DXIL_SPV_API_VERSION_MINOR);
+   CHECK(id.dxil_spirv_version[2] == D3D12_DXIL_SPV_API_VERSION_PATCH);
    d3d12_cache_compiler_id_init(NULL); /* 不崩溃 */
 }
 

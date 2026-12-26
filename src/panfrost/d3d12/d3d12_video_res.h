@@ -8,7 +8,7 @@
  *
  * 四种视频格式（NV12、P010、YUY2、AYUV）的纹理建成 PanVK 的线性图像，两平面的
  * 是两平面图像、YUY2 与 AYUV 是单平面图像；层内各平面的偏移、共用行距、层距与
- * 总大小都由公共层的布局定（VideoFormat.h 的 vfmtComputeD3d12Layout）。这份布局
+ * 总大小都由公共层的布局定（VideoFormatLayout.h 的 vfmtComputeD3d12Layout）。这份布局
  * 在建立时算一次、记进纹理对象，建成之后按它核对 PanVK 交回的子资源布局，之后
  * 供解码、编码与视频处理的模块按地址取参考帧与输出面。布局只有一份：本头与
  * d3d12_layout_rules_video_params 都调同一个函数，不另写行距、平面偏移与对齐。

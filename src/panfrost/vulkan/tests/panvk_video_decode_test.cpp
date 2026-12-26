@@ -102,6 +102,7 @@ extern "C" {
 #include "rockchip/vcodec/vcodec_hevc_vectors_data.h"
 #include "rockchip/vcodec/vcodec_vp9_vectors_data.h"
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 static struct panvk_offline *offline;
 static int failures;

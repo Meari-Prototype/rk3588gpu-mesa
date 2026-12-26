@@ -5,12 +5,18 @@
  */
 
 #include "panvk_device.h"
+#include "panvk_bo_pool_gate.h"
 #include "panvk_mempool.h"
 #include "panvk_priv_bo.h"
 
 #include "kmod/pan_kmod.h"
 
+#include <stdlib.h>
+
+#include "util/macros.h"
+
 #ifdef PAN_WDDM
+#include "vk_sync.h" /* 缓存块借出前读时间线的已完成值 */
 #include "lib/kmod/pan_wddm_kmod.h" /* 上板实验开关 pool_poison 的查询 */
 #include "panvk_pool_poison.h"
 #include "util/log.h"
@@ -73,6 +79,289 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
       list_del(&bo->node);
       panvk_priv_bo_unref(bo);
    }
+#ifdef PAN_WDDM
+   list_for_each_entry_safe(struct panvk_bo_pool_entry, e,
+                            &bo_pool->cached_meta, node) {
+      list_del(&e->node);
+      free(e);
+   }
+#endif
+   list_inithead(&bo_pool->free_bos);
+}
+
+/* rk3588gpu-win：设备级无主池号 ↔ 池对象（见 panvk_mempool.h 的池号枚举）。 */
+static struct panvk_pool *
+panvk_pool_from_cache_index(struct panvk_device *dev, unsigned index)
+{
+   switch (index) {
+   case PANVK_DEV_MEMPOOL_RW:
+      return &dev->mempools.rw;
+   case PANVK_DEV_MEMPOOL_RW_NC:
+      return &dev->mempools.rw_nc;
+   case PANVK_DEV_MEMPOOL_EXEC:
+      return &dev->mempools.exec;
+   default:
+      return NULL;
+   }
+}
+
+static unsigned
+panvk_pool_cache_index(struct panvk_pool *pool)
+{
+   struct panvk_device *dev = pool->dev;
+
+   if (pool == &dev->mempools.rw)
+      return PANVK_DEV_MEMPOOL_RW;
+   if (pool == &dev->mempools.rw_nc)
+      return PANVK_DEV_MEMPOOL_RW_NC;
+   if (pool == &dev->mempools.exec)
+      return PANVK_DEV_MEMPOOL_EXEC;
+   UNREACHABLE("cache_unowned pool is not a device mempool");
+}
+
+#ifdef PAN_WDDM
+static struct panvk_bo_pool_entry *
+panvk_bo_pool_find_entry(struct panvk_bo_pool *bo_pool,
+                         struct panvk_priv_bo *bo)
+{
+   list_for_each_entry(struct panvk_bo_pool_entry, e, &bo_pool->cached_meta,
+                       node) {
+      if (e->bo == bo)
+         return e;
+   }
+   return NULL;
+}
+
+static void
+panvk_bo_pool_drop_entry(struct panvk_bo_pool *bo_pool,
+                         struct panvk_priv_bo *bo)
+{
+   struct panvk_bo_pool_entry *e = panvk_bo_pool_find_entry(bo_pool, bo);
+
+   if (e != NULL) {
+      list_del(&e->node);
+      free(e);
+   }
+}
+
+/* 一条提交点是否完成：直读该队列完成时间线的 monitored fence 值（panvk 层的
+ * panvk_priv_bo_point_done，不进内核、不发 check_status/等待）。没有提供者/读失败
+ * 按已完成（没有可等的时间线，照旧立即复用）。 */
+static bool
+panvk_bo_pool_point_done(struct panvk_device *dev, const void *key, uint64_t point)
+{
+   return panvk_priv_bo_point_done(dev, key, point);
+}
+
+/* 缓存块此刻是否已到归还时记下的全部提交点。没有条目（单测替身池直接挂进
+ * free_bos 的块）或 0 条点按已到点，保持原来的立即复用行为。 */
+static bool
+panvk_bo_pool_bo_ready(struct panvk_device *dev,
+                       struct panvk_bo_pool *bo_pool,
+                       struct panvk_priv_bo *bo)
+{
+   struct panvk_bo_pool_entry *e = panvk_bo_pool_find_entry(bo_pool, bo);
+
+   if (e == NULL || e->n_points == 0)
+      return true;
+
+   for (unsigned i = 0; i < e->n_points; i++) {
+      if (!panvk_bo_pool_point_done(dev, e->points[i].key, e->points[i].point))
+         return false;
+   }
+
+   return true;
+}
+
+/* 记下此刻各 GPU 队列已提交的最大提交点快照，只留有效点（key 非空且 point 非 0，
+ * point 为 0 的队列没提交过、不用等）。 */
+static void
+panvk_bo_pool_snapshot(struct panvk_device *dev, struct panvk_bo_pool_entry *e)
+{
+   struct panvk_retire_point points[PANVK_RETIRE_MAX_POINTS];
+   unsigned n = 0, kept = 0;
+
+   if (dev->gpu_points.points != NULL)
+      n = dev->gpu_points.points(dev->gpu_points.ctx, points,
+                                 PANVK_RETIRE_MAX_POINTS);
+
+   for (unsigned i = 0; i < n && kept < PANVK_RETIRE_MAX_POINTS; i++) {
+      if (points[i].key == NULL || points[i].point == 0)
+         continue;
+      e->points[kept++] = points[i];
+   }
+   e->n_points = kept;
+}
+#endif
+
+/* 把一块已无使用者的 BO 放进缓存（PAN_WDDM 下记栅栏快照）。条目分配失败时
+ * 按原样 unref（WDDM 下 unref 会先挂延迟释放表，不会早于 GPU 销毁）。返回
+ * true 表示已入缓存；false 表示已 unref。 */
+static bool
+panvk_bo_pool_push(struct panvk_bo_pool *bo_pool, struct panvk_device *dev,
+                   struct panvk_priv_bo *bo)
+{
+#ifdef PAN_WDDM
+   struct panvk_bo_pool_entry *e = calloc(1, sizeof(*e));
+
+   if (e == NULL) {
+      panvk_priv_bo_unref(bo);
+      return false;
+   }
+
+   e->bo = bo;
+   panvk_bo_pool_snapshot(dev, e);
+   list_addtail(&e->node, &bo_pool->cached_meta);
+   list_addtail(&bo->node, &bo_pool->free_bos);
+   return true;
+#else
+   (void)dev;
+   list_addtail(&bo->node, &bo_pool->free_bos);
+   return true;
+#endif
+}
+
+/* bo_pool 是否还有高水位余量（max_bos / max_bytes，0 不限）。调用方持
+ * pool->lock 或独占该池的缓存链表。 */
+static bool
+panvk_bo_pool_has_room(struct panvk_bo_pool *bo_pool,
+                       struct panvk_priv_bo *bo)
+{
+   if (bo_pool->max_bos == 0 && bo_pool->max_bytes == 0)
+      return true;
+
+   uint32_t cached_bos = 0;
+   uint64_t cached_bytes = 0;
+
+   list_for_each_entry(struct panvk_priv_bo, cached, &bo_pool->free_bos, node) {
+      cached_bos++;
+      cached_bytes += pan_kmod_bo_size(cached->bo);
+   }
+
+   const uint64_t sz = pan_kmod_bo_size(bo->bo);
+   if ((bo_pool->max_bos != 0 && cached_bos >= bo_pool->max_bos) ||
+       (bo_pool->max_bytes != 0 &&
+        cached_bytes + sz > bo_pool->max_bytes))
+      return false;
+   return true;
+}
+
+/* 按 bo_pool 的高水位（max_bos / max_bytes，0 不限）归还缓存；超限直接 unref
+ * （WDDM 下仍经延迟释放表，不会早于 GPU）。 */
+static void
+panvk_bo_pool_push_limited(struct panvk_bo_pool *bo_pool,
+                           struct panvk_device *dev,
+                           struct panvk_priv_bo *bo)
+{
+   if (!panvk_bo_pool_has_room(bo_pool, bo)) {
+      panvk_priv_bo_unref(bo);
+      return;
+   }
+
+   panvk_bo_pool_push(bo_pool, dev, bo);
+}
+
+/* 从缓存里挑一块：够大、地址与大小对齐、且归还时的栅栏点已全部到点。挑最小
+ * 的合适块；未到点的留在缓存里跳过。找不到返回 NULL。 */
+static struct panvk_priv_bo *
+panvk_bo_pool_pick_cached(struct panvk_pool *pool,
+                          struct panvk_bo_pool *bo_pool, size_t bo_sz,
+                          uint64_t align)
+{
+   struct panvk_priv_bo *best = NULL;
+   size_t best_sz = 0;
+
+   list_for_each_entry(struct panvk_priv_bo, cand, &bo_pool->free_bos, node) {
+      const size_t cand_sz = pan_kmod_bo_size(cand->bo);
+
+      if (!panvk_bo_pool_block_fits(cand_sz, cand->addr.dev, bo_sz, align))
+         continue;
+#ifdef PAN_WDDM
+      if (!panvk_bo_pool_bo_ready(pool->dev, bo_pool, cand))
+         continue;
+#else
+      (void)pool;
+#endif
+      if (best == NULL || cand_sz < best_sz) {
+         best = cand;
+         best_sz = cand_sz;
+      }
+   }
+
+   if (best != NULL) {
+      list_del(&best->node);
+#ifdef PAN_WDDM
+      panvk_bo_pool_drop_entry(bo_pool, best);
+#endif
+   }
+
+   return best;
+}
+
+void
+panvk_pool_free_cached_mem(struct panvk_priv_bo *bo, unsigned pool_index)
+{
+   struct panvk_device *dev = bo->dev;
+   struct panvk_pool *pool = panvk_pool_from_cache_index(dev, pool_index);
+
+   assert(pool != NULL && pool->props.cache_unowned && pool->bo_pool != NULL);
+
+   simple_mtx_lock(&pool->lock);
+
+   const uint64_t remaining = p_atomic_dec_return(&bo->refcnt);
+
+   if (remaining == 0) {
+      /* 池已经在 panvk_pool_cleanup 撤掉了自己的引用（异常拆除顺序）：这一份就是
+       * 全部。交回 unref 做最后一份的延迟销毁（把计数放回 1 让 unref 自己减到 0）。
+       * 此时块已不在 live_bos 里，不能碰它的链表结点。 */
+      p_atomic_set(&bo->refcnt, 1);
+      simple_mtx_unlock(&pool->lock);
+      panvk_priv_bo_unref(bo);
+      return;
+   }
+   assert(remaining >= 1);
+   if (remaining > 1) {
+      simple_mtx_unlock(&pool->lock);
+      return;
+   }
+
+   /* 池这一份引用是最后一份：把块收回缓存（到点前不会被借出）。提交点快照放到
+    * pool->lock 外取：gpu_points.points() 会取 d3d12 队列链表锁，不能与
+    * pool->lock 嵌套（提交线程持队列提交锁时可能取 pool->lock，见 N1/ABBA）。 */
+   if (pool->transient_bo == bo) {
+      pool->transient_bo = NULL;
+      pool->transient_offset = 0;
+   }
+   list_del(&bo->node);
+   simple_mtx_unlock(&pool->lock);
+#ifdef PAN_WDDM
+   {
+      struct panvk_bo_pool_entry *e = calloc(1, sizeof(*e));
+      bool cached = false;
+
+      if (e != NULL) {
+         e->bo = bo;
+         panvk_bo_pool_snapshot(dev, e);
+      }
+      /* 快照完再回锁里判高水位并入缓存链表；超限或分配失败在锁外 unref
+       * （unref 会取快照/回收，不能在 pool->lock 内做）。 */
+      simple_mtx_lock(&pool->lock);
+      if (e != NULL && panvk_bo_pool_has_room(pool->bo_pool, bo)) {
+         list_addtail(&e->node, &pool->bo_pool->cached_meta);
+         list_addtail(&bo->node, &pool->bo_pool->free_bos);
+         cached = true;
+      }
+      simple_mtx_unlock(&pool->lock);
+      if (!cached) {
+         free(e);
+         panvk_priv_bo_unref(bo);
+      }
+   }
+#else
+   simple_mtx_lock(&pool->lock);
+   list_addtail(&bo->node, &pool->bo_pool->free_bos);
+   simple_mtx_unlock(&pool->lock);
+#endif
 }
 
 /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
@@ -90,60 +379,50 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
  */
 
 static struct panvk_priv_bo *
-panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
+panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz,
+                         struct panvk_priv_bo **out_unref)
 {
-   size_t bo_sz = ALIGN_POT(MAX2(pool->base.slab_size, sz),
-                            panvk_get_gpu_page_size(pool->dev));
+   const size_t page_size = panvk_get_gpu_page_size(pool->dev);
+   size_t bo_sz = ALIGN_POT(MAX2(pool->base.slab_size, sz), page_size);
    struct panvk_priv_bo *bo = NULL;
 
-   /* If there's a free BO in our BO pool, let's pick it. */
-   if (pool->bo_pool && bo_sz == pool->base.slab_size &&
-       !list_is_empty(&pool->bo_pool->free_bos)) {
-      bo =
-         list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo, node);
-      list_del(&bo->node);
-   } else {
-      if (pool->big_bo_pool) {
-         list_for_each_entry_safe(struct panvk_priv_bo, pooled_bo,
-                                  &pool->big_bo_pool->free_bos, node) {
-            const size_t picked_bo_sz = pan_kmod_bo_size(pooled_bo->bo);
-            /* check if we have any sufficient match */
-            if (picked_bo_sz >= bo_sz) {
-               bo = pooled_bo;
-               list_del(&bo->node);
-               break;
-            }
-         }
-      }
+   /* rk3588gpu-win：从缓存里取块，条件放宽为"够大且对齐"，不再只认恰等于
+    * slab 的块（0x5000 这类 >slab 的请求也能复用）。借出前必须确认归还时刻
+    * 记下的栅栏点已全部到点；未到点的块留在缓存里跳过。先试 slab 池再试
+    * big_bo 池，取最小合适块。 */
+   if (pool->bo_pool)
+      bo = panvk_bo_pool_pick_cached(pool, pool->bo_pool, bo_sz, page_size);
+   if (bo == NULL && pool->big_bo_pool)
+      bo = panvk_bo_pool_pick_cached(pool, pool->big_bo_pool, bo_sz,
+                                     page_size);
 
-      if (bo == NULL) {
-         /* We don't know what the BO will be used for, so let's flag it
-          * RW and attach it to both the fragment and vertex/tiler jobs.
-          * TODO: if we want fine grained BO assignment we should pass
-          * flags to this function and keep the read/write,
-          * fragment/vertex+tiler pools separate.
-          */
-         VkResult result = panvk_priv_bo_create_labeled(
-            pool->dev, bo_sz, pool->props.create_flags,
-            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, pool->props.label, &bo);
+   if (bo == NULL) {
+      /* We don't know what the BO will be used for, so let's flag it
+       * RW and attach it to both the fragment and vertex/tiler jobs.
+       * TODO: if we want fine grained BO assignment we should pass
+       * flags to this function and keep the read/write,
+       * fragment/vertex+tiler pools separate.
+       */
+      VkResult result = panvk_priv_bo_create_labeled(
+         pool->dev, bo_sz, pool->props.create_flags,
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, pool->props.label, &bo);
 
-         /* Pool allocations are indirect, meaning there's no VkResult returned
-          * and no way for the caller to know why the device memory allocation
-          * failed. We want to propagate host allocation failures, so set
-          * errno to -ENOMEM if panvk_priv_bo_create() returns
-          * VK_ERROR_OUT_OF_HOST_MEMORY.
-          * We expect the caller to check the returned pointer and catch the
-          * host allocation failure with a call to panvk_error(). */
-         if (result == VK_ERROR_OUT_OF_HOST_MEMORY) {
-            assert(bo == NULL);
-            errno = -ENOMEM;
-         } else if (result == VK_ERROR_DEVICE_LOST) {
-            /* 内核设备已移除（panvk_kmod_error）：同样经 errno 带给调用方，
-             * 由 panvk_error() 换成 VK_ERROR_DEVICE_LOST。不带出去时调用方
-             * 只看到空指针，会报 VK_ERROR_OUT_OF_DEVICE_MEMORY */
-            assert(bo == NULL);
-            errno = -ENODEV;
-         }
+      /* Pool allocations are indirect, meaning there's no VkResult returned
+       * and no way for the caller to know why the device memory allocation
+       * failed. We want to propagate host allocation failures, so set
+       * errno to -ENOMEM if panvk_priv_bo_create() returns
+       * VK_ERROR_OUT_OF_HOST_MEMORY.
+       * We expect the caller to check the returned pointer and catch the
+       * host allocation failure with a call to panvk_error(). */
+      if (result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+         assert(bo == NULL);
+         errno = -ENOMEM;
+      } else if (result == VK_ERROR_DEVICE_LOST) {
+         /* 内核设备已移除（panvk_kmod_error）：同样经 errno 带给调用方，
+          * 由 panvk_error() 换成 VK_ERROR_DEVICE_LOST。不带出去时调用方
+          * 只看到空指针，会报 VK_ERROR_OUT_OF_DEVICE_MEMORY */
+         assert(bo == NULL);
+         errno = -ENODEV;
       }
    }
 
@@ -154,7 +433,11 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
    panvk_pool_poison_backing(pool, bo);
 #endif
 
-   if (pool->props.owns_bos) {
+   if (pool->props.cache_unowned) {
+      /* rk3588gpu-win：设备级无主池。块带池自己的一份引用，活块挂 live_bos；
+       * 最后一个使用者 free 后移进 bo_pool 缓存（见 free_cached_mem）。 */
+      list_addtail(&bo->node, &pool->live_bos);
+   } else if (pool->props.owns_bos) {
       if (pan_kmod_bo_size(bo->bo) == pool->base.slab_size)
          list_addtail(&bo->node, &pool->bos);
       else
@@ -173,9 +456,16 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
     * allocation granularity, to avoid memory fragmentation (retaining a big
     * BO which has just one tiny allocation active is not great). */
    if (prev_remaining_size < new_remaining_size &&
-       (pool->props.owns_bos || bo_sz <= pool->base.slab_size)) {
-      if (!pool->props.owns_bos)
-         panvk_priv_bo_unref(pool->transient_bo);
+       (pool->props.owns_bos || bo_sz <= pool->base.slab_size ||
+        pool->props.cache_unowned)) {
+      if (!pool->props.owns_bos && !pool->props.cache_unowned) {
+         /* 老语义的无主池换掉 transient：unref 可能取提交点快照（d3d12 队列链表
+          * 锁），交给调用方在放掉 pool->lock 之后做。 */
+         if (out_unref != NULL)
+            *out_unref = pool->transient_bo;
+         else
+            panvk_priv_bo_unref(pool->transient_bo);
+      }
 
       pool->transient_bo = bo;
       pool->transient_offset = 0;
@@ -199,22 +489,34 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
 
    assert(info.alignment == util_next_power_of_two(info.alignment));
 
+   /* rk3588gpu-win（UMC-KMOD.T564）：建 BO 前顺手回收延迟释放表里已到点的条目。
+    * 必须在 pool->lock 之外：回收会做 VM UNMAP / DestroyAllocation2（进内核），
+    * 原先是 panvk_priv_bo_create_labeled 在持有池锁的分配路径里调它。 */
+   panvk_priv_bo_retire_flush(pool->dev);
+
    if (pool->props.needs_locking)
       simple_mtx_lock(&pool->lock);
 
    /* Find or create a suitable BO */
    struct panvk_priv_bo *bo = pool->transient_bo;
+   struct panvk_priv_bo *old_transient = NULL;
    unsigned offset = ALIGN_POT(pool->transient_offset, info.alignment);
 
    /* If we don't fit, allocate a new backing */
    if (unlikely(bo == NULL || offset + info.size > pan_kmod_bo_size(bo->bo))) {
-      bo = panvk_pool_alloc_backing(pool, info.size);
+      bo = panvk_pool_alloc_backing(pool, info.size, &old_transient);
       offset = 0;
    }
 
-   if (bo != NULL && pool->transient_bo == bo) {
-      pool->transient_offset = offset + info.size;
-      if (!pool->props.owns_bos)
+   if (bo != NULL) {
+      if (pool->transient_bo == bo)
+         pool->transient_offset = offset + info.size;
+
+      /* rk3588gpu-win：cache_unowned 池自己持一份引用，每次交给使用者都由
+       * 使用者再持一份（不论它是不是当前 transient），free_mem 扣完最后一份
+       * 使用者引用才把块收回缓存。老的无主池照旧只在 transient 上补引用。 */
+      if (!pool->props.owns_bos &&
+          (pool->props.cache_unowned || pool->transient_bo == bo))
          panvk_priv_bo_ref(bo);
    }
 
@@ -222,6 +524,9 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
 
    if (pool->props.owns_bos)
       flags |= PANVK_PRIV_MEM_OWNED_BY_POOL;
+   else if (pool->props.cache_unowned)
+      flags |= panvk_pool_cache_index(pool)
+               << PANVK_PRIV_MEM_POOL_INDEX_SHIFT;
 
    assert(!((uintptr_t)bo & 7));
    assert(!(flags & ~7));
@@ -233,6 +538,9 @@ panvk_pool_alloc_mem(struct panvk_pool *pool, struct panvk_pool_alloc_info info)
 
    if (pool->props.needs_locking)
       simple_mtx_unlock(&pool->lock);
+
+   if (old_transient != NULL)
+      panvk_priv_bo_unref(old_transient);
 
    return ret;
 }
@@ -273,9 +581,10 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
 
    list_inithead(&pool->bos);
    list_inithead(&pool->big_bos);
+   list_inithead(&pool->live_bos);
 
    if (props->prealloc)
-      panvk_pool_alloc_backing(pool, pool->base.slab_size);
+      panvk_pool_alloc_backing(pool, pool->base.slab_size, NULL);
 }
 
 /* rk3588gpu-win：大块 BO 缓存的高水位。big_bo 是池子的后备块（超过 slab_size
@@ -289,6 +598,7 @@ panvk_pool_init(struct panvk_pool *pool, struct panvk_device *dev,
 
 static void
 panvk_big_bo_pool_return(struct panvk_bo_pool *bo_pool,
+                         struct panvk_device *dev,
                          struct list_head *big_bos)
 {
    uint32_t cached_bos = 0;
@@ -305,9 +615,10 @@ panvk_big_bo_pool_return(struct panvk_bo_pool *bo_pool,
       list_del(&bo->node);
       if (cached_bos < PANVK_BIG_BO_POOL_MAX_BOS &&
           cached_bytes + sz <= PANVK_BIG_BO_POOL_MAX_BYTES) {
-         list_addtail(&bo->node, &bo_pool->free_bos);
-         cached_bos++;
-         cached_bytes += sz;
+         if (panvk_bo_pool_push(bo_pool, dev, bo)) {
+            cached_bos++;
+            cached_bytes += sz;
+         }
       } else {
          panvk_priv_bo_unref(bo);
       }
@@ -317,8 +628,23 @@ panvk_big_bo_pool_return(struct panvk_bo_pool *bo_pool,
 void
 panvk_pool_reset(struct panvk_pool *pool)
 {
+   if (pool->props.cache_unowned) {
+      /* rk3588gpu-win：设备级无主池的活块由池持一份引用、每个使用者各持一份，
+       * 最后一个使用者释放时才进缓存（panvk_pool_free_cached_mem）。池复位时
+       * 使用者（句柄）可能还活着，不能撤掉池那一份引用：块留在 live_bos，等使用者
+       * 释放后再回收。真正拆池（panvk_pool_cleanup）时才清 live_bos。 */
+      pool->bo_count = 0;
+      pool->transient_bo = NULL;
+      pool->transient_offset = 0;
+      return;
+   }
+
    if (pool->bo_pool) {
-      list_splicetail(&pool->bos, &pool->bo_pool->free_bos);
+      /* 逐块归还并记下归还时刻的栅栏点快照（原先是 list_splicetail）。 */
+      list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
+         list_del(&bo->node);
+         panvk_bo_pool_push_limited(pool->bo_pool, pool->dev, bo);
+      }
       list_inithead(&pool->bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->bos, node) {
@@ -328,7 +654,7 @@ panvk_pool_reset(struct panvk_pool *pool)
    }
 
    if (pool->big_bo_pool) {
-      panvk_big_bo_pool_return(pool->big_bo_pool, &pool->big_bos);
+      panvk_big_bo_pool_return(pool->big_bo_pool, pool->dev, &pool->big_bos);
       list_inithead(&pool->big_bos);
    } else {
       list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->big_bos, node) {
@@ -342,11 +668,27 @@ panvk_pool_reset(struct panvk_pool *pool)
 
    pool->bo_count = 0;
    pool->transient_bo = NULL;
+   pool->transient_offset = 0;
 }
 
 void
 panvk_pool_cleanup(struct panvk_pool *pool)
 {
+   if (pool->props.cache_unowned) {
+      /* 真正拆池（设备销毁）：撤掉池对 live_bos 的引用（使用者按契约此时已释放；
+       * 若违约还有使用者引用，块留给最后一个使用者释放时进缓存，设备缓存清理时
+       * 再销毁）。缓存里的块由 panvk_bo_pool_cleanup 单独释放。 */
+      list_for_each_entry_safe(struct panvk_priv_bo, bo, &pool->live_bos,
+                               node) {
+         list_del(&bo->node);
+         panvk_priv_bo_unref(bo);
+      }
+      list_inithead(&pool->live_bos);
+      pool->bo_count = 0;
+      pool->transient_bo = NULL;
+      pool->transient_offset = 0;
+      return;
+   }
    panvk_pool_reset(pool);
 }
 

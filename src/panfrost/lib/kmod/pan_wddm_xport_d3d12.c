@@ -978,6 +978,11 @@ const struct pan_wddm_xport pan_wddm_xport_d3d12 = {
    /* 本传输建的运行时设备没有 LUID：地址池与退路记录改用运行时适配器句柄 */
    .va_share_key = pan_wddm_xport_d3d12_rt_adapter_key,
    .update_gpu_virtual_address = d12_update_gpu_virtual_address,
+   /* caps 为 0：不开驻留管理（D3D12 运行时自己管驻留）、共享栅栏允许；不填
+    * dev_destroyed：拆设备时不摘回调传输的呈现登记表。组号查的是内嵌回调传输
+    * 的同一张表（pan_wddm_xport_d3d12_ctx_lookup） */
+   .kind = PAN_WDDM_KMOD_XPORT_D3D12,
+   .ctx_lookup = pan_wddm_xport_d3d12_ctx_lookup,
 };
 
 void

@@ -825,7 +825,7 @@ mesh_record_gpu_batches(struct mesh_record *r)
    }
 }
 
-/* 准备内核的取用：设备第一次用到时编译并缓存（见 panvk_vX_device.c 的
+/* 准备内核的取用：设备第一次用到时编译并缓存（见 panvk_vX_internal_gs.c 的
  * get_mesh_setup_shader），这里取出变体、装它的推常量、建它的资源表，录制期各做
  * 一次。之后每轮或每批只派发。取不到或无法创建时写原因并返回假，调用方丢弃这次
  * 绘制。

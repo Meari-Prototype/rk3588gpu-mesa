@@ -7,8 +7,9 @@
  * WSI 硬件呈现分段计时的分布统计的主机单测。
  *
  * wsi_win32_t450_add / wsi_win32_t450_avg / wsi_win32_t450_pct 是 static inline 的
- * 纯函数（声明在 wsi_common.h），MESA_VK_WSI_DEBUG=t450 的直方图靠它们给出均值、
- * p50、p99 与最大值；主机上不需要 D3D11 设备与窗口。
+ * 纯函数（声明在 wsi_common_win32_rules.h，经 wsi_common.h 包含），
+ * MESA_VK_WSI_DEBUG=t450 的直方图靠它们给出均值、p50、p99 与最大值；主机上不需要
+ * D3D11 设备与窗口。
  *
  * 逐项传入：
  * - 空表：均值为 0、百分位为 0、最大值为 0（没有样本时输出行整行不打，这里只

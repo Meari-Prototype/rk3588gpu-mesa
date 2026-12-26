@@ -66,7 +66,7 @@
  * 此刻的值 [参考: ext-src/DirectX-Specs/d3d/Raytracing.md:3755-3803]。建成之后子对象
  * 不持有父对象的任何驱动对象，父对象先销毁不影响它。
  *
- * 四套描述符集布局取自设备的内部绑定布局（d3d12_panvk_layouts.h）：第 0～2 套是
+ * 四套描述符集布局取自设备的内部绑定布局（经后端表的 binding_layouts_get）：第 0～2 套是
  * 三套堆，第 3 套是状态对象的静态采样器集合。前端不引 Vulkan 头，取用方式见下面
  * struct d3d12_rt_set_layouts 的说明。
  *
@@ -93,8 +93,8 @@
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
-#include "d3d12_panvk_layouts.h"
 #include "d3d12_root_signature.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_sampler.h"
 #include "d3d12_shader_dxil.h"
 
@@ -122,11 +122,11 @@
  * 翻译库按截断后的名字查不到导出，写出的原因里有名字，能认出来。 */
 #define D3D12_RT_EXPORT_NAME_MAX D3D12_RTSO_REASON_MAX
 
-/* 四套描述符集布局：四个不透明句柄（VkDescriptorSetLayout）。d3d12_panvk_layouts.h
- * 只前置声明 PanVK 一侧的结构（前端不引 Vulkan 头），因此这里按同一布局立一个
- * 只读的镜像类型：四个句柄连续排列，每个 8 字节。d3d12_shader_panvk.c 的
- * d3d12_panvk_layouts_get 把登记的结构整份复制到调用方给的结构里，两个结构的字节
- * 布局因此必须相同。
+/* 四套描述符集布局：四个不透明句柄（VkDescriptorSetLayout）。d3d12_device.h 只
+ * 前置声明 PanVK 一侧的结构（前端不引 Vulkan 头），因此这里按同一布局立一个
+ * 只读的镜像类型：四个句柄连续排列，每个 8 字节。后端表的 binding_layouts_get
+ * （d3d12_shader_panvk.c 的 d3d12_panvk_layouts_get）把登记的结构整份复制到调用方
+ * 给的结构里，两个结构的字节布局因此必须相同。
  *
  * VkDescriptorSetLayout 是非分派句柄：64 位目标上是指针，32 位目标上
  * VK_USE_64_BIT_PTR_DEFINES 为 0，句柄是 uint64_t（vulkan_core.h 的
@@ -3308,7 +3308,7 @@ rtso_backend_pipeline_create(const char *where, struct d3d12_rt_state_object *so
                              const char *step, void **out_pipeline)
 {
    struct d3d12_device *dev = so->device;
-   HRESULT hr = dev->backend->rt_pipeline_create(dev, desc, out_pipeline);
+   HRESULT hr = dev->backend->rt->rt_pipeline_create(dev, desc, out_pipeline);
 
    if (hr != S_OK) {
       d3d12_log_once(where, step,
@@ -3340,8 +3340,8 @@ rtso_destroy_pipelines(const char *where, struct d3d12_rt_state_object *so,
       pipelines[count++] = so->library;
    for (i = 0; i < count; i++) {
       if (dev != NULL && dev->backend != NULL &&
-          dev->backend->rt_pipeline_destroy != NULL) {
-         dev->backend->rt_pipeline_destroy(dev, pipelines[i]);
+          dev->backend->rt->rt_pipeline_destroy != NULL) {
+         dev->backend->rt->rt_pipeline_destroy(dev, pipelines[i]);
       } else {
          d3d12_log_once(where, "no ray tracing pipeline destroy",
                         "%s: state object %p cannot release the ray tracing "
@@ -3604,11 +3604,13 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
       /* 四套描述符集布局与推常量范围的字节数：布局取设备的内部绑定布局，推常量按
        * 全局根签名里最大的推常量双字数（所有导出共用一条管线布局）。 */
       memset(&layouts, 0, sizeof(layouts));
-#ifdef D3D12_WITH_PANVK_DEVICE
-      /* 四套布局由 d3d12_shader_panvk.c 在建设备的第五步登记，随设备存在；取不到时
-       * 只有一种情形：这一档设备不建内部逻辑设备（单测的假后端替换了那一步）。此时
-       * 四个句柄按空指针交下，后端写原因拒绝，建管线失败。 */
-      if (!d3d12_panvk_layouts_get(
+      /* 四套布局由 d3d12_shader_panvk.c 在建设备的第五步登记，随设备存在，经后端
+       * 表的 binding_layouts_get 取（d3d12_device.h）。取不到时只有一种情形：这一档
+       * 设备不建内部逻辑设备（单测的假后端替换了那一步）；表项为空（不带 PanVK 的
+       * 档）与取不到同样处理。此时四个句柄按空指针交下，后端写原因拒绝，建管线
+       * 失败。 */
+      if (dev->backend == NULL || dev->backend->binding_layouts_get == NULL ||
+          !dev->backend->binding_layouts_get(
              dev, (struct panvk_d3d12_binding_layouts *)&layouts)) {
          d3d12_log_once(where, "no binding layouts",
                         "%s: state object %p: the device %p has no internal "
@@ -3616,7 +3618,6 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
                         "layouts are passed as NULL", where, (void *)so,
                         (void *)dev);
       }
-#endif
       for (i = 0; i < desc->global_root_signature_count; i++) {
          struct d3d12_root_signature_layout layout;
          const struct d3d12_root_signature *rs =
@@ -3728,7 +3729,7 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
          goto out;
       }
 
-      if (dev->backend == NULL || dev->backend->rt_pipeline_create == NULL) {
+      if (dev->backend == NULL || dev->backend->rt->rt_pipeline_create == NULL) {
          d3d12_log_once(where, "no ray tracing pipeline entry",
                         "%s: state object %p rejected: the backend table of "
                         "device %p has no ray tracing pipeline create entry, "
@@ -3796,7 +3797,7 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
             hr = E_OUTOFMEMORY;
             goto out;
          }
-         if (dev->backend->rt_pipeline_group_handles == NULL) {
+         if (dev->backend->rt->rt_pipeline_group_handles == NULL) {
             d3d12_log_once(where, "no group handle entry",
                            "%s: state object %p rejected: the backend table of "
                            "device %p has no shader group handle entry, return "
@@ -3804,7 +3805,7 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
             hr = E_FAIL;
             goto out;
          }
-         hr = dev->backend->rt_pipeline_group_handles(
+         hr = dev->backend->rt->rt_pipeline_group_handles(
             dev, handle_source, 0, build->group_count, build->handles,
             handle_bytes);
          if (hr != S_OK) {
@@ -3846,7 +3847,7 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
        * 位置各量一次（组里没有那个着色器的位置不问，后端对那种位置回 0）；组里没有
        * 的位置保持 0。取不到时后端回 0，不写原因。追加时父对象那些导出也重新量：它们
        * 在子对象最终管线里的组号变了，而 PanVK 对库管线回答的组栈大小恒为 0。 */
-      if (dev->backend->rt_pipeline_group_stack_size != NULL) {
+      if (dev->backend->rt->rt_pipeline_group_stack_size != NULL) {
          for (i = 0; i < so->export_count; i++) {
             struct d3d12_rt_export *entry = &so->exports[i];
             unsigned kind;
@@ -3858,7 +3859,7 @@ rtso_create_common(const char *where, D3D12DDI_HDEVICE hDevice,
                if ((so->shader_mask[i] & (1u << kind)) == 0)
                   continue;
                entry->stack_size[kind] =
-                  dev->backend->rt_pipeline_group_stack_size(
+                  dev->backend->rt->rt_pipeline_group_stack_size(
                      dev, so->pipeline, entry->group, kind);
             }
          }

@@ -13,7 +13,7 @@
  *    宽取 1～9（行末 1、2、3 个样本与整组）、64、66、1920；10 位源的样本值取脚本
  *    第 7 节的 0、1、64、512、940、1023 与全 1，8 位源取 0、1、64、128、191、255 与
  *    全 1；目的平面预填非 0，行末不写的半字必须保持原样。
- * 2. 紧凑面一块的字节数：P010 解码布局的紧凑亮度加紧凑色度（VideoFormat.h 的
+ * 2. 紧凑面一块的字节数：P010 解码布局的紧凑亮度加紧凑色度（VideoFormatLayout.h 的
  *    vfmtComputeLayout），另加 16 字节末尾余量、按 4096 取整（与公共层
  *    heap_compact_ref_bytes 的口径相同，末尾余量供着色器读最后一组）。
  * 3. 推常量布局：七个字段的偏移与结构字节数。
@@ -68,6 +68,7 @@
 #include "panvk_video_gpu.h"
 
 #include "rockchip/vcore/VideoB10State.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 #include "util/macros.h"
 #include "util/ralloc.h"

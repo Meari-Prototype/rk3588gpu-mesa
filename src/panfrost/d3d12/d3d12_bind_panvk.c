@@ -6,9 +6,9 @@
 /*
  * 文档：D12-PVK-DEV
  *
- * 后端表的绑定一节：把 PanVK 一侧的外部描述符集入口交给 D3D12 前端。这些项在
- * d3d12_device.h 的 struct d3d12_device_backend 里，由 d3d12_device_panvk.c
- * 填进 d3d12_device_backend_panvk。本文件做两件事：
+ * 后端表的绑定一节：把 PanVK 一侧的外部描述符集入口交给 D3D12 前端。建、拆集合两项
+ * 在主表（d3d12_device_backend.h），两项录制在 cmd 子表（d3d12_cmd_backend.h），由
+ * d3d12_device_panvk.c 填进 d3d12_device_backend_panvk 与它的 cmd 子表。本文件做两件事：
  *
  * - 按设备经 d3d12_panvk_layouts_get 取出四套布局，把 set_index 换成其中一套，
  *   再调用 panvk_d3d12_internal_heap_set_create 等入口；

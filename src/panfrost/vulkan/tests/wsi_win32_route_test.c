@@ -6,8 +6,9 @@
 /*
  * WSI 硬件呈现选路的主机单测。
  *
- * 判定是纯函数（wsi_win32_decide_present_route，声明在 wsi_common.h），主机上
- * 不需要 D3D11 设备就能传入各种输入。这里逐个覆盖：
+ * 判定是纯函数（wsi_win32_decide_present_route，声明在
+ * wsi_common_win32_rules.h，经 wsi_common.h 包含），主机上不需要 D3D11 设备就能
+ * 传入各种输入。这里逐个覆盖：
  *   - 强制软件路径（MESA_VK_WSI_DEBUG=sw）；
  *   - 会话 0、会话号查不到（-1）、会话 1；
  *   - 物理设备没报 LUID、驱动没挂导入回调；

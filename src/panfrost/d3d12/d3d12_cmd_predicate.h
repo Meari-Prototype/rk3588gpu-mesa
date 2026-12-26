@@ -16,7 +16,7 @@
  *
  * 两个区间函数给被预测的录制入口开与关谓词：入口取到录制目标、处理过 Bundle 与
  * 核完参数之后调 begin，入口自己的命令录完之后调 end。谓词的状态在命令列表对象
- * 里（struct d3d12_cmd_predicate，d3d12_cmd_list.c 的字段），直接、计算、复制三
+ * 里（struct d3d12_cmd_predicate，d3d12_cmd_list_state.h 的字段），直接、计算、复制三
  * 类列表都收；Bundle 随调用方的谓词，自己不设（Bundle 上的 SetPredication 由
  * 运行时丢弃，本驱动也写一行原因拒绝）。
  *
@@ -95,7 +95,7 @@ d3d12_cmd_predicate_end(D3D12DDI_HCOMMANDLIST hCommandList,
 bool
 d3d12_cmd_predicate_active(const struct d3d12_cmd_list *list);
 
-/* 命令列表内嵌的谓词状态（实现在 d3d12_cmd_list.c：对象字段在那边不透明）。
+/* 命令列表内嵌的谓词状态（实现在 d3d12_cmd_list_state.c：对象字段对外不透明）。
  * 读写指针给设谓词与单测；只读指针对区间函数；清空给复位与销毁。list 没有建出
  * 时读写指针回空，清空什么也不做。 */
 struct d3d12_cmd_predicate *

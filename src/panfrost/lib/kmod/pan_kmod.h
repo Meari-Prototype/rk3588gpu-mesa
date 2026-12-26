@@ -658,12 +658,27 @@ struct pan_kmod_ops {
     * 缺失）、退回 [1 GiB, 4 GiB) 单窗、或非 WDDM 时返回 false，heap 按单首窗
     * 容量裁剪。窗口池被同进程别处占满属运行时动态状态，不由此判断。 */
    bool (*dev_can_add_va_windows)(struct pan_kmod_dev *dev);
+
+   /* rk3588gpu-win：按给定起点为同一个 VM 预留一个 4 GiB 数据窗（可选）。D3D12
+    * 按 GPU 地址回放时，抓帧进程里的应用堆落在某个数据窗里，回放进程要在同一
+    * 地址上重建，所以不能像 vm_add_va_window 那样由后端选窗。window_start 必须
+    * 4 GiB 对齐且整窗落在 [4 GiB, 512 GiB) 里，否则返回
+    * PAN_KMOD_VM_ADD_WINDOW_FAILED；本进程的地址池或别的驱动已占着这一窗时返回
+    * PAN_KMOD_VM_ADD_WINDOW_BUSY；窗口表满或本 VM 的数据窗数组满返回
+    * PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED（不向 VidMm 发起预留）；退路区间、没有
+    * 预留入口、或非 WDDM 后端返回 PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED。成功回 0
+    * 并写回窗长 *out_size；窗归本 VM 独占、记进它的数据窗数组，销毁时与
+    * vm_add_va_window 开的窗一起归还。失败不改变已有首窗与已持有的数据窗。 */
+   int (*vm_add_va_window_at)(struct pan_kmod_vm *vm, uint64_t window_start,
+                              uint64_t *out_size);
 };
 
-/* pan_kmod_vm_add_va_window() 的失败码（成功回 0） */
+/* pan_kmod_vm_add_va_window() 与 pan_kmod_vm_add_va_window_at() 的失败码（成功
+ * 回 0）。BUSY 只由按地址开窗返回：请求的那一窗已被别人占着。 */
 #define PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED (-1)
 #define PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED   (-2)
 #define PAN_KMOD_VM_ADD_WINDOW_FAILED      (-3)
+#define PAN_KMOD_VM_ADD_WINDOW_BUSY        (-4)
 
 /* KMD information. */
 struct pan_kmod_driver {
@@ -834,55 +849,6 @@ pan_kmod_bo_get_user_priv(const struct pan_kmod_bo *bo)
 
 struct pan_kmod_bo *pan_kmod_bo_import(struct pan_kmod_dev *dev, int fd,
                                        uint32_t flags);
-
-#ifdef PAN_WDDM
-/* rk3588gpu-win：WDDM 分配句柄导入（实现在 pan_kmod.c 的 PAN_WDDM 分支；上方
- * DRM 版的 PAN_WDDM 变体——句柄是 D3DKMT 分配句柄不是 dmabuf fd，多带 size 与
- * 归属）。按句柄去重：同一 h_allocation 重复导入回同一个 pan_kmod_bo 并加引用
- * （dev->handle_to_bo + 锁，同 DRM 分支； 定 3 禁按 hAllocation 开稠密
- * 数组），重复导入以首次的归属为准。放引用一律 pan_kmod_bo_put；最后一次放
- * 触发 bo_free、按归属销毁（owned=true 自有 = 创建方 → Deallocate2 按
- * h_rt_resource；false 借来 = 打开方 → 只 Unlock2，不销毁分配、不显式 Free
- * GPU VA）。h_allocation == 0 或 size == 0 → NULL 且不留表项。
- * 调用方须保证最后一次 pan_kmod_bo_put 落在运行时句柄仍有效时（自有：
- * hRTResource 未被运行时回收；借来：打开侧分配句柄未被运行时关），即
- * pfnDestroyResource 返回前（验收方案 4）。
- * 调用方是 gallium panfrost_bo_import（PAN_WDDM 分支）PanVK 的
- * pan_kmod_bo_import 调用点不受影响（PAN_WDDM 下仍早退回 NULL）。
- * flags 恒加 PAN_KMOD_BO_FLAG_IMPORTED；打开方能从分配私有数据判定"只能放在
- * 扫描段"时再加 PAN_KMOD_BO_FLAG_SCANOUT_ONLY（驻留管理按它取固定宽限期，
- * 自有导入改为借来时读同一个标志）分配的驻留归 D3D12 运行时管时再加
- * PAN_KMOD_BO_FLAG_RUNTIME_RESIDENCY（第一次映射不驻留）。 */
-struct pan_kmod_bo *pan_kmod_bo_import_wddm(struct pan_kmod_dev *dev,
-                                            uint32_t h_allocation, uint64_t size,
-                                            bool owned, void *h_rt_resource,
-                                            uint32_t flags);
-
-/* 按共享句柄打开之后的导入：同 pan_kmod_bo_import_wddm 的借来档（flags 0），
- * 另外在同一段 handle_to_bo.lock 内决定这次是否新建 BO。新建时 *created 为真，
- * BO 改成打开档并记下这次打开的资源、键控互斥与同步对象三个句柄（最后一次放时
- * 关掉它们）同一分配本进程已经导入过时 *created 为假，回已有的 BO 并加引用，
- * 这次打开的三个句柄归调用方关。用途：两个线程同时打开同一共享资源时，不能在
- * 锁外按引用数猜哪一方是新建的（两方都可能读到 2，都把自己的打开关掉）。
- * 失败回 NULL，*created 为假，不留表项。 */
-struct pan_kmod_bo *pan_kmod_bo_import_wddm_opened(struct pan_kmod_dev *dev,
-                                                   uint32_t h_allocation,
-                                                   uint64_t size,
-                                                   uint32_t h_resource,
-                                                   uint32_t h_keyed_mutex,
-                                                   uint32_t h_sync_object,
-                                                   bool *created);
-
-/* 放弃一次自有导入对分配的归属，交还调用方。用途：pan_kmod_bo_import_wddm 以
- * owned=true 导入成功、下一步失败（例如 GPU VA 映射失败）时，调用方要整体按失败
- * 处理并自己收回这块分配（前端显式 Deallocate）不放弃的话，接着那次
- * pan_kmod_bo_put 会按 h_rt_resource 再销毁一次，同一分配销毁两次。
- * 只在调用方持有唯一引用、且这块 BO 是自有导入时改为借来（之后最后一次放只
- * Unlock2），回 true；还有别的引用（同一句柄的重复导入命中，分配仍在别处使用）
- * 或不是自有导入时不改，回 false，调用方仍然 put。判断在 handle_to_bo.lock 下做，
- * 与导入命中时加引用互斥。 */
-bool pan_kmod_bo_disown_wddm(struct pan_kmod_bo *bo);
-#endif
 
 static inline int
 pan_kmod_bo_export(struct pan_kmod_bo *bo)
@@ -1064,6 +1030,21 @@ pan_kmod_vm_add_va_window(struct pan_kmod_vm *vm, uint64_t *out_start,
       return PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
 
    return vm->dev->ops->vm_add_va_window(vm, out_start, out_size);
+}
+
+/* 按给定起点为同一个 VM 预留一个 4 GiB 数据窗（见
+ * pan_kmod_ops.vm_add_va_window_at）。成功回 0 并写回窗长，失败回
+ * PAN_KMOD_VM_ADD_WINDOW_*（没有这个入口的后端回 UNSUPPORTED）。 */
+static inline int
+pan_kmod_vm_add_va_window_at(struct pan_kmod_vm *vm, uint64_t window_start,
+                             uint64_t *out_size)
+{
+   if (out_size)
+      *out_size = 0;
+   if (!vm || !out_size || !vm->dev->ops->vm_add_va_window_at)
+      return PAN_KMOD_VM_ADD_WINDOW_UNSUPPORTED;
+
+   return vm->dev->ops->vm_add_va_window_at(vm, window_start, out_size);
 }
 
 /* 页表更新：后端没有实现时回 -1（调用方按不可用处理）。 */

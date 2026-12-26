@@ -40,7 +40,8 @@
  * 出错态；后端失败按 d3d12_cmd_list_backend_failed 处理（列表进入出错态并经
  * pfnSetCommandListErrorCb 报一次）。
  *
- * 状态内嵌在命令列表对象里（d3d12_cmd_list.c）：复位清掉、销毁释放。关闭时显
+ * 状态内嵌在命令列表对象里（对象定义在 d3d12_cmd_list_state.h，复位与销毁在
+ * d3d12_cmd_list.c）：复位清掉、销毁释放。关闭时显
  * 式通道还开着（挂起）按现有通道关闭的结束处理：结束 Vulkan 渲染，不做解析。
  *
  * 文档：D12-X12-RPASS
@@ -127,7 +128,8 @@ void
 d3d12_cmd_rpass_cleanup(struct d3d12_cmd_rpass_state *state);
 
 /* 命令列表内嵌的显式通道状态：两个入口与单测经它取状态。没有建出的列表回
- * 空。实现在 d3d12_cmd_list.c（对象字段在那边不透明）。 */
+ * 空。实现在 d3d12_cmd_list_state.c（对象字段在私有头 d3d12_cmd_list_state.h，对
+ * 外不透明）。 */
 struct d3d12_cmd_rpass_state *
 d3d12_cmd_list_rpass_rw(struct d3d12_cmd_list *list);
 

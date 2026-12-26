@@ -83,6 +83,7 @@ struct d3d12_vp_hw_seg;
  * （d3d12_reserved_zero_pages_clear）。reserved_write_count 为 0 时
  * reserved_writes 可以为空。 */
 struct d3d12_resource;
+struct d3d12_cmd_pool;
 
 struct d3d12_queue_submittable {
    uint32_t magic;
@@ -97,6 +98,20 @@ struct d3d12_queue_submittable {
    const struct d3d12_vp_hw_seg *const *vp_hw_segs;
    uint32_t reserved_write_count;
    const struct d3d12_resource *const *reserved_writes;
+   /* 这张列表取用命令缓冲的池（复位成功时记下，Close 不清：提交入口据此把本批
+    * 最后提交点记到池上；池销毁时清掉，列表销毁时也清）。Bundle 列表不用它。 */
+   struct d3d12_cmd_pool *pool;
+   /* 录制成功时记下所属池当时的复位世代号（d3d12_cmd_pool_reset_generation）。
+    * 池被 pfnResetCommandPool 复位之后世代号前进：旧列表再被提交就是违约，
+    * 提交入口整批拒绝（ISS-UMC-KMOD-T564 的 B2，见 d3d12_queue.c）。世代号取自
+    * 进程内单调计数、不复用，所以池销毁之后私有内存被新池复用也不会与旧列表
+    * 的世代相撞。校验经进程注册表查池，不解引用可能悬空的 submit.pool。Bundle
+    * 列表与测试的假对象不用它（0；submit.pool 为空时跳过校验）。 */
+   uint32_t pool_reset_gen;
+   /* 这张列表已 Close 且尚未提交：Close 成功时置真并给池的已 Close 未提交计数
+    * 加一，成功提交、复位列表、销毁列表或所属池复位之后清掉（ISS-UMC-KMOD-
+    * T564：池复位/销毁的计数原因行用，不阻断合法的复位）。 */
+   bool pool_closed_counted;
 };
 
 /* 队列对象的私有内存字节数。pfnCalcPrivateCommandQueueSize 返回它：对象大小只
@@ -194,6 +209,46 @@ d3d12_queue_submissions(const struct d3d12_queue *queue);
 
 uint64_t
 d3d12_queue_last_point(const struct d3d12_queue *queue);
+
+/* 把本设备的提交点提供者注册给内部 PanVK 逻辑设备（私有 BO 延迟释放表与 BO
+ * 缓存用，见 panvk_priv_bo_retire.h）：点取各非视频队列原子发布的 last_point，键
+ * 是设备级稳定槽的地址（不随后端队列销毁悬空），完成判据直读该队列的完成时间线
+ * （无内核、不取提交锁）。建设备时逻辑设备建成之后调一次；只给真 PanVK 后端
+ * 注册（单测假后端不注册）。 */
+struct d3d12_device;
+void
+d3d12_queue_install_points_provider(struct d3d12_device *dev);
+
+/* 按提交点键判一个点是否完成（稳定槽键；单测假后端的假键回退假的
+ * queue_point_done 替身）：S_OK = 已完成（含槽已 GONE/FREE），S_FALSE = 未完成，
+ * 其余 = 后端查询失败。生产路径直读槽里存下的完成时间线，纯 CPU、不进内核。 */
+HRESULT
+d3d12_queue_point_done_key(struct d3d12_device *dev, const void *key,
+                           uint64_t point);
+
+/* 等本设备全部非视频队列的当前最后提交点完成（最多 timeout_ms 毫秒；全完成/
+ * 没有可查入口回 true，超时回 false）。应用堆销毁前调用。 */
+bool
+d3d12_queue_wait_all_points(struct d3d12_device *dev, unsigned timeout_ms);
+
+/* 提交点提供者（d3d12_queue_install_points_provider 注册给 panvk 私有 BO 延迟
+ * 释放表的两个回调）的只读测试入口：直接走同一对 d3d12_retire_points /
+ * d3d12_retire_point_done。点表每项与 panvk 的 struct panvk_retire_point 同布局
+ * （key 是设备级稳定槽的地址，不随后端队列销毁失效；point 是该队列最后提交点）。
+ * 只供单测，驱动代码不使用。 */
+struct d3d12_retire_point {
+   const void *key;
+   uint64_t point;
+};
+
+unsigned
+d3d12_queue_retire_points_for_test(struct d3d12_device *dev,
+                                   struct d3d12_retire_point *out,
+                                   unsigned max);
+
+bool
+d3d12_queue_retire_point_done_for_test(struct d3d12_device *dev,
+                                       const void *key, uint64_t point);
 
 /* Blt 呈现的中转资源挂在队列上（d3d12_present_staging.c 读写，队列模块不解释）：
  * 回答槽的地址，队列为空或没有建出时返回 NULL。拆队列时在后端等到最后一个提交点

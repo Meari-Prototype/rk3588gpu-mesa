@@ -11,7 +11,9 @@
  * 全部函数为纯规则判定（header-only，static inline），不写日志、不分配内存、
  * 不调后端，也不引入 Vulkan 或 kmod 头文件。唯一例外是文件末尾声明的
  * d3d12_caps_tiled_tier_inputs（定义在 d3d12_caps.c，给层级判定取输入）。只依赖 D3D12 DDI 头（经
- * d3d12_adapter.h 一并引入）、d3d12_format.h 与 d3d12_texture_rules.h。
+ * d3d12_adapter.h 一并引入）、d3d12_format.h、d3d12_texture_rules.h 与纯 C 头
+ * panfrost/lib/pan_d3d_tile_shape.h（标准块形状表与首个打包 mip 判据，与 d3d10umd 的
+ * TileLayout.h 共用）。
  * 拒绝时交回 struct d3d12_texture_rules_error（字段名、原值、英文原因与 HRESULT）。
  *
  * 文档：D12-ADV-TIL3D、D12-TILE
@@ -23,6 +25,7 @@
 #include "d3d12_adapter.h"
 #include "d3d12_format.h"
 #include "d3d12_texture_rules.h"
+#include "panfrost/lib/pan_d3d_tile_shape.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -365,78 +368,46 @@ d3d12_tile_shape(DXGI_FORMAT format, unsigned samples,
       return 0;
    }
 
-   if (block.width > 1u || block.height > 1u) {
-      /* 块压缩格式必须是 4x4 块，且不支持多重采样。 */
-      if (samples != 1u) {
-         d3d12_texture_rules_reject(
-            err, "SampleDesc.Count", samples,
-            "block-compressed tiled textures do not support multisampling",
-            E_INVALIDARG);
-         return 0;
-      }
-      if (block.bytes == 8u) {
-         w = 512u;
-         h = 256u;
-      } else if (block.bytes == 16u) {
-         w = 256u;
-         h = 256u;
-      } else {
+   /* 查表与 4 倍采样宽高减半在 pan_d3d_tile_shape（与 d3d10umd 共用），这里按状态
+    * 换回各自的拒绝文本。块压缩格式是 4x4 块，不支持多重采样。 */
+   const bool compressed = block.width > 1u || block.height > 1u;
+
+   switch (pan_d3d_tile_shape(block.bytes, compressed, samples, &w, &h)) {
+   case PAN_D3D_TILE_SHAPE_OK:
+      break;
+   case PAN_D3D_TILE_SHAPE_BC_MSAA:
+      d3d12_texture_rules_reject(
+         err, "SampleDesc.Count", samples,
+         "block-compressed tiled textures do not support multisampling",
+         E_INVALIDARG);
+      return 0;
+   case PAN_D3D_TILE_SHAPE_128BPP_MSAA:
+      d3d12_texture_rules_reject(
+         err, "SampleDesc.Count", samples,
+         "128-bit formats do not support 4x multisampled tiled textures",
+         E_INVALIDARG);
+      return 0;
+   default:
+      /* BAD_BLOCK（采样数上面已判过，BAD_SAMPLES 到不了）。 */
+      if (compressed) {
          d3d12_texture_rules_reject(
             err, "Format", (unsigned long long)format,
             "unsupported block-compressed byte size for tiled resources",
             E_INVALIDARG);
-         return 0;
-      }
-      out->is_compressed = true;
-   } else {
-      switch (block.bytes) {
-      case 1u:
-         w = 256u;
-         h = 256u;
-         break;
-      case 2u:
-         w = 256u;
-         h = 128u;
-         break;
-      case 4u:
-         w = 128u;
-         h = 128u;
-         break;
-      case 8u:
-         w = 128u;
-         h = 64u;
-         break;
-      case 12u:
+      } else if (block.bytes == 12u) {
          d3d12_texture_rules_reject(
             err, "Format", (unsigned long long)format,
             "96-bit formats are not supported for tiled resources",
             E_INVALIDARG);
-         return 0;
-      case 16u:
-         if (samples == 4u) {
-            d3d12_texture_rules_reject(
-               err, "SampleDesc.Count", samples,
-               "128-bit formats do not support 4x multisampled tiled textures",
-               E_INVALIDARG);
-            return 0;
-         }
-         w = 64u;
-         h = 64u;
-         break;
-      default:
+      } else {
          d3d12_texture_rules_reject(
             err, "Format", (unsigned long long)format,
             "unsupported texel byte width for tiled resources", E_INVALIDARG);
-         return 0;
       }
-      out->is_compressed = false;
+      return 0;
    }
 
-   if (samples == 4u) {
-      w /= 2u;
-      h /= 2u;
-   }
-
+   out->is_compressed = compressed;
    out->width = w;
    out->height = h;
    out->depth = 1u;
@@ -464,8 +435,6 @@ d3d12_tile_first_packed(uint64_t width, uint32_t height, unsigned mips,
                         const struct d3d12_tile_shape_info *shape,
                         D3D12DDI_TILED_RESOURCES_TIER tier)
 {
-   unsigned m;
-
    if (shape == NULL || mips == 0u)
       return 0u;
    if (shape->is_buffer)
@@ -474,23 +443,9 @@ d3d12_tile_first_packed(uint64_t width, uint32_t height, unsigned mips,
        tier == D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED)
       return 0u;
 
-   for (m = 0u; m < mips; m++) {
-      uint64_t w = (m < 64u) ? (width >> m) : 0u;
-      uint32_t h = d3d12_tile_mip_dim(height, m);
-
-      if (w == 0u)
-         w = 1u;
-
-      if (tier <= D3D12DDI_TILED_RESOURCES_TIER_1) {
-         if ((w % shape->width) != 0u || (h % shape->height) != 0u)
-            return m;
-      } else {
-         if (w < shape->width || h < shape->height)
-            return m;
-      }
-   }
-
-   return mips;
+   return pan_d3d_tile_first_packed(width, height, mips, shape->width,
+                                    shape->height,
+                                    tier > D3D12DDI_TILED_RESOURCES_TIER_1);
 }
 
 /* 按资源描述、块形状与驱动报出的打包级数/每切片打包块数建立块号空间。

@@ -149,32 +149,37 @@ panvk_query_ts_finish_wait_subqueue_mask(uint32_t ts_written_sq_mask)
    return ts_written_sq_mask & ~BITFIELD_BIT(PANVK_QUERY_TS_INFO_SUBQUEUE);
 }
 
+/* 下面三个判据的 force 是命令缓冲的三流模式（state.force_all_streams，D3D12 的
+ * Blt 呈现置它）：为真时三者都回到"每个命令缓冲固定三条流"的取值——收尾照发、
+ * 源侧全留、不推迟。为假时与加这个参数之前逐位相同。 */
+
 /* finish_cs 要不要为这条子队列发收尾指令。构建器空、段表里也没有切到它上面的段
  * 时整条不出流：收尾自己的等待、错误检查与刷缓存会把一条什么也不做的流送进提交。
- * cs_end 之后 cs_is_empty 仍为真表示这条流从来没录过命令。 */
+ * cs_end 之后 cs_is_empty 仍为真表示这条流从来没录过命令。三流模式下照发。 */
 static inline bool
-panvk_cs_stream_needs_end(bool builder_is_empty, bool has_segment)
+panvk_cs_stream_needs_end(bool builder_is_empty, bool has_segment, bool force)
 {
-   return !builder_is_empty || has_segment;
+   return force || !builder_is_empty || has_segment;
 }
 
 /* 屏障源侧等待要留哪些子队列。narrow 为真（整条命令缓冲没有图形工作）时只留本
  * 命令缓冲确实录过命令的子队列；为假时全留（与改动前逐位相同，跨命令缓冲的图像
- * 与渲染通道 TRANSFER 同步照原样发）。 */
+ * 与渲染通道 TRANSFER 同步照原样发）。三流模式下全留。 */
 static inline uint32_t
-panvk_barrier_src_subqueue_gate(bool narrow, uint32_t live_sq_mask)
+panvk_barrier_src_subqueue_gate(bool narrow, uint32_t live_sq_mask, bool force)
 {
-   return narrow ? live_sq_mask : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
+   return narrow && !force ? live_sq_mask : BITFIELD_MASK(PANVK_SUBQUEUE_COUNT);
 }
 
 /* 屏障的目标子队列能不能把等待/刷缓存推迟到它第一次录真实工作之前：构造器还空、
  * 没有落在它上面的段、并且不是次级命令缓冲（次级由主命令缓冲 cs_call，执行边界上
- * 不跨命令缓冲搬 pending）。推迟时这条流保持 0 指令。 */
+ * 不跨命令缓冲搬 pending）。推迟时这条流保持 0 指令。三流模式下不推迟：命令缓冲
+ * 之后还有不属于它的工作（内核写的 Blt）接在 VT 流后面消费这些等待。 */
 static inline bool
 panvk_barrier_dst_can_defer(bool builder_is_empty, bool has_segment,
-                            bool is_secondary)
+                            bool is_secondary, bool force)
 {
-   return !is_secondary && builder_is_empty && !has_segment;
+   return !force && !is_secondary && builder_is_empty && !has_segment;
 }
 
 /* 段表里有没有落在这一子队列上的段。段占据独立流，即使根块为空也不算空流。 */
@@ -452,5 +457,12 @@ panvk_timestamp_copy_emit_all_slots(struct panvk_cmd_buffer *cmd,
    cs_flush_stores(b);
    cs_wait_slot(b, SB_ID(LS));
 }
+
+/* 主机单测（tests/panvk_query_copy_test.c）用的入口，定义在 csf/panvk_vX_cmd_query.c：
+ * 驱动 panvk_copy_timestamp_query_results 用的那段四个报告槽的拷贝。 */
+struct panvk_query_pool;
+void panvk_per_arch(cmd_copy_timestamp_report_slots_for_test)(
+   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool,
+   uint32_t first_query, uint32_t query_count, uint64_t intermediate_addr);
 
 #endif /* PANVK_CMD_QUERY_TS_H */

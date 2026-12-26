@@ -17,7 +17,7 @@
  *
  * 入口没有返回值：参数不合法写一行原因、跳过（同一原因只写第一次），录制中
  * 后端缺失与失败进入出错态并经 pfnSetCommandListErrorCb 报一次。公共的录制态
- * 核对在 d3d12_cmd_list.c 的 d3d12_cmd_list_recording_target，它在回真之前结束
+ * 核对在 d3d12_cmd_list_state.c 的 d3d12_cmd_list_recording_target，它在回真之前结束
  * 开着的渲染通道。
  */
 

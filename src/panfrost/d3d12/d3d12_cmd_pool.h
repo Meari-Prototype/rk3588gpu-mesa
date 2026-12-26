@@ -59,10 +59,13 @@ extern "C" {
 #endif
 
 /* 池与录制器对象：字段在 d3d12_cmd_pool.c，本文件只声明它们的标记名。命令
- * 列表对象在 d3d12_cmd_list.c：池登记正在录制的列表，并在池销毁时通知它。 */
+ * 列表对象在 d3d12_cmd_list_state.h（生命周期在 d3d12_cmd_list.c）：池登记正在录
+ * 制的列表，并在池销毁时经 d3d12_cmd_list_pool_destroyed（d3d12_cmd_list_state.c）
+ * 通知它。 */
 struct d3d12_cmd_list;
 struct d3d12_cmd_pool;
 struct d3d12_cmd_recorder;
+struct d3d12_device;
 
 /* ---- 命令池的四个设备核心表项 --------------------------------------------- */
 
@@ -107,7 +110,13 @@ d3d12_cmd_pool_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPoo
  * cmd_pool_reset 复位 PanVK 命令池（flags 0，CS 流块由 PanVK 池自带的内存池
  * 复用），把"已用"链表整体移入"空闲"链表，再把各个遮挡查询池在主机上整池复位
  * （下次取槽从第一个池的第 0 槽开始）。后端复位失败时写一行原因，两条链表与
- * 各查询池都不动。hPool 为空或对象没有建出时只写一行原因。 */
+ * 各查询池都不动。hPool 为空或对象没有建出时只写一行原因。
+ *
+ * 提交完成点未完成时复位被闸住（推迟到点完成，见下面的"提交完成点闸"）。复位
+ * 一经受理（含被闸推迟）池的复位世代号前进、已 Close 未提交的计数清零：此前
+ * 录制的列表此后提交按违约拒绝（d3d12_cmd_pool_generation_current）。池里有已
+ * Close 未提交的列表不阻断合法复位（它们随复位作废），只在复位受理时写一行计数
+ * 原因（关键行一次，之后详细行）。 */
 void APIENTRY
 d3d12_cmd_pool_reset(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDPOOL_0040 hPool);
 
@@ -145,6 +154,60 @@ void APIENTRY
 d3d12_cmd_recorder_set_command_pool_as_target(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDRECORDER_0040 hRecorder,
    D3D12DDI_HCOMMANDPOOL_0040 hPool);
+
+/* ---- 提交完成点闸（ISS-UMC-KMOD-T564） ------------------------------------ */
+
+/* 队列在后端提交成功后调用（d3d12_queue.c 的 pfnExecuteCommandLists 成功处）：
+ * 按队列键 queue（真设备是稳定提交点槽地址，不随后端队列销毁悬空；单测假队列
+ * 指针）记下本池的最后提交点 point（同一队列键只保留最大的点）。池复位、取用与
+ * 销毁据此判断 GPU 是否还可能读池里的命令缓冲。pool、queue 为空或 point 为 0 时
+ * 不记；池已销毁（私有内存被复用的旧列表指针）时找不到记录、不碰内存。 */
+void
+d3d12_cmd_pool_note_submit(struct d3d12_cmd_pool *pool, void *queue,
+                           uint64_t point);
+
+/* 拆队列时调用（后端队列交给后端拆之前，进程门）：等本设备各池在 queue_key（真
+ * 设备是稳定提交点槽地址）上记下的最大提交点完成（skip_wait 为真即设备已移除时
+ * 不等），再清掉这些记录。清掉之后池的复位与销毁不会再访问即将释放的后端队列。 */
+void
+d3d12_cmd_pool_forget_queue(struct d3d12_device *dev, void *queue_key,
+                            bool skip_wait, const char *entry);
+
+/* ---- 复位世代号与已 Close 未提交计数（ISS-UMC-KMOD-T564 的 B2） ----------- */
+
+/* 池当前的复位世代号：命令列表录制成功时记进 submit.pool_reset_gen。池建出与
+ * 每次 pfnResetCommandPool 被受理（含点闸推迟）时从进程内单调计数取新值，不复用
+ * （池销毁之后私有内存被新池复用也与旧列表的世代不同）。pool 为空或没有建出时
+ * 返回 0。 */
+uint32_t
+d3d12_cmd_pool_reset_generation(const struct d3d12_cmd_pool *pool);
+
+/* 提交入口逐张列表的世代校验：池仍在进程注册表且当前世代号等于 recorded_gen
+ * 返回真；池没有建出、已销毁（已摘注册表，含私有内存被复用的旧列表指针）或池
+ * 在录制之后被复位过返回假。只经注册表查池，不解引用 list->submit.pool。 */
+bool
+d3d12_cmd_pool_generation_current(const struct d3d12_cmd_pool *pool,
+                                  uint32_t recorded_gen);
+
+/* 已 Close 未提交列表的计数：列表 Close 成功能提交且挂了池时调用 closed_add；
+ * 成功提交、复位该列表、销毁该列表时调用 closed_drop（带录制时的世代号）。池
+ * 复位过之后旧列表的那一份已随复位清零：closed_drop 看到世代不符只减自己、不
+ * 碰新计数。池已销毁（不在注册表）时两者都不碰内存。计数只用于复位/销毁的
+ * 计数原因行，不阻断合法复位。 */
+void
+d3d12_cmd_pool_closed_add(struct d3d12_cmd_pool *pool);
+
+void
+d3d12_cmd_pool_closed_drop(struct d3d12_cmd_pool *pool, uint32_t recorded_gen);
+
+/* 单测只读：池上已 Close 未提交的列表计数；没有建出返回 0。 */
+uint32_t
+d3d12_cmd_pool_closed_unsubmitted(const struct d3d12_cmd_pool *pool);
+
+/* 单测用的注入：拆池等提交点的时限（毫秒），0 恢复缺省 D3D12_CMD_POOL_WAIT_MS。
+ * 驱动代码不使用。 */
+void
+d3d12_cmd_pool_set_wait_ms_for_test(unsigned ms);
 
 /* ---- 命令列表一方用的入口 ------------------------------------------------- */
 
@@ -321,6 +384,14 @@ d3d12_cmd_pool_used_count(const struct d3d12_cmd_pool *pool);
 /* 正在录制的列表；没有时返回 NULL。 */
 struct d3d12_cmd_list *
 d3d12_cmd_pool_recording_list(const struct d3d12_cmd_pool *pool);
+
+/* 池是否有一次被提交完成点闸推迟的复位还没补做；没有建出时返回 false。 */
+bool
+d3d12_cmd_pool_reset_pending(const struct d3d12_cmd_pool *pool);
+
+/* 池上记着的提交点条数（每后端队列至多一项）；没有建出时返回 0。 */
+uint32_t
+d3d12_cmd_pool_point_count(const struct d3d12_cmd_pool *pool);
 
 /* 临时缓冲：块的条数、本次复位以来交出的字节数。没有建出时返回 0；复位之后字节数
  * 为 0。单测按它们核对跨块、复位复用与销毁后的归零。 */

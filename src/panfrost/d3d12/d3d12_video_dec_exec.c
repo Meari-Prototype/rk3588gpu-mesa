@@ -47,6 +47,7 @@
 
 #include "d3d12_video_dec.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
 #include "d3d12_resource.h"
@@ -71,11 +72,6 @@ enum {
    DEC_RUN_LOG_LOST = 1u << 6,   /* 选作业槽时设备丢失 */
    DEC_RUN_LOG_AUX = 1u << 7,    /* 队列的组里没有本帧所需的上下文（按格式的角色） */
 };
-
-/* 堆绑定的队列的上下文组里有没有某个角色（实现在 d3d12_video_dec_core.cpp，声明写
- * 在这里：本文件按格式的两个角色各问一次）。返回 1 有、0 没有。 */
-int
-d3d12_video_dec_core_queue_has_role(struct d3d12_queue *queue, uint32_t role);
 
 /* 一段延后段任务的载荷：命令分配器里那条记录的一份副本，加记录本身的地址。结果
  * 要写到分配器里的记录上（统计查询与调用方按记录取它），而延后段把载荷按字节拷
@@ -184,7 +180,7 @@ dec_run_copy_stream(struct d3d12_video_worker *w,
    /* 拷贝的源：应用码流缓冲在它所在堆的后端缓冲里的位置，加上 DDI 给的偏移。 */
    src_buffer = d3d12_resource_backend_buffer(cmd->bitstream, &src_offset);
    if (src_buffer == NULL || dev->backend == NULL ||
-       dev->backend->cmd_copy_buffer == NULL) {
+       dev->backend->cmd->cmd_copy_buffer == NULL) {
       if (dec_run_log_once(&heap->exec_logged, DEC_RUN_LOG_STREAM)) {
          dec_run_fail_line(heap, cmd, slot, "bitstreamBuffer",
                            (uint64_t)cmd->bitstream_offset,
@@ -208,7 +204,7 @@ dec_run_copy_stream(struct d3d12_video_worker *w,
       return hr;
    }
 
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, stream.buffer, 0u, src_buffer,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, stream.buffer, 0u, src_buffer,
                                       src_offset + cmd->bitstream_offset,
                                       cmd->bitstream_size);
    if (FAILED(hr)) {

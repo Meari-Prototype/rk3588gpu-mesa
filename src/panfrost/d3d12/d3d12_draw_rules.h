@@ -33,7 +33,8 @@
  * clamp_float_to_sint32，NaN 与越界都收进范围）。
  *
  * 依赖：D3D12 的 DDI 头经 d3d12_adapter.h 一并引入；前端结构（视口与裁剪框的
- * 交出结构）与索引大小常量在 d3d12_device.h；格式换算在 d3d12_format.h 加
+ * 交出结构）与索引大小常量在 d3d12_draw_types.h，图形能力在 d3d12_gfx_caps.h，
+ * 两者都是纯头，本头不含 d3d12_device.h；格式换算在 d3d12_format.h 加
  * mesa 的 u_format.h。不含 PanVK 与 kmod 的头文件，x64 档在电脑上单测。
  *
  * 文档：D12-DRAW-DRAW
@@ -43,8 +44,9 @@
 #define D3D12_DRAW_RULES_H
 
 #include "d3d12_adapter.h"
-#include "d3d12_device.h"
+#include "d3d12_draw_types.h"
 #include "d3d12_format.h"
+#include "d3d12_gfx_caps.h"
 
 #include "util/format/u_format.h"
 

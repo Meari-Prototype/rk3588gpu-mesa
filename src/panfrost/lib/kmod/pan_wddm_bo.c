@@ -14,60 +14,31 @@
 
 #ifdef PAN_WDDM
 
-#ifdef _WIN32
-/* 顶层 meson.build 已在命令行定义 WIN32_LEAN_AND_MEAN；加守卫以免宏重定义告警 */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <process.h>       /* _getpid：预算采样行的进程号 */
-#include <winternl.h>      /* NTSTATUS（d3dkmthk.h 用它但自己不定义） */
-#include <d3dkmthk.h>
-#else
-/* Linux 来宾档：类型由 ABI 头提供，不包含 Windows SDK 头 */
-#include "pan_wddm_abi_dev.h"
-#include "pan_wddm_abi_alloc.h"
-#include "pan_wddm_abi_sync.h"
-#include <unistd.h>        /* getpid：预算采样行的进程号 */
-#endif
-
 #include <assert.h>
-#include <errno.h>      /* 让出阈值环境变量解析的 ERANGE；errno 返回码 */
+#include <errno.h>      /* ENODEV、ETIMEDOUT 返回码 */
 #include <inttypes.h>
-#include <stdio.h>      /* snprintf：拼导入成功那一行的前缀 */
-#include <stdlib.h>     /* strtoull：解析让出阈值环境变量 */
+#include <stdio.h>      /* snprintf：拼拒绝原因与导入日志行 */
+#include <stdlib.h>     /* calloc/free：共享私有数据缓冲 */
 #include <string.h>
 
-#include "rk3588gpu_wddm.h"   /* Escape 信封/码表、RKG_ALLOC_PRIV2、RKG_PROT_*、QAI 头 */
-#include "rk3588gpu_uapi.h"   /* rkgpu_panthor_dev_query 与 DEV_QUERY 四类结构 */
+#include "util/os_time.h"   /* os_time_get_nano：分配日志的毫秒时间戳 */
+#include "c11/threads.h"    /* mtx_plain：BO 映射锁 */
+
+/* 平台类型、共享契约头、pan_kmod.h、pan_wddm_kmod.h 与驻留管理头都经私有头取 */
+#include "pan_wddm_kmod_priv.h"
+#include "pan_kmod_backend.h"   /* pan_kmod_bo_init/cleanup、pan_kmod_dev_alloc/free */
 /* 两个 Windows 前端共用的共享描述块（只读包含）VK 导入档按它判"布局由描述块
  * 承担"，有合格描述块时头部字段一个都不核 */
 #include "pan_wddm_shared_desc.h"
 /* 可共享分配的运行时私有数据（导出时写 D3D12 认得的一份，按全局句柄打开时
  * 从中取键控互斥） */
 #include "pan_wddm_rt_priv.h"
-#include "pan_wddm_keyed_mutex_status.h"
-#include "pan_wddm_rt_version.h"
-
-#include "util/macros.h"
-#include "util/os_misc.h"   /* os_get_option：让出阈值的环境变量 */
-#include "util/os_time.h"   /* OS_TIMEOUT_INFINITE */
-#include "c11/threads.h"    /* 已让出的 BO 被批次引用的线程本地记录 */
-
-#include "pan_kmod.h"
-#include "pan_kmod_backend.h"
-#include "pan_wddm_kmod.h"
-#include "pan_wddm_fence.h"   /* VM 时间线的 monitored fence 原语 */
-/* 设备结构 pan_wddm_kmod_dev 与 to_wddm_dev 在私有头里，与
- * pan_wddm_kmod_submit.c（组/提交/tiler heap）共用；本文件的 bo/vm 结构
- * 与 to_wddm_bo/to_wddm_vm 只有本文件用，定义在下面 */
-#include "pan_wddm_kmod_priv.h"
-/* 置错误态的那一次补读设备状态的日志拼行（纯函数） */
-#include "pan_wddm_devstate_log.h"
-/* 传输表（struct pan_wddm_xport）与 KMT 传输实例声明 */
+#include "pan_wddm_keyed_mutex_status.h"   /* 键控互斥 acquire/release 结果分类 */
+#include "pan_wddm_rt_version.h"           /* 运行时版本与同族版本记录 */
+/* 传输表（struct pan_wddm_xport）与共享、按全局句柄/NT 名字打开、键控互斥的参数结构 */
 #include "pan_wddm_xport.h"
-#include "pan_wddm_kmod_video.h"   /* pan_wddm_kmod_video_dev_destroyed */
-#include "pan_wddm_kmod_video_paging.h"   /* pan_wddm_kmod_video_forget_paging_fence */
+/* 共享分配导入（pan_wddm_kmod_bo_import_shared 等本文件定义的入口的原型） */
+#include "pan_wddm_shared_import.h"
 /* 分配日志（ETW）的登记记录与事件——每个 BO 一条记录。
  * Linux 来宾没有 ETW（也无法链接 advapi32），包含与调用都在 Windows 档。 */
 #ifdef _WIN32
@@ -115,42 +86,96 @@ static unsigned rt_priv_align_unknown_logs;  /* 格式块几何未知，资源�
 static unsigned rt_keyed_no_xport_logs;      /* 传输没有打开键控互斥的入口 */
 static unsigned rt_keyed_open_fail_logs;     /* D3DKMTOpenKeyedMutex2 失败 */
 static unsigned rt_sync_open_fail_logs;      /* D3DKMTOpenSynchronizationObject 失败 */
-static unsigned rt_version_export_logs;      /* 系统运行时不在版本表内，导出不写 */
-static unsigned rt_version_keyed_logs;       /* 系统运行时不在版本表内，不开键控互斥 */
+/* 系统运行时不在版本表内（表外与读不到），或是同族未核实的修订号而本进程没有
+ * 比对一致的结论：导出不写。每次都计，只写第一次 */
+static unsigned rt_version_export_logs;
+/* 系统运行时不在版本表内，不开键控互斥；或是同族未核实的修订号、按运行时私有
+ * 数据打开失败（含传输缺入口）而降级为不带键控互斥导入。每次都计，只写第一次 */
+static unsigned rt_version_keyed_logs;
+static unsigned rt_family_export_logs;       /* 同族修订号凭比对结论导出 */
+static unsigned rt_family_keyed_logs;        /* 同族修订号凭结构校验开键控互斥 */
 
 /*
- * 系统 D3D12 运行时（System32\D3D12Core.dll，32 位进程为 SysWOW64 那一份）是否
- * 在运行时私有数据的版本表内。不在时把原因写进 why（版本或读不到的那一步），回
- * 假。第一次调用读文件（pan_wddm_rt_version.h），调用点都不在持锁时。
+ * 系统 D3D12 运行时（System32\D3D12Core.dll，32 位进程为 SysWOW64 那一份）在运行时
+ * 私有数据的版本表里属于哪一档（pan_wddm_rt_priv_runtime_class）。不是 VERIFIED
+ * 时把原因写进 why（版本或读不到的那一步）；*ref 交回核实或同族的那一行，
+ * *out_ms、*out_ls 交回读到的版本（读不到为 0），三者都可以为空。第一次调用读文件
+ * （pan_wddm_rt_version.h），调用点都不在持锁时。
  * 读版本的 pan_wddm_rt_version.c 要 Windows 的版本资源接口，只在 Windows 档编；
- * Linux 来宾档没有宿主的 D3D12Core.dll 可读，按"读不到版本"回假并写明原因。
+ * Linux 来宾档没有宿主的 D3D12Core.dll 可读，按"读不到版本"回 UNKNOWN 并写明原因。
  */
 /* 原因行的长度：两份运行时的路径与说明文字 */
 #define WDDM_RT_WHY_BYTES (2u * PAN_WDDM_RT_VERSION_PATH_BYTES + 512u)
 
 #ifndef _WIN32
-static bool
-wddm_rt_runtime_verified(char *why, size_t why_size)
+static enum pan_wddm_rt_runtime_class
+wddm_rt_runtime_class(char *why, size_t why_size,
+                      const struct pan_wddm_rt_known_runtime **ref,
+                      uint32_t *out_ms, uint32_t *out_ls)
 {
+   if (ref != NULL)
+      *ref = NULL;
+   if (out_ms != NULL)
+      *out_ms = 0;
+   if (out_ls != NULL)
+      *out_ls = 0;
    snprintf(why, why_size,
             "the version of the D3D12 runtime cannot be read in a Linux guest "
             "(D3D12Core.dll is a host file), the runtime private data format "
             "is treated as not verified");
-   return false;
+   return PAN_WDDM_RT_RUNTIME_UNKNOWN;
+}
+
+/* 本进程的比对结论：来宾档不编 pan_wddm_rt_version.c，没有结论（PENDING） */
+static struct pan_wddm_rt_family_note
+wddm_rt_family_get(void)
+{
+   struct pan_wddm_rt_family_note note;
+
+   memset(&note, 0, sizeof(note));
+   return note;
 }
 #else
-static bool
-wddm_rt_runtime_verified(char *why, size_t why_size)
+/* 另一种位数的那一份在版本表里的档，写进原因行的括号 */
+static const char *
+wddm_rt_class_text(uint32_t ms, uint32_t ls)
+{
+   switch (pan_wddm_rt_priv_runtime_class(ms, ls, NULL)) {
+   case PAN_WDDM_RT_RUNTIME_VERIFIED:
+      return "in the verified table";
+   case PAN_WDDM_RT_RUNTIME_SAME_FAMILY:
+      return "same family, revision not verified";
+   default:
+      return "not in the verified table";
+   }
+}
+
+static enum pan_wddm_rt_runtime_class
+wddm_rt_runtime_class(char *why, size_t why_size,
+                      const struct pan_wddm_rt_known_runtime **ref,
+                      uint32_t *out_ms, uint32_t *out_ls)
 {
    const struct pan_wddm_rt_version *v =
       pan_wddm_rt_version_get(PAN_WDDM_RT_VERSION_SYSTEM);
    const unsigned bits = (unsigned)(sizeof(void *) * 8);
+   const struct pan_wddm_rt_known_runtime *row = NULL;
+   enum pan_wddm_rt_runtime_class cls = PAN_WDDM_RT_RUNTIME_UNKNOWN;
    const struct pan_wddm_rt_version *o;
    char other[PAN_WDDM_RT_VERSION_PATH_BYTES + 128];
    int n;
 
-   if (v->found && pan_wddm_rt_priv_runtime_known(v->ms, v->ls) != NULL)
-      return true;
+   if (v->found)
+      cls = pan_wddm_rt_priv_runtime_class(v->ms, v->ls, &row);
+   if (ref != NULL)
+      *ref = row;
+   if (out_ms != NULL)
+      *out_ms = v->found ? v->ms : 0;
+   if (out_ls != NULL)
+      *out_ls = v->found ? v->ls : 0;
+   if (why_size != 0)
+      why[0] = '\0';
+   if (cls == PAN_WDDM_RT_RUNTIME_VERIFIED)
+      return cls;
 
    /* 打开方的位数不知道：原因行写明本进程按哪一份核，并写出另一种位数的那一份，
     * 不按它取舍（见 pan_wddm_rt_version.h） */
@@ -158,10 +183,8 @@ wddm_rt_runtime_verified(char *why, size_t why_size)
    if (o->found)
       snprintf(other, sizeof(other),
                "D3D12 processes of the other bitness load \"%s\" %u.%u.%u.%u "
-               "(%s the verified table)", o->path,
-               PAN_WDDM_RT_VERSION_PARTS(o->ms, o->ls),
-               pan_wddm_rt_priv_runtime_known(o->ms, o->ls) != NULL ? "in"
-                                                                    : "not in");
+               "(%s)", o->path, PAN_WDDM_RT_VERSION_PARTS(o->ms, o->ls),
+               wddm_rt_class_text(o->ms, o->ls));
    else
       snprintf(other, sizeof(other),
                "the runtime of the other bitness \"%s\" cannot be read (%s "
@@ -174,6 +197,12 @@ wddm_rt_runtime_verified(char *why, size_t why_size)
                    "read (%s failed, error=%lu)",
                    v->path[0] ? v->path : "D3D12Core.dll",
                    v->failed_step ? v->failed_step : "?", v->error);
+   else if (cls == PAN_WDDM_RT_RUNTIME_SAME_FAMILY)
+      n = snprintf(why, why_size,
+                   "the system D3D12 runtime \"%s\" %u.%u.%u.%u (ms=0x%08X "
+                   "ls=0x%08X) is same family as %s, revision not verified",
+                   v->path, PAN_WDDM_RT_VERSION_PARTS(v->ms, v->ls),
+                   (unsigned)v->ms, (unsigned)v->ls, row->name);
    else
       n = snprintf(why, why_size,
                    "the system D3D12 runtime \"%s\" %u.%u.%u.%u (ms=0x%08X "
@@ -186,10 +215,65 @@ wddm_rt_runtime_verified(char *why, size_t why_size)
                "; this %u-bit process checks the runtime of its own bitness, "
                "and the opening process may be of the other bitness: %s",
                bits, other);
-   return false;
+   return cls;
+}
+
+static struct pan_wddm_rt_family_note
+wddm_rt_family_get(void)
+{
+   return pan_wddm_rt_family_get();
 }
 #endif /* _WIN32 */
-/* 单测用：两种"版本不在表内"的累计次数（每次都计，只有第一次写日志） */
+
+/*
+ * 系统运行时是同族未核实的修订号时，导出可共享分配能不能写运行时私有数据：本进程
+ * 的比对结论是 EQUAL、且记下结论时的系统运行时就是现在这一份（ms、ls）才写，写一
+ * 次警告行，回真。其余情形（还没有可比对象、比对不同、结论是在另一份系统运行时上
+ * 记的）在 why 已有的同族原因之后接上本进程的情形，回假，由调用方照"不写"一支写
+ * 原因行。放宽只凭本进程活数据上的逐双字比对，不加别的放行条件（pan_wddm_rt_priv.h
+ * 的文件头）。
+ */
+static bool
+wddm_rt_family_allows_export(char *why, size_t why_size, uint32_t ms,
+                             uint32_t ls)
+{
+   const struct pan_wddm_rt_family_note note = wddm_rt_family_get();
+   const size_t used = strlen(why);
+
+   if (note.verdict == PAN_WDDM_RT_FAMILY_EQUAL && note.ms == ms &&
+       note.ls == ls) {
+      if (pan_wddm_log_now(&rt_family_export_logs))
+         mesa_logw("pan_wddm_kmod: shared allocations get D3D12 runtime "
+                   "private data for an unverified revision: %s; a "
+                   "D3D12-created %s imported in this process compared equal "
+                   "(%u dwords) (logged once)", why, note.object,
+                   (unsigned)note.compared);
+      return true;
+   }
+   if (used + 1 >= why_size)
+      return false;
+   if (note.verdict == PAN_WDDM_RT_FAMILY_PENDING)
+      snprintf(why + used, why_size - used,
+               "; no D3D12-created shared object has been compared in this "
+               "process yet");
+   else if (note.verdict == PAN_WDDM_RT_FAMILY_DIFFERENT)
+      snprintf(why + used, why_size - used,
+               "; a D3D12-created %s compared different at 0x%03x "
+               "(mine=0x%08x runtime=0x%08x)", note.object,
+               (unsigned)note.bad_off, (unsigned)note.mine,
+               (unsigned)note.theirs);
+   else
+      snprintf(why + used, why_size - used,
+               "; a D3D12-created %s compared equal on system runtime "
+               "%u.%u.%u.%u, not on this one", note.object,
+               PAN_WDDM_RT_VERSION_PARTS(note.ms, note.ls));
+   return false;
+}
+
+/* 单测用：两种"版本原因"的累计次数（每次都计，只有第一次写日志）：export_skips
+ * 是导出没有写运行时私有数据的次数（表外、读不到，以及同族修订号而本进程没有
+ * 比对一致的结论），keyed_skips 是没有按运行时私有数据打开键控互斥的次数（表外、
+ * 读不到，以及同族修订号打开失败或传输缺入口而降级） */
 void
 pan_wddm_kmod_rt_version_skips_for_test(unsigned *export_skips,
                                         unsigned *keyed_skips)
@@ -372,16 +456,34 @@ wddm_bo_alloc_commit(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm,
        * pan_wddm_rt_priv.h）。只带头部的资源级私有数据不写（打开方按头部认的是
        * D3D 用户态驱动建的纹理）。
        *
-       * 格式只对版本表里的运行时核实过：系统运行时不在表内时不写，分配照建、
-       * 导出仍然成功（Vulkan 之间与资源级私有数据的读者不受影响），写一行原因 */
+       * 格式只对版本表里的运行时核实过：系统运行时核实过时照写；同族未核实的
+       * 修订号只在本进程比对一致时写（wddm_rt_family_allows_export）；表外与读
+       * 不到时不写。不写时分配照建、导出仍然成功（Vulkan 之间与资源级私有数据的
+       * 读者不受影响），写一行原因 */
       char rt_why[WDDM_RT_WHY_BYTES];
+      uint32_t rt_ms = 0, rt_ls = 0;
+      bool rt_write = false;
       const bool desc_ok =
          res_priv_size >= PAN_WDDM_SHARED_PRIV_BYTES &&
          pan_wddm_shared_desc_check(
             (const uint8_t *)res_priv + PAN_WDDM_SHARED_HEAD_BYTES,
             res_priv_size - PAN_WDDM_SHARED_HEAD_BYTES, size, NULL, NULL, NULL);
 
-      if (desc_ok && !wddm_rt_runtime_verified(rt_why, sizeof(rt_why))) {
+      if (desc_ok) {
+         switch (wddm_rt_runtime_class(rt_why, sizeof(rt_why), NULL, &rt_ms,
+                                       &rt_ls)) {
+         case PAN_WDDM_RT_RUNTIME_VERIFIED:
+            rt_write = true;
+            break;
+         case PAN_WDDM_RT_RUNTIME_SAME_FAMILY:
+            rt_write = wddm_rt_family_allows_export(rt_why, sizeof(rt_why),
+                                                    rt_ms, rt_ls);
+            break;
+         default:
+            break;
+         }
+      }
+      if (desc_ok && !rt_write) {
          if (pan_wddm_log_now(&rt_version_export_logs))
             mesa_loge("pan_wddm_kmod: shared allocation size=%" PRIu64
                       " gets no D3D12 runtime private data: %s; D3D12 "
@@ -805,14 +907,14 @@ pan_wddm_bo_free(struct pan_kmod_bo *bo)
 /* rk3588gpu-win：WDDM 导入的构造层——把已存在的 D3DKMT 分配句柄包成
  * pan_kmod_bo。只构造（分配已在，不调 create_allocation2；CPU 映射照旧懒走
  * bo_mmap/Lock2，  已证打开方 Lock2 可用）。去重与引用计数不在本层：
- * 照 DRM 分层，由 pan_kmod.c 的 pan_kmod_bo_import_wddm 管 handle_to_bo 表
+ * 照 DRM 分层，由本文件的 pan_kmod_bo_import_wddm 管 handle_to_bo 表
  * （定 3），本函数须在它持 dev->handle_to_bo.lock 时调用——失败的"不留
  * 残余表项"（invalid 句柄 / size 0）由它保证 *slot 只在成功时写。size 以调用
  * 方传入为准：回调传输（d3dddi，d3d10umd 用的那档）没有查分配大小的回调入口
  * （D3DDDI_DEVICECALLBACKS 里没有对应项），创建/打开侧的 size 都来自前端已知
  * 资源描述（经 winsys_handle.size 带下来）。 */
 /* 记下一次导入是哪一侧（自有 / 打开来的；原型与用途见 pan_wddm_kmod.h 的
- * pan_wddm_kmod_bo_note_import）。pan_kmod.c 的 bo_import_wddm_locked 在
+ * pan_wddm_kmod_bo_note_import）。本文件的 bo_import_wddm_locked 在
  * handle_to_bo.lock 内、每次导入（首次构造与命中加引用都算）调它。 */
 void
 pan_wddm_kmod_bo_note_import(struct pan_kmod_bo *bo, bool owned)
@@ -974,6 +1076,126 @@ pan_wddm_kmod_bo_mark_opened(struct pan_kmod_bo *bo, uint32_t h_resource,
    wbo->h_sync_object = h_sync_object;
 }
 
+/* rk3588gpu-win：WDDM 分配句柄导入——pan_kmod.c 里 DRM 版 pan_kmod_bo_import 的 PAN_WDDM 变体（句柄空间不
+ * 同：D3DKMT 分配句柄，不是 dmabuf fd；size 由调用方给；多一个归属参数）。
+ * 语义与 pan_kmod.c 的 DRM 分支逐条对齐：同一句柄重复导入必须拿到同一个 pan_kmod_bo 并加
+ * 引用——不去重的话，gallium pan_bo.c 的 pan_kmod_bo_put 会对重复那份走
+ * bo_free = 销毁还在用的共享分配（验收方案 2）。锁与"查到 → 加引用"的
+ * 竞态照 pan_kmod.c 里 DRM 版的写法：全程持 handle_to_bo.lock，命中在锁内加引用、未命中在锁内
+ * 构造并插槽；pan_kmod_bo_put 的销毁抢同一把锁并重读 refcnt（pan_kmod.c 的 pan_kmod_bo_put）。
+ * 表是同 pan_kmod.c 的 DRM 分支那张稀疏数组（定 3：不许按 hAllocation 开
+ * 稠密数组），插槽失败/构造失败都不留残余表项。
+ *
+ * 构造经后端导出 pan_wddm_kmod_bo_import（pan_wddm_kmod.h；PAN_WDDM 下唯一的
+ * kmod 后端，与 pan_kmod.c 的 dev_create 直选 wddm 后端同款）归属 / h_rt_resource 是
+ * WDDM 专有参数，generic 的 ops->bo_import 签名带不过来，故不走 ops 槽。
+ * 该函数的入参约定（调用示例见报告）
+ *   h_allocation  = D3DKMT 分配句柄（前端 pfnAllocateCb / OpenResource 拿到）
+ *   size          = 分配字节数（前端已知，经 winsys_handle.size 带下来）
+ *   owned         = true 创建方（自有）/ false 打开方（借来）
+ *   h_rt_resource = owned 时 pfnCreateResource 第 4 参 D3D10DDI_HRTRESOURCE 的
+ *                   .handle（与建分配时 D3DDDICB_ALLOCATE.hResource 同值），否则 NULL
+ *                   （验收改：hRTResource 不是 D3D10DDIARG_CREATERESOURCE 的成员）
+ *   flags         = BO 标志。打开方从分配私有数据判定"只能放在扫描段"时带
+ *                   PAN_KMOD_BO_FLAG_SCANOUT_ONLY，没有这一信息的调用方传 0
+ * 重复导入以首次的归属与标志为准（参数忽略）——同一进程对同一句柄混用两种归属是
+ * 调用方错误（销毁口径会不确定），不做防。
+ */
+/* 持 handle_to_bo.lock 调用：查到已有 BO 时在锁内加引用，*created 为假；查不到
+ * 时构造并插槽，*created 为真。失败回 NULL，不留残余表项。 */
+static struct pan_kmod_bo *
+bo_import_wddm_locked(struct pan_kmod_dev *dev, uint32_t h_allocation,
+                      uint64_t size, bool owned, void *h_rt_resource,
+                      uint32_t flags, bool *created)
+{
+   struct pan_kmod_bo *bo;
+   struct pan_kmod_bo **slot;
+
+   *created = false;
+   slot = util_sparse_array_get(&dev->handle_to_bo.array, h_allocation);
+   if (!slot) {
+      mesa_loge("failed to allocate slot in the handle_to_bo array");
+      return NULL;
+   }
+
+   if (*slot) {
+      /* 查到 → 加引用在锁内完成：pan_kmod_bo_put 的销毁也抢这把锁并重读
+       * refcnt，两侧不可能交错拆掉还在用的 BO */
+      bo = *slot;
+      p_atomic_inc(&bo->refcnt);
+   } else {
+      /* 无效句柄（0）与 size 0 在那里被拒；失败不写 *slot，不留残余表项 */
+      bo = pan_wddm_kmod_bo_import(dev, h_allocation, size, owned,
+                                   h_rt_resource, flags);
+      if (!bo)
+         return NULL;
+
+      *slot = bo;
+      *created = true;
+   }
+
+   /* 记下这次导入是哪一侧（自有 / 打开来的）：同一进程打开自己建的分配时，
+    * 运行时可能回同一个分配句柄，命中加引用时归属与销毁句柄仍是创建方的。两侧
+    * 都导入过的 BO 在创建方销毁时要交还归属，最后一次放只 Unlock2（实现在
+    * 本文件的 pan_wddm_kmod_dev_forget_rt_resource）。 */
+   pan_wddm_kmod_bo_note_import(bo, owned);
+
+   assert(p_atomic_read(&bo->refcnt) > 0);
+   return bo;
+}
+
+struct pan_kmod_bo *
+pan_kmod_bo_import_wddm(struct pan_kmod_dev *dev, uint32_t h_allocation,
+                        uint64_t size, bool owned, void *h_rt_resource,
+                        uint32_t flags)
+{
+   struct pan_kmod_bo *bo;
+   bool created;
+
+   simple_mtx_lock(&dev->handle_to_bo.lock);
+   bo = bo_import_wddm_locked(dev, h_allocation, size, owned, h_rt_resource,
+                              flags, &created);
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+
+   return bo;
+}
+
+/* 按共享句柄打开之后的导入（声明处有说明）。是否新建与打开档的三个句柄都在同一
+ * 段锁内决定与写入：两个线程同时导入同一分配时，只有构造 BO 的一方 *created 为
+ * 真并把这次打开记到 BO 上，另一方关掉自己多余的打开；命中的一方在锁内取到的
+ * BO 上，这三个句柄已经写好。 */
+struct pan_kmod_bo *
+pan_kmod_bo_import_wddm_opened(struct pan_kmod_dev *dev, uint32_t h_allocation,
+                               uint64_t size, uint32_t h_resource,
+                               uint32_t h_keyed_mutex, uint32_t h_sync_object,
+                               bool *created)
+{
+   struct pan_kmod_bo *bo;
+
+   simple_mtx_lock(&dev->handle_to_bo.lock);
+   bo = bo_import_wddm_locked(dev, h_allocation, size, false, NULL, 0, created);
+   if (bo && *created)
+      pan_wddm_kmod_bo_mark_opened(bo, h_resource, h_keyed_mutex,
+                                   h_sync_object);
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+
+   return bo;
+}
+
+bool
+pan_kmod_bo_disown_wddm(struct pan_kmod_bo *bo)
+{
+   struct pan_kmod_dev *dev = bo->dev;
+   bool disowned = false;
+
+   simple_mtx_lock(&dev->handle_to_bo.lock);
+   if (p_atomic_read(&bo->refcnt) == 1)
+      disowned = pan_wddm_kmod_bo_disown(bo);
+   simple_mtx_unlock(&dev->handle_to_bo.lock);
+
+   return disowned;
+}
+
 bool
 pan_wddm_kmod_bo_set_rt_resource(struct pan_kmod_bo *bo, void *h_rt_resource)
 {
@@ -1107,10 +1329,10 @@ pan_wddm_kmod_dev_forget_rt_resource(struct pan_kmod_dev *dev, void *h_rt_resour
 /* 两级私有数据长度的上限（PAN_WDDM_SHARED_PRIV_MAX）在 pan_wddm_xport.h：
  * 打开交回的资源级私有数据也按它定长。这里只写对齐与运行时私有数据的上限。 */
 
-/* RKG_SURF_PRIV.Pitch 的对齐：KMD 的标准分配口径 256 B
+/* RKG_SURF_PRIV.Pitch 的创建口径（契约头 §15 的 RKG_SURF_PITCH_ALIGN，256 B）。
  * 名字带 WDDM_ 前缀，避开两个前端共用的
  * 描述块头里的 PAN_WDDM_SHARED_PITCH_ALIGN（那是描述块布局的 64 B 对齐） */
-#define WDDM_SHARED_PITCH_ALIGN   256u
+#define WDDM_SHARED_PITCH_ALIGN   RKG_SURF_PITCH_ALIGN
 
 /* D3D 运行时私有数据长度的上限。D3D11 运行时给每个共享资源存一份自己的描述，
  * 长度由运行时定，本项目不控制；上限只挡明显不对的值，所以放得比两级私有
@@ -1351,10 +1573,11 @@ wddm_shared_priv_check(void *handle, const char *call,
          return false;
       }
       if (d3d_open) {
-         if (surf->Pitch == 0 || (surf->Pitch % 64u) != 0) {
+         if (surf->Pitch == 0 || (surf->Pitch % PAN_WDDM_SHARED_PITCH_ALIGN) != 0) {
             if (log_it)
                mesa_loge("%s: RKG_SURF_PRIV.Pitch=%u, expected a "
-                         "non-zero multiple of 64", call, (unsigned)surf->Pitch);
+                         "non-zero multiple of %u", call, (unsigned)surf->Pitch,
+                         (unsigned)PAN_WDDM_SHARED_PITCH_ALIGN);
             return false;
          }
          if (surf->MipLevels < 1 || surf->MipLevels > 15 ||
@@ -1684,6 +1907,98 @@ wddm_shared_open_err(struct pan_wddm_kmod_dev *wdev, D3DKMT_HANDLE h_resource,
 }
 
 /*
+ * NT 句柄导入成功之后，拿 D3D12 自建对象的描述块打包，与内核交回的运行时私有数据
+ * 逐双字比（pan_wddm_rt_priv_compare），第一次可比的比对定下本进程的结论
+ * （pan_wddm_rt_family_record，先到先得、之后不变）。系统运行时是同族未核实的
+ * 修订号时，导出凭这个结论决定写不写运行时私有数据；核实过的版本同样比对、记结论、
+ * 写一行，不改变任何行为，作为活数据上的正对照。全局句柄一路不比（D3D12 只按 NT
+ * 句柄共享）。
+ *
+ * 不比的情形（直接返回）：已有结论；运行时私有数据不是 280 字节或资源级私有数据
+ * 短于头部加描述块；描述块不合格（import_tail 成功不代表描述块合格：D3D12 建的堆
+ * 与提交缓冲头部全 0 时只核分配级，见 wddm_shared_priv_check）；不可比（不是 D3D12
+ * 自建、不在样本库覆盖的两类）；系统运行时表外或读不到。调用方不持 kmod 的锁。
+ * Linux 来宾档不编 pan_wddm_rt_version.c，没有结论可记，空函数。
+ */
+#ifndef _WIN32
+static void
+wddm_rt_family_note_import(D3DKMT_HANDLE h_allocation, const uint8_t *res_priv,
+                           uint32_t res_size, uint64_t alloc_size,
+                           const void *rt, uint32_t rt_size)
+{
+   (void)h_allocation;
+   (void)res_priv;
+   (void)res_size;
+   (void)alloc_size;
+   (void)rt;
+   (void)rt_size;
+}
+#else
+static void
+wddm_rt_family_note_import(D3DKMT_HANDLE h_allocation, const uint8_t *res_priv,
+                           uint32_t res_size, uint64_t alloc_size,
+                           const void *rt, uint32_t rt_size)
+{
+   struct pan_wddm_rt_family_note note;
+   struct pan_wddm_shared_desc desc;
+   struct pan_wddm_rt_cmp cmp;
+   enum pan_wddm_rt_cmp_result result;
+   enum pan_wddm_rt_runtime_class cls;
+   char why[WDDM_RT_WHY_BYTES];
+   uint32_t ms = 0, ls = 0;
+
+   if (pan_wddm_rt_family_get().verdict != PAN_WDDM_RT_FAMILY_PENDING)
+      return;
+   if (rt == NULL || rt_size != PAN_WDDM_RT_PRIV_BYTES || res_priv == NULL ||
+       res_size < PAN_WDDM_SHARED_PRIV_BYTES)
+      return;
+   if (!pan_wddm_shared_desc_check(res_priv + PAN_WDDM_SHARED_HEAD_BYTES,
+                                   res_size - PAN_WDDM_SHARED_HEAD_BYTES,
+                                   alloc_size, NULL, NULL, NULL))
+      return;
+   /* 资源级私有数据是内核拷回的字节，不保证按结构对齐，拷到局部结构再读 */
+   memcpy(&desc, res_priv + PAN_WDDM_SHARED_HEAD_BYTES, sizeof(desc));
+   result = pan_wddm_rt_priv_compare(&desc, rt, rt_size, &cmp);
+   if (result == PAN_WDDM_RT_CMP_NOT_COMPARABLE)
+      return;
+   cls = wddm_rt_runtime_class(why, sizeof(why), NULL, &ms, &ls);
+   if (cls == PAN_WDDM_RT_RUNTIME_UNKNOWN)
+      return;
+
+   memset(&note, 0, sizeof(note));
+   note.verdict = result == PAN_WDDM_RT_CMP_EQUAL ? PAN_WDDM_RT_FAMILY_EQUAL
+                                                  : PAN_WDDM_RT_FAMILY_DIFFERENT;
+   note.ms = ms;
+   note.ls = ls;
+   note.compared = cmp.compared;
+   note.bad_off = cmp.bad_off;
+   note.mine = cmp.mine;
+   note.theirs = cmp.theirs;
+   snprintf(note.object, sizeof(note.object), "%s",
+            cmp.cls == PAN_WDDM_RT_CMP_TEXTURE ? "texture" : "buffer");
+   if (!pan_wddm_rt_family_record(&note))
+      return;   /* 别的线程先记下了 */
+
+   if (result == PAN_WDDM_RT_CMP_EQUAL)
+      mesa_logi("pan_wddm_kmod: runtime private data compare: D3D12-created %s "
+                "hAllocation=0x%X system runtime %u.%u.%u.%u class=%s "
+                "result=equal compared=%u (logged once)", note.object,
+                (unsigned)h_allocation, PAN_WDDM_RT_VERSION_PARTS(ms, ls),
+                cls == PAN_WDDM_RT_RUNTIME_VERIFIED ? "verified" : "same-family",
+                (unsigned)note.compared);
+   else
+      mesa_loge("pan_wddm_kmod: runtime private data compare: D3D12-created %s "
+                "hAllocation=0x%X system runtime %u.%u.%u.%u class=%s "
+                "result=different compared=%u off=0x%03x mine=0x%08x "
+                "runtime=0x%08x (logged once)", note.object,
+                (unsigned)h_allocation, PAN_WDDM_RT_VERSION_PARTS(ms, ls),
+                cls == PAN_WDDM_RT_RUNTIME_VERIFIED ? "verified" : "same-family",
+                (unsigned)note.compared, (unsigned)note.bad_off,
+                (unsigned)note.mine, (unsigned)note.theirs);
+}
+#endif /* _WIN32 */
+
+/*
  * 按 NT 句柄打开共享资源。步骤照开发板验过的 kmtsmoke -Share 开侧
  *
  */
@@ -1816,6 +2131,11 @@ wddm_shared_open_nt(struct pan_wddm_kmod_dev *wdev, struct pan_kmod_dev *dev,
    if (!bo)
       goto err;
 
+   /* D3D12 自建对象：运行时私有数据与打包逐双字比，记本进程的结论 */
+   wddm_rt_family_note_import(oi.hAllocation, (const uint8_t *)bufs.res_priv,
+                              bufs.res_size, (uint64_t)ap->Size, bufs.rt_priv,
+                              qr.PrivateRuntimeDataSize);
+
    /* 成功也写一行（首次写全，之后计数）开发板据此确认三块缓冲的实际长度，
     * 以及带键控互斥的资源有没有一并打开互斥 */
    n = p_atomic_inc_return(&import_count);
@@ -1845,12 +2165,16 @@ err:
  * 按全局句柄打开的资源带键控互斥时，按运行时私有数据里的两个全局句柄打开键控
  * 互斥与同步对象（pan_wddm_rt_priv.h 第 2 项）。没有键控互斥时两个出参为 0、
  * 回真。运行时私有数据的块长度不合格、标了键控互斥而句柄为 0、或系统运行时的
- * 版本不在版本表内时写一行原因、当作不带键控互斥（两个出参为 0、回真），原因记进
+ * 版本表外时写一行原因、当作不带键控互斥（两个出参为 0、回真），原因记进
  * *out_skip：资源本身照样能用，之后带键控互斥的提交按记下的原因写拒绝行
- * （pan_wddm_kmod_bo_keyed_mutex_skip）。两次打开失败时写原因并回假，调用方按
+ * （pan_wddm_kmod_bo_keyed_mutex_skip）。
+ *
+ * 两次打开失败（或传输缺入口）时：系统运行时核实过的，写原因并回假，调用方按
  * 打开失败处理：D3D12 运行时打开同类资源时同样在这两步失败时让打开失败
- * （CDevice::QueryAndOpenSharedResource 对两次打开的返回码都 ThrowFailure）。
- * 已经打开的键控互斥在同步对象打开失败时关掉。
+ * （CDevice::QueryAndOpenSharedResource 对两次打开的返回码都 ThrowFailure）。系统
+ * 运行时是同族未核实的修订号时，两个句柄的位置只凭结构校验，打开失败时降级为不带
+ * 键控互斥导入（RUNTIME_UNVERIFIED，回真）：放宽之后不能比表外差。已经打开的键控
+ * 互斥在同步对象打开失败时关掉。
  */
 static bool
 wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
@@ -1861,6 +2185,10 @@ wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
    struct pan_wddm_open_shared_sync_args km = { 0 }, so = { 0 };
    uint32_t g_keyed = 0, g_sync = 0, bad_offset = 0;
    enum pan_wddm_rt_keyed_status st;
+   enum pan_wddm_rt_runtime_class rt_class;
+   char why[WDDM_RT_WHY_BYTES];
+   const char *fallback;
+   bool same_family;
    NTSTATUS nt;
 
    *out_keyed = 0;
@@ -1872,22 +2200,22 @@ wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
    if (st == PAN_WDDM_RT_KEYED_NONE)
       return true;
 
-   /* 键控互斥两个全局句柄的位置只对版本表里的运行时核实过：系统运行时不在表内
-    * 时不按它们打开，当作不带键控互斥（与块不合格同一处理） */
-   {
-      char why[WDDM_RT_WHY_BYTES];
-
-      if (!wddm_rt_runtime_verified(why, sizeof(why))) {
-         if (pan_wddm_log_now(&rt_version_keyed_logs))
-            mesa_loge("OpenResource2: global=0x%08X runtime private data (%u "
-                      "bytes) is not read for a keyed mutex: %s; the resource "
-                      "is imported without a keyed mutex and submits that "
-                      "acquire it are rejected (later cases are not logged)",
-                      (unsigned)h_global, (unsigned)rt_size, why);
-         *out_skip = PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED;
-         return true;
-      }
+   /* 键控互斥两个全局句柄的位置只对版本表里的运行时核实过：系统运行时表外时
+    * 不按它们打开，当作不带键控互斥（与块不合格同一处理）。核实与表外两档先判
+    * 版本、后判块合格；同族未核实的修订号也先判版本，再凭块合格（下面的
+    * MALFORMED 一支）放行 */
+   rt_class = wddm_rt_runtime_class(why, sizeof(why), NULL, NULL, NULL);
+   if (rt_class == PAN_WDDM_RT_RUNTIME_UNKNOWN) {
+      if (pan_wddm_log_now(&rt_version_keyed_logs))
+         mesa_loge("OpenResource2: global=0x%08X runtime private data (%u "
+                   "bytes) is not read for a keyed mutex: %s; the resource "
+                   "is imported without a keyed mutex and submits that "
+                   "acquire it are rejected (later cases are not logged)",
+                   (unsigned)h_global, (unsigned)rt_size, why);
+      *out_skip = PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED;
+      return true;
    }
+   same_family = rt_class == PAN_WDDM_RT_RUNTIME_SAME_FAMILY;
 
    if (st == PAN_WDDM_RT_KEYED_MALFORMED) {
       if (pan_wddm_log_now(&rt_keyed_malformed_logs))
@@ -1901,14 +2229,27 @@ wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
       return true;
    }
 
+   /* 同族未核实的修订号：块的结构校验已经通过（FOUND），按两个全局句柄打开 */
+   if (same_family && pan_wddm_log_now(&rt_family_keyed_logs))
+      mesa_logw("OpenResource2: global=0x%08X keyed mutex handles are read "
+                "from the runtime private data of an unverified revision (%s): "
+                "unverified revision, structure check passed (later cases are "
+                "not logged)", (unsigned)h_global, why);
+   /* 同族一支打开失败时的后缀：降级为不带键控互斥导入，不让导入失败（放宽之后的
+    * 行为不能比表外差，表外是"导入成功、不带键控互斥"） */
+   fallback = same_family ? "; the runtime revision is not verified, so the "
+                            "resource is imported without a keyed mutex"
+                          : "";
+
    if (!wdev->xport->open_keyed_mutex2 ||
        !wdev->xport->open_synchronization_object) {
       if (pan_wddm_log_now(&rt_keyed_no_xport_logs))
          mesa_loge("OpenResource2: global=0x%08X carries a keyed mutex (global "
                    "keyed mutex=0x%08X sync object=0x%08X) but this transport "
-                   "has no entry to open it (later cases are not logged)",
-                   (unsigned)h_global, (unsigned)g_keyed, (unsigned)g_sync);
-      return false;
+                   "has no entry to open it (later cases are not logged)%s",
+                   (unsigned)h_global, (unsigned)g_keyed, (unsigned)g_sync,
+                   fallback);
+      goto open_failed;
    }
 
    km.h_shared = g_keyed;
@@ -1917,9 +2258,10 @@ wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
       if (pan_wddm_log_now(&rt_keyed_open_fail_logs))
          mesa_loge("D3DKMTOpenKeyedMutex2 failed (resource global=0x%08X, keyed "
                    "mutex global=0x%08X, nt=0x%08lX, hKeyedMutex=0x%X; later "
-                   "cases are not logged)", (unsigned)h_global,
-                   (unsigned)g_keyed, (unsigned long)nt, (unsigned)km.h_local);
-      return false;
+                   "cases are not logged)%s", (unsigned)h_global,
+                   (unsigned)g_keyed, (unsigned long)nt, (unsigned)km.h_local,
+                   fallback);
+      goto open_failed;
    }
 
    so.h_shared = g_sync;
@@ -1929,14 +2271,23 @@ wddm_shared_open_global_sync(struct pan_wddm_kmod_dev *wdev, uint32_t h_global,
          mesa_loge("D3DKMTOpenSynchronizationObject failed (resource "
                    "global=0x%08X, sync object global=0x%08X, nt=0x%08lX, "
                    "hSyncObject=0x%X); closing the keyed mutex opened before it "
-                   "(later cases are not logged)", (unsigned)h_global,
-                   (unsigned)g_sync, (unsigned long)nt, (unsigned)so.h_local);
+                   "(later cases are not logged)%s", (unsigned)h_global,
+                   (unsigned)g_sync, (unsigned long)nt, (unsigned)so.h_local,
+                   fallback);
       wddm_close_shared_sync(wdev, 0, (D3DKMT_HANDLE)km.h_local, 0);
-      return false;
+      goto open_failed;
    }
 
    *out_keyed = (D3DKMT_HANDLE)km.h_local;
    *out_sync = (D3DKMT_HANDLE)so.h_local;
+   return true;
+
+open_failed:
+   if (!same_family)
+      return false;
+   /* 同族降级：原因行已带后缀（各只写第一次），这里只计数 */
+   rt_version_keyed_logs++;
+   *out_skip = PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED;
    return true;
 }
 

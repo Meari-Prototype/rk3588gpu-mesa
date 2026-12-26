@@ -46,6 +46,7 @@
 
 #include "d3d12_video_dec.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
 #include "d3d12_internal_shader.h"
@@ -279,9 +280,9 @@ d3d12_video_dec_native_output(struct d3d12_video_decoder_heap *heap,
 static HRESULT
 dec_post_barrier(struct d3d12_device *dev, void *cmdbuf)
 {
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_barrier == NULL)
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL)
       return E_FAIL;
-   return dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER,
+   return dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER,
                                     D3D12_CMD_ACCESS_SHADER_WRITE,
                                     D3D12_CMD_STAGE_COMPUTE_SHADER,
                                     D3D12_CMD_ACCESS_SHADER_READ |
@@ -640,7 +641,7 @@ d3d12_video_dec_post_run(struct d3d12_video_decoder_heap *heap,
 
    dev = heap->dev;
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_barrier == NULL || heap->worker == NULL) {
+       dev->backend->cmd->cmd_barrier == NULL || heap->worker == NULL) {
       dec_post_fail_line(heap, cmd, "worker", 0u, E_FAIL);
       result->outcome = (uint32_t)VCORE_C_DEC_FAILED;
       *stage = "post";

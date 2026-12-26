@@ -594,14 +594,15 @@ case_width(void)
    destroy_heap_and_resource(heap_mem, resource_mem);
 
    /* Width 取上限 0xFFFF0000：描述校验收下，分配大小是 0xFFFF0000。这么大的缓冲
-    * 放不进 64 KiB 的堆，放置校验按"偏移加大小超过堆"拒绝。这一条同时说明上限
-    * 由纯函数头回答，资源入口负责按堆拒绝。 */
+    * 放不进 64 KiB 的堆，放置校验按"偏移加大小超过堆"拒绝，按放不下回答
+    * E_OUTOFMEMORY（运行时只放过它与 S_OK）。这一条同时说明上限由纯函数头回答，
+    * 资源入口负责按堆拒绝。 */
    desc.Width = D3D12_RESOURCE_MAX_WIDTH;
    CHECK(d3d12_resource_buffer_desc_valid(&desc, &err) == 1);
    CHECK(d3d12_resource_size_rounded(desc.Width) == 0xFFFF0000ull);
    prepare();
    CHECK(create_heap_and_resource(&heap_desc, &desc, heap_mem,
-                                  resource_mem) == E_INVALIDARG);
+                                  resource_mem) == E_OUTOFMEMORY);
    CHECK(sink_contains("buffer placement rejected: "
                        "ReuseBufferGPUVA.BaseAddress.UMD.Offset=0 "
                        "(offset plus size exceeds the heap)"));
@@ -826,9 +827,10 @@ case_placement_offsets(void)
    CHECK(strcmp(d3d12_fake_backend_step(0), "buffer:destroy") == 0);
    CHECK(strcmp(d3d12_fake_backend_step(1), "memory:free") == 0);
 
-   /* 偏移 65535：不按 64 KiB 对齐，拒绝。放置失败不改变已有的堆，也没有调
-    * 后端（记录在放置之前刚清过）。 */
+   /* 偏移 65535：不按 64 KiB 对齐，入参错，回 E_INVALIDARG。放置失败不改变已有
+    * 的堆，也没有调后端（记录在放置之前刚清过）。 */
    CHECK(create_placed(&desc, 65535, 131072) == E_INVALIDARG);
+   CHECK(sink_contains("return E_INVALIDARG (0x80070057)"));
    CHECK(sink_contains("buffer placement rejected: "
                        "ReuseBufferGPUVA.BaseAddress.UMD.Offset=65535 "
                        "(is not 64 KiB aligned)"));
@@ -855,8 +857,9 @@ case_placement_offsets(void)
    prepare_records();
    destroy_heap_and_resource(heap_mem, resource_mem);
 
-   /* 偏移 131072：越过堆尾，拒绝。 */
-   CHECK(create_placed(&desc, 131072, 131072) == E_INVALIDARG);
+   /* 偏移 131072：越过堆尾，按放不下拒绝（E_OUTOFMEMORY）。 */
+   CHECK(create_placed(&desc, 131072, 131072) == E_OUTOFMEMORY);
+   CHECK(sink_contains("return E_OUTOFMEMORY (0x8007000e)"));
    CHECK(sink_contains("ReuseBufferGPUVA.BaseAddress.UMD.Offset=131072 "
                        "(offset plus size exceeds the heap)"));
    CHECK(d3d12_fake_backend_memory_call_count() == 0);
@@ -1271,7 +1274,32 @@ case_placed_on_base_resource(void)
    prepare();
 }
 
-/* 基资源指法的拒绝：每一种都回 E_INVALIDARG、写出原值、不调后端、不改变堆。 */
+/* 按堆截短的分配大小（d3d12_resource_placement_fit_size）：页大小的堆上 Width
+ * 放得下、取整后放不下时截到堆的剩余部分；64 KiB 整数倍的堆上结果不变；Width
+ * 放不下或偏移越过堆尾时原样返回，交给放置判定拒绝。页大小堆上的完整建立路径
+ * 见 d3d12_heap_test 的 case_placed_on_page_heap。 */
+static void
+case_placement_fit_size(void)
+{
+   /* 4096 字节的堆、偏移 0：1536 与 4096 都截到 4096；8192 放不下，原样。 */
+   CHECK(d3d12_resource_placement_fit_size(0, 65536, 1536, 4096) == 4096);
+   CHECK(d3d12_resource_placement_fit_size(0, 65536, 4096, 4096) == 4096);
+   CHECK(d3d12_resource_placement_fit_size(0, 65536, 8192, 4096) == 65536);
+   /* 偏移越过堆尾：原样。 */
+   CHECK(d3d12_resource_placement_fit_size(8192, 65536, 1, 4096) == 65536);
+   /* 64 KiB 整数倍的堆：放得下时取整后也放得下，不变；放不下时原样。 */
+   CHECK(d3d12_resource_placement_fit_size(65536, 65536, 65536, 131072) ==
+         65536);
+   CHECK(d3d12_resource_placement_fit_size(65536, 131072, 131072, 131072) ==
+         131072);
+   /* 收紧（256 字节取整）：剩余 3840 放得下 1792，不变；剩余 1536 时截到 1536。 */
+   CHECK(d3d12_resource_placement_fit_size(256, 1792, 1536, 4096) == 1792);
+   CHECK(d3d12_resource_placement_fit_size(2560, 1792, 1536, 4096) == 1536);
+}
+
+/* 基资源指法的拒绝：每一种都写出原值、不调后端、不改变堆。指法本身不成立（基资源
+ * 不对、没有指明堆）回 E_INVALIDARG；指法成立而放不下（越过堆尾）回
+ * E_OUTOFMEMORY。 */
 static void
 case_placed_on_base_rejected(void)
 {
@@ -1283,7 +1311,7 @@ case_placed_on_base_rejected(void)
    /* 越界：偏移 131072 已在堆尾；偏移 65536 加宽度 131072 超出堆尾。 */
    memset(other_mem, 0, sizeof(other_mem));
    CHECK(create_placed_on_base(base_mem, 131072, 65536, other_mem) ==
-         E_INVALIDARG);
+         E_OUTOFMEMORY);
    CHECK(sink_contains("buffer placement rejected: "
                        "ReuseBufferGPUVA.BaseAddress.UMD.Offset=131072 "
                        "(offset plus size exceeds the heap), Width=65536, "
@@ -1294,7 +1322,7 @@ case_placed_on_base_rejected(void)
    CHECK(!d3d12_resource_is_created((const struct d3d12_resource *)other_mem));
    prepare_records();
    CHECK(create_placed_on_base(base_mem, 65536, 131072, other_mem) ==
-         E_INVALIDARG);
+         E_OUTOFMEMORY);
    CHECK(sink_contains("ReuseBufferGPUVA.BaseAddress.UMD.Offset=65536 "
                        "(offset plus size exceeds the heap), Width=131072"));
    CHECK(d3d12_fake_backend_memory_call_count() == 0);
@@ -2760,12 +2788,12 @@ case_tight_alignment(void)
          E_INVALIDARG);
    CHECK(sink_count("is not 256 B aligned") == 1);
 
-   /* Width=257 占 512 字节：偏移 65280 加 512 越过堆尾。 */
+   /* Width=257 占 512 字节：偏移 65280 加 512 越过堆尾，按放不下拒绝。 */
    desc.Width = 257;
    desc.ReuseBufferGPUVA.BaseAddress.UMD.Offset = 65280;
    sink_reset();
    CHECK(create_heap_and_resource(NULL, &desc, heap_mem, failed_mem) ==
-         E_INVALIDARG);
+         E_OUTOFMEMORY);
    CHECK(sink_contains("offset plus size exceeds the heap"));
 
    for (i = 0; i < 3; i++)
@@ -2955,6 +2983,7 @@ main(void)
    case_invalid_fields();
    case_texture_and_protected();
    case_placement_offsets();
+   case_placement_fit_size();
    case_create_at();
    case_placed_on_base_resource();
    case_placed_on_base_rejected();

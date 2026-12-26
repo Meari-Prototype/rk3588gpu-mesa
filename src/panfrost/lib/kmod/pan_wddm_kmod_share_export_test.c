@@ -20,8 +20,11 @@
  *   3. 建法的拒绝：资源级私有数据为空、短于 RKG_SURF_PRIV、超过上限；内核建
  *      失败；内核没回资源句柄（已建的分配按句柄表销毁，不泄漏）。
  *   3a. 运行时私有数据：资源级私有数据带合格描述块时另交 280 字节（堆块、资源块
- *      与"按堆打开"标志），只带头部或描述块核对不过时不交；系统 D3D12 运行时不在
- *      版本表内或读不到版本时也不交，分配照建，原因只写一次（按计数核）。
+ *      与"按堆打开"标志），只带头部或描述块核对不过时不交；系统 D3D12 运行时表外
+ *      （不同生成号）或读不到版本时也不交，分配照建，原因只写一次（按计数核）。
+ *      同族未核实的修订号：本进程的比对结论为 EQUAL 且记在当前版本上时照写（与
+ *      核实版本下逐字相同），还没有结论、结论记在另一个修订号上、结论为 DIFFERENT
+ *      时不写；结论先到先得；核实版本下结论为 DIFFERENT 也照写。
  *   4. 导出：ShareObjects 收到 1 个对象、资源句柄、给定的 access、名字原文与
  *      安全属性指针；Attributes 恒为 0，bInheritHandle 为真时也不带 OBJ_INHERIT
  *      （导出的句柄由驱动留存，继承位只给交给应用的副本）；access 为 0 时取
@@ -45,6 +48,7 @@
 
 #include "pan_kmod.h"
 #include "pan_wddm_xport.h"
+#include "pan_wddm_kmod.h"
 #include "rk3588gpu_wddm.h"   /* RKG_SURF_PRIV / RKG_ALLOC_PRIV2：-I driver/ */
 #include "pan_wddm_shared_desc.h"   /* 资源级私有数据的长度（头部 + 描述块） */
 #include "pan_wddm_rt_priv.h"       /* 运行时私有数据的格式 */
@@ -903,12 +907,12 @@ test_alloc_shared_rt_priv(struct pan_kmod_dev *dev)
    if (bo)
       pan_kmod_bo_put(bo);
 
-   /* 系统运行时不在版本表内（开发板版本的修订号加 1）或读不到版本：同一份合格
-    * 描述块不写运行时私有数据，分配照建、资源级私有数据照交；每次都计、只写一
-    * 次原因行（计数从 0 起，之前的用例都在表内） */
+   /* 系统运行时表外（不同生成号 10.0.26200.1）或读不到版本：同一份合格描述块不写
+    * 运行时私有数据，分配照建、资源级私有数据照交；每次都计、只写一次原因行
+    * （计数按前后差核） */
    {
       static const struct pan_wddm_rt_version unknown = {
-         .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+         .found = true, .ms = 0x000A0000u, .ls = 0x66580001u,
          .path = "C:\\Windows\\System32\\D3D12Core.dll",
       };
       static const struct pan_wddm_rt_version unreadable = {
@@ -917,12 +921,12 @@ test_alloc_shared_rt_priv(struct pan_kmod_dev *dev)
       };
       const struct pan_wddm_rt_version *cases[] = { &unknown, &unknown,
                                                     &unreadable };
-      unsigned export_skips = 99, keyed_skips = 99;
+      unsigned export0 = 99, keyed0 = 99, export_skips = 99, keyed_skips = 99;
 
       desc.heap_byte_size = FAKE_BO_SIZE;
       memcpy(res_priv + PAN_WDDM_SHARED_HEAD_BYTES, &desc, sizeof(desc));
-      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
-      CHECK(export_skips == 0);
+      pan_wddm_kmod_rt_version_skips_for_test(&export0, &keyed0);
+      CHECK(export0 == 0);
       for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
          pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, cases[i]);
          fake_reset();
@@ -938,8 +942,8 @@ test_alloc_shared_rt_priv(struct pan_kmod_dev *dev)
             pan_kmod_bo_put(bo);
       }
       pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
-      CHECK(export_skips == ARRAY_SIZE(cases));
-      CHECK(keyed_skips == 0);
+      CHECK(export_skips == export0 + ARRAY_SIZE(cases));
+      CHECK(keyed_skips == keyed0);
       pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
                                        &board_runtime);
 
@@ -951,6 +955,124 @@ test_alloc_shared_rt_priv(struct pan_kmod_dev *dev)
       CHECK(fake.create_rt_ptr && fake.create_rt_size == PAN_WDDM_RT_PRIV_BYTES);
       if (bo)
          pan_kmod_bo_put(bo);
+   }
+
+   /* 同族未核实的修订号（开发板版本的修订号加 1）：只有本进程的比对结论是 EQUAL、
+    * 且记下结论时的系统运行时就是现在这一份，才写，写的字节与核实版本下逐字相同；
+    * 还没有结论、结论是在另一个修订号上记的、结论为 DIFFERENT 时都不写，计入
+    * export_skips。核实版本下结论为 DIFFERENT 也照写（结论只管同族） */
+   {
+      static const struct pan_wddm_rt_version same_family = {
+         .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+         .path = "C:\\Windows\\System32\\D3D12Core.dll",
+      };
+      struct pan_wddm_rt_family_note note;
+      unsigned char verified_rt[PAN_WDDM_RT_PRIV_BYTES];
+      unsigned export0 = 99, keyed0 = 99, export_skips = 99, keyed_skips = 99;
+
+      /* 核实版本下打包的 280 字节作对照 */
+      pan_wddm_rt_family_reset_for_test();
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(fake.create_rt_ptr && fake.create_rt_size == PAN_WDDM_RT_PRIV_BYTES);
+      memcpy(verified_rt, fake.rt_priv_copy, sizeof(verified_rt));
+      if (bo)
+         pan_kmod_bo_put(bo);
+
+      pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, &same_family);
+      pan_wddm_kmod_rt_version_skips_for_test(&export0, &keyed0);
+
+      /* 还没有结论（PENDING）：不写，计一次 */
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(!fake.create_rt_ptr && fake.create_rt_size == 0);
+      CHECK(fake.create_res_priv_size == PAN_WDDM_SHARED_PRIV_BYTES);
+      if (bo)
+         pan_kmod_bo_put(bo);
+      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+      CHECK(export_skips == export0 + 1);
+
+      /* 与当前版本相同的 EQUAL：照写 280 字节，与核实版本下逐字相同 */
+      memset(&note, 0, sizeof(note));
+      note.verdict = PAN_WDDM_RT_FAMILY_EQUAL;
+      note.ms = same_family.ms;
+      note.ls = same_family.ls;
+      note.compared = 40;
+      strcpy(note.object, "buffer");
+      CHECK(pan_wddm_rt_family_record(&note));
+      /* 先到先得：已有结论时不改 */
+      note.verdict = PAN_WDDM_RT_FAMILY_DIFFERENT;
+      CHECK(!pan_wddm_rt_family_record(&note));
+      CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_EQUAL);
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(fake.create_rt_ptr && fake.create_rt_size == PAN_WDDM_RT_PRIV_BYTES);
+      CHECK(memcmp(fake.rt_priv_copy, verified_rt, sizeof(verified_rt)) == 0);
+      if (bo)
+         pan_kmod_bo_put(bo);
+      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+      CHECK(export_skips == export0 + 1);
+
+      /* 记下的是另一个修订号（x86 9278）的 EQUAL：不写 */
+      pan_wddm_rt_family_reset_for_test();
+      note.verdict = PAN_WDDM_RT_FAMILY_EQUAL;
+      note.ls = 0x65F4243Eu;
+      CHECK(pan_wddm_rt_family_record(&note));
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(!fake.create_rt_ptr && fake.create_rt_size == 0);
+      if (bo)
+         pan_kmod_bo_put(bo);
+      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+      CHECK(export_skips == export0 + 2);
+
+      /* reset 之后记 DIFFERENT：不写 */
+      pan_wddm_rt_family_reset_for_test();
+      CHECK(pan_wddm_rt_family_get().verdict == PAN_WDDM_RT_FAMILY_PENDING);
+      memset(&note, 0, sizeof(note));
+      note.verdict = PAN_WDDM_RT_FAMILY_DIFFERENT;
+      note.ms = same_family.ms;
+      note.ls = same_family.ls;
+      note.compared = 40;
+      note.bad_off = 0xD0;
+      note.mine = 0x10000;
+      note.theirs = 0x10001;
+      strcpy(note.object, "buffer");
+      CHECK(pan_wddm_rt_family_record(&note));
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(!fake.create_rt_ptr && fake.create_rt_size == 0);
+      if (bo)
+         pan_kmod_bo_put(bo);
+      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+      CHECK(export_skips == export0 + 3);
+      CHECK(keyed_skips == keyed0);
+
+      /* 核实版本下，结论为 DIFFERENT 也照写 */
+      pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
+                                       &board_runtime);
+      fake_reset();
+      bo = pan_wddm_kmod_bo_alloc_shared(dev, FAKE_BO_SIZE, 0, true, res_priv,
+                                         (uint32_t)sizeof(res_priv), &global);
+      CHECK(bo != NULL);
+      CHECK(fake.create_rt_ptr && fake.create_rt_size == PAN_WDDM_RT_PRIV_BYTES);
+      CHECK(memcmp(fake.rt_priv_copy, verified_rt, sizeof(verified_rt)) == 0);
+      if (bo)
+         pan_kmod_bo_put(bo);
+      pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+      CHECK(export_skips == export0 + 3);
+
+      pan_wddm_rt_family_reset_for_test();
    }
 
    res_priv_fill();

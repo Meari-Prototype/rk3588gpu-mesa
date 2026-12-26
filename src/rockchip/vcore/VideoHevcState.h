@@ -6,8 +6,8 @@
 /*
  * VideoHevcState.h --
  *    HEVC 解码器状态的纯逻辑。入口（解码器公共层 vcore_decode.cpp 的建块与
- *    结束帧、VideoSubmit.cpp 与 D3D9VideoDecode.cpp 的提交缓冲）用本头做这几件
- *    事：
+ *    vcore_decode_hevc.cpp 的结束帧、VideoSubmit.cpp 与 D3D9VideoDecode.cpp 的
+ *    提交缓冲）用本头做这几件事：
  *      1. 一帧的缓冲集合：图像参数 1 份（DXVA_PicParams_HEVC；范围扩展的大小
  *         写原因拒绝）、量化矩阵 0 或 1 份、片控制 N 项（1 ≤ N ≤ 每帧片段数
  *         上限）、码流 1 份；其它类型拒绝。判定用三种格式共用的 CheckBufferSet

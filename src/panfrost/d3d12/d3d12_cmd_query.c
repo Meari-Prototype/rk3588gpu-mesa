@@ -75,6 +75,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_pool.h"
@@ -522,7 +523,7 @@ query_segment_record_begin(const char *entry,
    uint32_t stream = query_group_stream(group);
    HRESULT hr;
 
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_begin_query == NULL) {
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_begin_query == NULL) {
       D3D12_LOG_ONCE("no begin query backend",
                      "%s: command list %p: this build has no begin query "
                      "backend, the query segment of group %u (%u open "
@@ -532,7 +533,7 @@ query_segment_record_begin(const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_begin_query(dev, cmdbuf, pool, slot, precise, false,
+   hr = dev->backend->cmd->cmd_begin_query(dev, cmdbuf, pool, slot, precise, false,
                                       stream);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend begin query failed",
@@ -560,7 +561,7 @@ query_segment_record_end(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    uint32_t stream = query_group_stream(group);
    HRESULT hr;
 
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_end_query == NULL) {
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_end_query == NULL) {
       D3D12_LOG_ONCE("no end query backend",
                      "%s: command list %p: this build has no end query "
                      "backend, the query segment of group %u (%u open "
@@ -570,7 +571,7 @@ query_segment_record_end(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_end_query(dev, cmdbuf, pool, slot, stream);
+   hr = dev->backend->cmd->cmd_end_query(dev, cmdbuf, pool, slot, stream);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend end query failed",
                      "%s: command list %p: backend cmd_end_query returned "
@@ -716,7 +717,7 @@ query_stats_begin(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    void *mesh_pool = d3d12_query_heap_mesh_pool(heap);
    HRESULT hr;
 
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_begin_query == NULL) {
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_begin_query == NULL) {
       D3D12_LOG_ONCE("no statistics begin query backend",
                      "%s: command list %p: this build has no begin query "
                      "backend, the pipeline statistics query of heap %p index "
@@ -726,7 +727,7 @@ query_stats_begin(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_begin_query(dev, cmdbuf, pool, index, false, true, 0);
+   hr = dev->backend->cmd->cmd_begin_query(dev, cmdbuf, pool, index, false, true, 0);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend begin statistics query failed",
                      "%s: command list %p: backend cmd_begin_query returned "
@@ -738,7 +739,7 @@ query_stats_begin(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       return false;
    }
    if (mesh_pool != NULL) {
-      hr = dev->backend->cmd_begin_query(dev, cmdbuf, mesh_pool, index, false,
+      hr = dev->backend->cmd->cmd_begin_query(dev, cmdbuf, mesh_pool, index, false,
                                          true, 0);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("backend begin mesh primitives query failed",
@@ -770,7 +771,7 @@ query_stats_end(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
    void *mesh_pool = d3d12_query_heap_mesh_pool(heap);
    HRESULT hr;
 
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_end_query == NULL) {
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_end_query == NULL) {
       D3D12_LOG_ONCE("no statistics end query backend",
                      "%s: command list %p: this build has no end query "
                      "backend, the pipeline statistics query of heap %p index "
@@ -780,7 +781,7 @@ query_stats_end(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_end_query(dev, cmdbuf, pool, index, 0);
+   hr = dev->backend->cmd->cmd_end_query(dev, cmdbuf, pool, index, 0);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend end statistics query failed",
                      "%s: command list %p: backend cmd_end_query returned "
@@ -792,7 +793,7 @@ query_stats_end(const char *entry, D3D12DDI_HCOMMANDLIST hCommandList,
       return false;
    }
    if (mesh_pool != NULL) {
-      hr = dev->backend->cmd_end_query(dev, cmdbuf, mesh_pool, index, 0);
+      hr = dev->backend->cmd->cmd_end_query(dev, cmdbuf, mesh_pool, index, 0);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("backend end mesh primitives query failed",
                         "%s: command list %p: backend cmd_end_query returned "
@@ -817,12 +818,12 @@ bool
 d3d12_cmd_query_timestamp_backend_ready(const struct d3d12_device *dev,
                                         bool resolve)
 {
-   if (dev == NULL || dev->backend == NULL || dev->backend->cmd_barrier == NULL)
+   if (dev == NULL || dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL)
       return false;
    if (resolve)
-      return dev->backend->cmd_copy_buffer != NULL;
-   return dev->backend->cmd_write_timestamp != NULL &&
-          dev->backend->cmd_copy_query_results != NULL;
+      return dev->backend->cmd->cmd_copy_buffer != NULL;
+   return dev->backend->cmd->cmd_write_timestamp != NULL &&
+          dev->backend->cmd->cmd_copy_query_results != NULL;
 }
 
 HRESULT
@@ -841,7 +842,7 @@ d3d12_cmd_query_timestamp_end(struct d3d12_device *dev, void *cmdbuf,
    }
 
    /* 后端先复位这一个下标再写（阶段 ALL_COMMANDS），见 cmd_write_timestamp。 */
-   hr = dev->backend->cmd_write_timestamp(dev, cmdbuf, pool, index);
+   hr = dev->backend->cmd->cmd_write_timestamp(dev, cmdbuf, pool, index);
    if (FAILED(hr)) {
       *out_step = "backend cmd_write_timestamp";
       return hr;
@@ -849,7 +850,7 @@ d3d12_cmd_query_timestamp_end(struct d3d12_device *dev, void *cmdbuf,
    /* 只复制刚写的这一个下标：带等待（PanVK 一侧固定 WAIT | 64 位）的复制等到
     * 时间戳可用才写，因此读到的是这一次的值；不复制池里其余从未写过的下标
     * （VUID-vkCmdCopyQueryPoolResults-None-09402）。 */
-   hr = dev->backend->cmd_copy_query_results(dev, cmdbuf, pool, index, 1,
+   hr = dev->backend->cmd->cmd_copy_query_results(dev, cmdbuf, pool, index, 1,
                                              inline_buffer,
                                              (uint64_t)index * 8u, 8u);
    if (FAILED(hr)) {
@@ -857,7 +858,7 @@ d3d12_cmd_query_timestamp_end(struct d3d12_device *dev, void *cmdbuf,
       return hr;
    }
    /* 把这次复制的写接到之后的解析读与下一次结束的复制写。 */
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                   D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_READ |
@@ -899,7 +900,7 @@ d3d12_cmd_query_timestamp_resolve(struct d3d12_device *dev, void *cmdbuf,
                      (unsigned long long)start + count, (unsigned)never_ended);
    }
 
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_offset,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, dst_buffer, dst_offset,
                                       inline_buffer, (uint64_t)start * 8u,
                                       (uint64_t)count * 8u);
    if (FAILED(hr)) {
@@ -907,7 +908,7 @@ d3d12_cmd_query_timestamp_resolve(struct d3d12_device *dev, void *cmdbuf,
       return hr;
    }
    /* 这次复制读内联缓冲，下一次结束的复制写同一位置：两者之间要有执行依赖。 */
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_READ,
                                   D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_WRITE);
@@ -1429,7 +1430,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
          return;
       }
       if (QueryType != D3D12DDI_QUERY_TYPE_BINARY_OCCLUSION) {
-         if (dev->backend->cmd_copy_buffer == NULL) {
+         if (dev->backend->cmd->cmd_copy_buffer == NULL) {
             D3D12_LOG_ONCE("no query copy buffer backend",
                            "%s: command list %p: this build has no buffer copy "
                            "backend, the resolve of heap %p type=%u is not "
@@ -1439,7 +1440,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
             d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
             return;
          }
-      } else if (dev->backend->cmd_barrier == NULL) {
+      } else if (dev->backend->cmd->cmd_barrier == NULL) {
          D3D12_LOG_ONCE("no query barrier backend",
                         "%s: command list %p: this build has no barrier backend, "
                         "the binary occlusion resolve of heap %p is not recorded",
@@ -1454,8 +1455,8 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
                         "barrier backend (copy buffer=%u, barrier=%u), the "
                         "timestamp resolve of heap %p is not recorded",
                         entry, hCommandList.pDrvPrivate,
-                        dev->backend->cmd_copy_buffer != NULL ? 1u : 0u,
-                        dev->backend->cmd_barrier != NULL ? 1u : 0u,
+                        dev->backend->cmd->cmd_copy_buffer != NULL ? 1u : 0u,
+                        dev->backend->cmd->cmd_barrier != NULL ? 1u : 0u,
                         (const void *)heap);
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
@@ -1463,17 +1464,17 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
    } else {
       bool need_fill = QueryType == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS1;
 
-      if (dev->backend->cmd_copy_query_results == NULL ||
-          (need_fill && (dev->backend->cmd_fill_buffer == NULL ||
-                         dev->backend->cmd_barrier == NULL))) {
+      if (dev->backend->cmd->cmd_copy_query_results == NULL ||
+          (need_fill && (dev->backend->cmd->cmd_fill_buffer == NULL ||
+                         dev->backend->cmd->cmd_barrier == NULL))) {
          D3D12_LOG_ONCE("no query copy backend",
                         "%s: command list %p: this build has no query command "
                         "backend (copy query results=%u, fill buffer=%u, "
                         "barrier=%u), the resolve is not recorded",
                         entry, hCommandList.pDrvPrivate,
-                        dev->backend->cmd_copy_query_results != NULL ? 1u : 0u,
-                        dev->backend->cmd_fill_buffer != NULL ? 1u : 0u,
-                        dev->backend->cmd_barrier != NULL ? 1u : 0u);
+                        dev->backend->cmd->cmd_copy_query_results != NULL ? 1u : 0u,
+                        dev->backend->cmd->cmd_fill_buffer != NULL ? 1u : 0u,
+                        dev->backend->cmd->cmd_barrier != NULL ? 1u : 0u);
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
@@ -1523,7 +1524,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
           * result_size 字节（遮挡 8、流输出统计 16）。 */
          uint64_t src_offset = (uint64_t)StartElement * result_size;
 
-         hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, buffer,
+         hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, buffer,
                                             buffer_base + DestinationOffset,
                                             occlusion_buffer, src_offset,
                                             num_bytes);
@@ -1553,7 +1554,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
 
       /* 二值遮挡：屏障把汇集的写接到计算读，着色器把每项的非 0 归成 1（一项
        * 结果 8 字节），再把计算写接到之后的传输与计算读写。 */
-      hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+      hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                      D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                      D3D12_CMD_STAGE_COMPUTE_SHADER,
                                      D3D12_CMD_ACCESS_SHADER_READ);
@@ -1596,7 +1597,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
          if (FAILED(hr))
             return; /* 派发助手已经报过列表错误。 */
       }
-      hr = dev->backend->cmd_barrier(
+      hr = dev->backend->cmd->cmd_barrier(
          dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER,
          D3D12_CMD_ACCESS_SHADER_WRITE,
          D3D12_CMD_STAGE_ALL_TRANSFER | D3D12_CMD_STAGE_COMPUTE_SHADER,
@@ -1627,7 +1628,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
     * （统计池只有 11 位时是三项，有 13 位时是网格图元一项且池没建出时）留着填充
     * 的 0。 */
    if (QueryType == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS1) {
-      hr = dev->backend->cmd_fill_buffer(dev, cmdbuf, buffer,
+      hr = dev->backend->cmd->cmd_fill_buffer(dev, cmdbuf, buffer,
                                          buffer_base + DestinationOffset,
                                          num_bytes, 0);
       if (FAILED(hr)) {
@@ -1642,7 +1643,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
          d3d12_cmd_list_backend_failed(hCommandList, hr);
          return;
       }
-      hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+      hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                      D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                      D3D12_CMD_STAGE_ALL_TRANSFER,
                                      D3D12_CMD_ACCESS_TRANSFER_WRITE);
@@ -1661,7 +1662,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
     * 堆的 VkBuffer 里的偏移；步长是一项结果的字节数（管线统计 88、管线统计 1
     * 112）。管线统计 1 的统计池计 13 位时这次复制每项写 104 字节：前 11 个字段
     * 之后紧接放大与网格调用数，正好是 ASInvocations（88）与 MSInvocations（96）。 */
-   hr = dev->backend->cmd_copy_query_results(dev, cmdbuf, pool, StartElement,
+   hr = dev->backend->cmd->cmd_copy_query_results(dev, cmdbuf, pool, StartElement,
                                              ElementCount, buffer,
                                              buffer_base + DestinationOffset,
                                              result_size);
@@ -1687,7 +1688,7 @@ d3d12_cmd_list_resolve_query_data(D3D12DDI_HCOMMANDLIST hCommandList,
    mesh_pool = d3d12_query_heap_mesh_pool(heap);
    if (QueryType == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS1 &&
        mesh_pool != NULL) {
-      hr = dev->backend->cmd_copy_query_results(
+      hr = dev->backend->cmd->cmd_copy_query_results(
          dev, cmdbuf, mesh_pool, StartElement, ElementCount, buffer,
          buffer_base + DestinationOffset + D3D12_QUERY_STAT_MSPRIMITIVES_OFFSET,
          result_size);
@@ -1878,9 +1879,9 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
       return false;
    }
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->cmd_copy_query_results == NULL ||
-       dev->backend->cmd_update_buffer == NULL ||
-       dev->backend->cmd_barrier == NULL) {
+       dev->backend->cmd->cmd_copy_query_results == NULL ||
+       dev->backend->cmd->cmd_update_buffer == NULL ||
+       dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("no query gather backend",
                      "%s: command list %p: this build has no query gather "
                      "backend (copy query results=%u, update buffer=%u, "
@@ -1888,10 +1889,10 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
                      "gathered",
                      entry, hCommandList.pDrvPrivate,
                      dev->backend != NULL &&
-                        dev->backend->cmd_copy_query_results != NULL ? 1u : 0u,
+                        dev->backend->cmd->cmd_copy_query_results != NULL ? 1u : 0u,
                      dev->backend != NULL &&
-                        dev->backend->cmd_update_buffer != NULL ? 1u : 0u,
-                     dev->backend != NULL && dev->backend->cmd_barrier != NULL
+                        dev->backend->cmd->cmd_update_buffer != NULL ? 1u : 0u,
+                     dev->backend != NULL && dev->backend->cmd->cmd_barrier != NULL
                         ? 1u : 0u,
                      (unsigned)tables->pending_count);
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
@@ -2002,7 +2003,7 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
 
             result_offset = results_offset + group_offset +
                             (uint64_t)group_first * stride;
-            hr = dev->backend->cmd_copy_query_results(
+            hr = dev->backend->cmd->cmd_copy_query_results(
                dev, cmdbuf, tables->pending[i].pool, tables->pending[i].slot,
                run, results_buffer, result_offset, stride);
             if (FAILED(hr)) {
@@ -2042,7 +2043,7 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
       uint64_t chunk = remaining < D3D12_CMD_QUERY_UPDATE_MAX
                           ? remaining : D3D12_CMD_QUERY_UPDATE_MAX;
 
-      hr = dev->backend->cmd_update_buffer(
+      hr = dev->backend->cmd->cmd_update_buffer(
          dev, cmdbuf, entries_buffer, entries_offset + uploaded, chunk,
          (const unsigned char *)tables->gather_entries + uploaded);
       if (FAILED(hr)) {
@@ -2060,7 +2061,7 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
    }
 
    /* 复制与上传都是传输写，着色器从这两块缓冲读：屏障把传输写接到计算读。 */
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                   D3D12_CMD_STAGE_COMPUTE_SHADER,
                                   D3D12_CMD_ACCESS_SHADER_READ);
@@ -2139,7 +2140,7 @@ d3d12_cmd_query_gather(D3D12DDI_HCOMMANDLIST hCommandList,
    }
 
    /* 着色器写堆的缓冲：屏障把计算写接到之后的传输复制（解析）与计算读写。 */
-   hr = dev->backend->cmd_barrier(
+   hr = dev->backend->cmd->cmd_barrier(
       dev, cmdbuf, D3D12_CMD_STAGE_COMPUTE_SHADER,
       D3D12_CMD_ACCESS_SHADER_WRITE,
       D3D12_CMD_STAGE_ALL_TRANSFER | D3D12_CMD_STAGE_COMPUTE_SHADER,

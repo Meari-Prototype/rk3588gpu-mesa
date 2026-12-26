@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
@@ -317,9 +318,9 @@ d3d12_tile_residency_record(struct d3d12_tile_residency *res, void *cmdbuf,
    dev = res->dev;
    buffer = d3d12_heap_whole_buffer(dev, res->heap);
    if (buffer == NULL || dev->backend == NULL ||
-       dev->backend->cmd_update_buffer == NULL) {
+       dev->backend->cmd->cmd_update_buffer == NULL) {
       const bool no_entry =
-         dev->backend == NULL || dev->backend->cmd_update_buffer == NULL;
+         dev->backend == NULL || dev->backend->cmd->cmd_update_buffer == NULL;
       /* 缓冲为空、后端缺入口与两者都有各用一个去重键。 */
       const char *key =
          buffer == NULL && no_entry
@@ -342,7 +343,7 @@ d3d12_tile_residency_record(struct d3d12_tile_residency *res, void *cmdbuf,
 
       if (size > D3D12_TILE_RESIDENCY_UPDATE_MAX)
          size = D3D12_TILE_RESIDENCY_UPDATE_MAX;
-      hr = dev->backend->cmd_update_buffer(
+      hr = dev->backend->cmd->cmd_update_buffer(
          dev, cmdbuf, buffer, (uint64_t)D3D12_TILE_RESIDENCY_HEADER_BYTES + at,
          size, res->desired + at);
       if (FAILED(hr)) {

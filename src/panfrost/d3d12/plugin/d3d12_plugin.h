@@ -18,6 +18,10 @@
  * 截断重写。开关与行格式照 d3d12_log.c：环境变量 RK_D3D12_VERBOSE 恰为 "1"，或
  * C:\rock5t\tmp\rk_d3d12_verbose.txt 存在且不是目录时打开详细行；关键行与错误行
  * 始终写。原因行按"同一原因只写第一次，之后只计数"写，汇总行在插件对象销毁时写。
+ * 大小上限与余量也照 d3d12_log.c：关键行、详细行与汇总行写到上限（1 MiB，详细
+ * 开关打开时 64 MiB）为止，open 行、开关变化行与原因行另有 256 KiB 余量；每行按
+ * 当前上限重新判定，打开详细开关后恢复写入（d3d12_log_rules.h 的
+ * d3d12_log_cap_decide）。
  * 前端共用的代码（编译设备、能力回答、格式与多重采样）仍经 d3d12_log 写
  * C:\rock5t\tmp\d3d12umd-<进程号>.log，那个目录在编译用的机器上可能不存在。
  *
@@ -168,13 +172,22 @@ struct d3d12_plugin_compiler {
    struct d3d12_compile_device *compile_device;
 };
 
-/* 以下三项只供单测（框架约定见模块文档 rk3588gpu-win/docs/d3d12/testing/unit-harness/README.md），
+/* 以下四项只供单测（框架约定见模块文档 rk3588gpu-win/docs/d3d12/testing/unit-harness/README.md），
  * 驱动代码不使用。sink 设了之后每行交给它，不再写 %TEMP% 下的文件；传 NULL 恢复。
- * reset 关文件、清计数与钩子，用例从"第一次写日志"开始。 */
+ * reset 关文件、清计数、钩子、两个上限标记、单测上限与单测余量，用例从"第一次
+ * 写日志"开始；它也清 sink，所以另外三项要在 reset 之后调用。
+ * set_test_cap 设单测上限与余量（字节），各自 0 恢复缺省（1 MiB 或 64 MiB、
+ * 256 KiB）；单测上限只在详细开关关闭时生效。expire_recheck 把详细开关的复核
+ * 时刻拨到已到期，下一次写日志立即重读开关（第一次写日志时复核时刻被置成
+ * 当前）。 */
 void
 d3d12_plugin_log_set_sink_for_test(d3d12_log_sink_fn sink, void *user);
 void
 d3d12_plugin_log_reset_for_test(void);
+void
+d3d12_plugin_log_set_test_cap_for_test(size_t cap, size_t reserve);
+void
+d3d12_plugin_log_expire_recheck_for_test(void);
 
 #ifdef __cplusplus
 }

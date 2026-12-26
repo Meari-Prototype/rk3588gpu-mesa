@@ -30,8 +30,9 @@
  *         空指针与 DXVA_NoEncrypt 放行、GUID_NULL 与两种加密类型拒绝，放行时的
  *         答复与改前逐值相同。
  *      7. 接线级判定（映射本身是纯函数，读键与转义在 VideoCaps.cpp）：
- *         ParseAdapterRegistrySwitch 的读数 → SwitchOn 入参的映射（开 / 值不为
- *         1 / 键里没值 / 类型不对 / 回调缺失 / 打开途中"时机未到"按关）、
+ *         开关种类 → SwitchOn 入参与能力计划的映射（开 / 值不为 1 / 键里没值 /
+ *         类型不对 / 回调缺失 / 打开途中"时机未到"按关；读数 → 种类在 d3d10umd
+ *         的 VideoCapsWire.h，用例在 D3D9VideoCaps_test.cpp 第 26 组）、
  *         0xE08 一次转义的结果 → VideoState 的映射（失败与回填太短全 0）、
  *         汇总行的每行原因短词。
  *      8. CheckFormatSupport 的四种视频格式：开发板实测的版本 2 读数（视频关掉时
@@ -83,9 +84,7 @@
  *    SDK 枚举的边界逐值（EngineType 取 DXGK_ENGINE_TYPE_OTHER 与 _MAX）。运行时还没调过这些视频入口，没有开发板的参数原文。
  *
  *    构建：src/rockchip/vcore/meson.build 的 d3d10umd_video_caps（只 x64
- *    host，另加 d3d10umd 头目录取 UmdPolicy.h）。dxva.h 需要
- *    <windows.h> 的基本类型，故先包含 <windows.h>。接线段用的
- *    ParseAdapterRegistrySwitch 在 UmdPolicy.h（只含标准头，不访问 WDK）。
+ *    host）。dxva.h 需要 <windows.h> 的基本类型，故先包含 <windows.h>。
  * 文档：VID-D11V-CAPS
  */
 
@@ -746,59 +745,11 @@ test_guid_values(void)
    CHECK(PROFILE_TABLE[CODEC_AV1_MAIN].switchName == 0);
 }
 
-/* ---- 7. 接线级映射：开关读数 / 0xE08 读数 → VideoCaps 入参 ---- */
-
-/* 与 VideoCaps.cpp 的 ReadAdapterSwitch 同一条请求构造（适配器键 +
- * REG_DWORD）。after_open：VideoCaps.cpp 恒传 true（CreateDevice 在
- * OpenAdapter 返回之后）；false 那段是"打开途中"的对照。 */
-static ::d3d10umd_policy::RegSwitchRead
-switch_read(bool after_open, unsigned cb_hr, unsigned status, unsigned size,
-            unsigned dword)
-{
-   ::d3d10umd_policy::RegSwitchQuery q;
-   memset(&q, 0, sizeof q);
-   q.query_type = 1;         /* D3DDDI_QUERYREGISTRY_ADAPTERKEY */
-   q.adapter_query_type = 1; /* D3DDDI_QUERYADAPTERTYPE_QUERYREGISTRY */
-   q.cb_present = true;
-   q.after_open = after_open;
-   q.cb_hr = (long)cb_hr;
-   q.status = status;
-   q.size = size;
-   q.dword = dword;
-   return ::d3d10umd_policy::ParseAdapterRegistrySwitch(q);
-}
-
-static ::d3d10umd_policy::RegSwitchRead
-switch_read_nocb(void)
-{
-   ::d3d10umd_policy::RegSwitchQuery q;
-   memset(&q, 0, sizeof q);
-   q.cb_present = false;
-   q.after_open = true;
-   return ::d3d10umd_policy::ParseAdapterRegistrySwitch(q);
-}
+/* ---- 7. 接线级映射：开关种类 / 0xE08 读数 → VideoCaps 入参 ---- */
 
 static void
-test_wire_switch_map(void)
+test_switch_kind_map(void)
 {
-   const ::d3d10umd_policy::RegSwitchRead on     = switch_read(true, 0, 0, 4, 1);
-   const ::d3d10umd_policy::RegSwitchRead other  = switch_read(true, 0, 0, 4, 2);
-   const ::d3d10umd_policy::RegSwitchRead miss   = switch_read(true, 0, 2, 0, 0);
-   const ::d3d10umd_policy::RegSwitchRead badtyp = switch_read(true, 0, 0, 8, 0);
-   const ::d3d10umd_policy::RegSwitchRead nocb   = switch_read_nocb();
-   /* 打开途中回 INVALIDHANDLE = 时机未到；接线读数发生在打开之后，同一个码
-    * 按"键里没这个值"记（开发板证据，Adapter.cpp 同口径）——两种都按关。 */
-   const ::d3d10umd_policy::RegSwitchRead notready = switch_read(false, 0x88760873u, 0, 0, 0);
-   const ::d3d10umd_policy::RegSwitchRead noval_after = switch_read(true, 0x88760873u, 0, 0, 0);
-
-   CHECK(SwitchKindFromRead(on)     == SWITCH_KIND_ON);
-   CHECK(SwitchKindFromRead(other)  == SWITCH_KIND_OFF_VALUE);
-   CHECK(SwitchKindFromRead(miss)   == SWITCH_KIND_MISSING);
-   CHECK(SwitchKindFromRead(badtyp) == SWITCH_KIND_WRONG_TYPE);
-   CHECK(SwitchKindFromRead(nocb)   == SWITCH_KIND_NO_CALLBACK);
-   CHECK(SwitchKindFromRead(notready) == SWITCH_KIND_NOT_READY); /* 时机未到 */
-   CHECK(SwitchKindFromRead(noval_after) == SWITCH_KIND_MISSING);
-
    /* 读数 → SwitchOn 入参：只有读到 DWORD 才算"存在"。 */
    CHECK(SwitchPresentFromKind(SWITCH_KIND_ON) == true);
    CHECK(SwitchPresentFromKind(SWITCH_KIND_OFF_VALUE) == true);
@@ -808,28 +759,29 @@ test_wire_switch_map(void)
    CHECK(SwitchPresentFromKind(SWITCH_KIND_NOT_READY) == false);
    CHECK(SwitchValueFromKind(SWITCH_KIND_MISSING, 1u) == 0u);
 
-   /* 端到端：开 + 节点可用 → 报 H.264；时机未到 / 回调缺失 / 类型不对 →
-    * 按关，H.264 不报且原因是开关关；值为 2 → 同样关。 */
-   ProfilePlan p = BuildProfilePlan(SwitchPresentFromKind(SwitchKindFromRead(on)), 1u,
-                                    SwitchPresentFromKind(SwitchKindFromRead(miss)), 0u,
+   /* 种类 → 计划：开 + 节点可用 → 报 H.264；时机未到 / 回调缺失 / 类型不对 →
+    * 按关，H.264 不报且原因是开关关；值为 2 → 同样关。读数 → 种类在 d3d10umd
+    * 的 VideoCapsWire.h，用例在 D3D9VideoCaps_test.cpp 第 26 组。 */
+   ProfilePlan p = BuildProfilePlan(SwitchPresentFromKind(SWITCH_KIND_ON), 1u,
+                                    SwitchPresentFromKind(SWITCH_KIND_MISSING), 0u,
                                     STATE_ON, MAP_V381);
    CHECK(p.reportedCount == 3);
    CHECK(p.rows[CODEC_H264].status == ROW_REPORTED);
    CHECK(p.rows[CODEC_VP9_PROFILE0].status == ROW_REPORTED);
    CHECK(p.rows[CODEC_HEVC_MAIN].status == ROW_SWITCH_OFF); /* 读到 missing 按关 */
-   p = BuildProfilePlan(SwitchPresentFromKind(SwitchKindFromRead(notready)),
-                        SwitchValueFromKind(SwitchKindFromRead(notready), 1u),
+   p = BuildProfilePlan(SwitchPresentFromKind(SWITCH_KIND_NOT_READY),
+                        SwitchValueFromKind(SWITCH_KIND_NOT_READY, 1u),
                         false, 0u, STATE_ON, MAP_V381);
    CHECK(p.reportedCount == 2); /* 只剩 VP9 两个 profile */
    CHECK(p.rows[CODEC_H264].status == ROW_SWITCH_OFF);
    CHECK(p.rows[CODEC_VP9_PROFILE0].status == ROW_REPORTED);
-   p = BuildProfilePlan(SwitchPresentFromKind(SwitchKindFromRead(other)),
-                        SwitchValueFromKind(SwitchKindFromRead(other), 2u),
+   p = BuildProfilePlan(SwitchPresentFromKind(SWITCH_KIND_OFF_VALUE),
+                        SwitchValueFromKind(SWITCH_KIND_OFF_VALUE, 2u),
                         false, 0u, STATE_ON, MAP_V381);
    CHECK(p.reportedCount == 2);
    CHECK(p.rows[CODEC_H264].status == ROW_SWITCH_OFF);
-   p = BuildProfilePlan(SwitchPresentFromKind(SwitchKindFromRead(nocb)), 0u,
-                        SwitchPresentFromKind(SwitchKindFromRead(badtyp)), 0u,
+   p = BuildProfilePlan(SwitchPresentFromKind(SWITCH_KIND_NO_CALLBACK), 0u,
+                        SwitchPresentFromKind(SWITCH_KIND_WRONG_TYPE), 0u,
                         STATE_ON, MAP_V381);
    CHECK(p.reportedCount == 2);
    CHECK(p.rows[CODEC_H264].status == ROW_SWITCH_OFF);
@@ -844,8 +796,7 @@ test_wire_switch_map(void)
 }
 
 /* 视频处理开关 VideoVpHw：只有"读到 DWORD 且值为 0"为关，其余都开（VpHwAllowed）。
- * 汇总行末尾追加的一段（VpHwSummaryAppend）。读数取与 VideoCaps.cpp 的
- * ReadAdapterSwitch 同一条构造（switch_read）。 */
+ * 汇总行末尾追加的一段（VpHwSummaryAppend）。 */
 static void
 test_vphw(void)
 {
@@ -859,16 +810,6 @@ test_vphw(void)
    CHECK(VpHwAllowed(SWITCH_KIND_NO_CALLBACK, 0u) == true);
    CHECK(VpHwAllowed(SWITCH_KIND_CALL_FAILED, 0u) == true);
    CHECK(VpHwAllowed(SWITCH_KIND_BAD_STATUS, 0u) == true);
-
-   /* 端到端：一次读数的结果换成 kind 与值再判（读到 0 关、读到 1 开、没有这个值
-    * 开）。 */
-   CHECK(VpHwAllowed(SwitchKindFromRead(switch_read(true, 0, 0, 4, 0)), 0u) ==
-         false); /* 读到 0：关 */
-   CHECK(VpHwAllowed(SwitchKindFromRead(switch_read(true, 0, 0, 4, 1)), 1u) ==
-         true);  /* 读到 1：开 */
-   CHECK(VpHwAllowed(SwitchKindFromRead(switch_read(true, 0, 2, 0, 0)), 0u) ==
-         true);  /* 键里没这个值：开 */
-   CHECK(VpHwAllowed(SwitchKindFromRead(switch_read_nocb()), 0u) == true);
 
    /* 汇总行末尾追加：读到 DWORD 时带取值，没读到只写短词；原有内容不变，容量够
     * 时整行放得下。 */
@@ -2105,7 +2046,7 @@ int main(void)
    test_query_caps();
    test_decoder_caps_crypto();
    test_guid_values();
-   test_wire_switch_map();
+   test_switch_kind_map();
    test_vphw();
    test_wire_e08_map();
    test_format_support_from_readings();

@@ -22,7 +22,8 @@
  * pan_gpu_va_layout_check 在建资源时逐级核对 panfrost 排出的布局满足这些前提，
  * 不满足就拒绝建立并写出第一处不符的级、字段与取值，不让块落到错误的地址上。
  *
- * WDDM 共享的单级线性表面的行距与大小也在这里（pan_wddm_shared_linear_pitch）。
+ * WDDM 共享的单级线性表面的行距函数（pan_wddm_shared_linear_pitch）在
+ * lib/pan_wddm_pitch.h，本头包含它，API 不变。
  *
  * 纯函数，只依赖标准头。pan_resource.c 与主机单测 pan_resource_layout_test.c 调用
  * 同一份。
@@ -34,6 +35,9 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
+/* WDDM 共享的单级线性表面的行距规则，与 PanVK 共用 */
+#include "pan_wddm_pitch.h"
 
 /* 一级的布局量，取自 pan_image_slice_layout */
 struct pan_resource_level_layout {
@@ -186,33 +190,6 @@ pan_gpu_va_layout_check(const struct pan_resource_level_layout *levels,
       return PAN_GPU_VA_LAYOUT_RESERVATION;
 
    return PAN_GPU_VA_LAYOUT_OK;
-}
-
-/* ---- WDDM 共享的单级线性表面 ----------------------------------------------
- *
- * D3D 用户态驱动建单级、单层的共享线性纹理时，第 0 级的行距与分配大小按这一条
- * 规则定（pan_resource.c 的 panfrost_wddm_shared_linear_layout 调它，再交显式布局
- * 核对）：行距是一行块的字节数（util_format_get_stride）按 row_pitch_align 向上
- * 取整，行数是块行数（util_format_get_nblocksy），分配大小是两者之积。块压缩格式
- * 一行块覆盖 4 个像素行，按像素宽乘块字节、乘像素高会把行距与行数各多算 4 倍。
- * 对齐值由调用方给：显示路径要求扫描缓冲的行距是 256 字节的倍数，这个对齐属于
- * 内核与用户态的共享约定。
- * 返回 false 表示对齐值为 0 或结果超出 32 位行距。 */
-static inline bool
-pan_wddm_shared_linear_pitch(uint64_t row_bytes, uint32_t block_rows,
-                             uint32_t row_pitch_align, uint32_t *out_pitch,
-                             uint64_t *out_size)
-{
-   uint64_t pitch;
-
-   if (row_pitch_align == 0)
-      return false;
-   pitch = (row_bytes + row_pitch_align - 1) / row_pitch_align * row_pitch_align;
-   if (pitch == 0 || pitch > UINT32_MAX)
-      return false;
-   *out_pitch = (uint32_t)pitch;
-   *out_size = pitch * block_rows;
-   return true;
 }
 
 #endif /* PAN_RESOURCE_LAYOUT_H */

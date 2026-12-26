@@ -102,6 +102,7 @@
 #include "d3d12_reserved.h"
 #include "d3d12_resource.h"
 #include "d3d12_resource_rules.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_texture_view_rules.h"
 #include "d3d12_tile_rules.h"
 #include "d3d12_video_aux.h"
@@ -2392,8 +2393,10 @@ case_device_tier(void)
    {
       const struct d3d12_device_backend *saved = dev_tile.backend;
       struct d3d12_device_backend no_features = *saved;
+      struct d3d12_sparse_backend no_features_sparse = *saved->sparse;
 
-      no_features.sparse_features = NULL;
+      no_features_sparse.sparse_features = NULL;
+      no_features.sparse = &no_features_sparse;
       dev_tile.backend = &no_features;
       set_tier(NULL);
       CHECK(d3d12_reserved_tiled_tier(&dev_tile) ==

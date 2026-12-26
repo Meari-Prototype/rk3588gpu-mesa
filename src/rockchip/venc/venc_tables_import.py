@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Meari
 # SPDX-License-Identifier: MIT
 # 文档：VID-ENC-H264、VID-ENC-HEVC、VID-ENC-JPEG
-"""从 MPP 生成 venc_tables_data.c。
+"""从 MPP 生成 venc_tables_data.c 与只放声明的 venc_tables_data.h。
 
 导入的表：
 
@@ -44,7 +44,9 @@ HEVC（`hal/rkenc/h265e/hal_h265e_vepu580.c` 与 `hal/rkenc/common/vepu5xx_commo
   `h265e_mode_bias` 不导入：厂商按它写的 RDO 权重随后被调优补丁整组覆盖。
 
 这些文件的许可是 Apache-2.0，生成的 `.c` 保留 MPP 的版权行与许可声明；本脚本、
-标识符与注释按本库自写。脚本对已知的落点做核对（H.264 的 QP%6 首项、第一组的六
+标识符与注释按本库自写。同名的 `.h` 只有 13 张表的类型、名字与长度常量（不含 MPP
+的数值），按本库 MIT 署名；`.c` 与使用方 `venc_tables.c` 都包含它，名字、类型或
+长度不一致时编译报错。脚本对已知的落点做核对（H.264 的 QP%6 首项、第一组的六
 个位类、KLUT 权重表的首末字与两段的起点；HEVC 的缩放表长度、帧内 (x=3,y=4) 与
 (x=0,y=7) 两处的表项与帧间首末项、KLUT 首末字、三张 λ 表的首末项、AQ 两张表的
 首末项），来源改了就报错而不是悄悄生成别的表。
@@ -53,7 +55,8 @@ HEVC（`hal/rkenc/h265e/hal_h265e_vepu580.c` 与 `hal/rkenc/common/vepu5xx_commo
 
   python venc_tables_import.py [-m MPP根] [-o 输出] [--check]
 
-`--check` 只比较生成的内容与现有文件，相同返回 0，不同返回 1。
+`-o` 给 `.c` 的路径，`.h` 写在它旁边、同名。`--check` 只比较生成的 `.c`、`.h` 与
+现有文件，两个都相同返回 0，有不同返回 1 并报出是哪一个。
 """
 
 import argparse
@@ -65,6 +68,13 @@ import sys
 COMMON_C = os.path.join('mpp', 'hal', 'rkenc', 'common', 'vepu5xx_common.c')
 H264E_580_C = os.path.join('mpp', 'hal', 'rkenc', 'h264e', 'hal_h264e_vepu580.c')
 H265E_580_C = os.path.join('mpp', 'hal', 'rkenc', 'h265e', 'hal_h265e_vepu580.c')
+
+# 生成的声明头：数据 .c 与使用方 venc_tables.c 都包含它。
+HEADER_NAME = 'venc_tables_data.h'
+HEADER_GUARD = 'VENC_TABLES_DATA_H'
+
+# 生成的 .c 里每张表的定义行：const <类型> <名字>[<长度常量>] = {
+DECL_RE = re.compile(r'^const (u?int32_t) (\w+)\[(\w+)\] = \{$', re.M)
 
 SCL_WORDS = 576
 LAMBDA_COUNT = 58
@@ -342,8 +352,7 @@ def build(mpp_root):
         '\n'
         '#include <stdint.h>\n'
         '\n'
-        '#include "venc_h264.h"\n'
-        '#include "venc_h265.h"')
+        '#include "%s"' % HEADER_NAME)
 
     parts.append(format_words(
         'venc_h264_flat_scl_data', scl,
@@ -436,7 +445,43 @@ def build(mpp_root):
         ' * 寄存器时按六位截断，负值按六位补码（写值先按 0x3F 截断）。 */'
         % AQ_COUNT,
         'VENC_H265_AQ_COUNT'))
-    return '\n\n'.join(parts) + '\n'
+    return '\n\n'.join(parts) + '\n', build_header(parts[1:])
+
+
+def build_header(tables):
+    """按各表的定义行（类型、名字、长度常量，次序同 .c）拼出只放声明的头。"""
+    decls = []
+    for part in tables:
+        found = DECL_RE.findall(part)
+        if len(found) != 1:
+            fail('cannot find the definition line of a generated table')
+        decls.append('extern const %s %s[%s];' % found[0])
+    return (
+        '/*\n'
+        ' * Copyright © 2026 Meari\n'
+        ' * SPDX-License-Identifier: MIT\n'
+        ' */\n'
+        '// 文档：VID-ENC-H264、VID-ENC-HEVC\n'
+        '\n'
+        '/*\n'
+        ' * 本文件由 venc_tables_import.py 生成，不要手改。\n'
+        ' * venc_tables_data.c 里 %d 张数值表的声明；数组长度取 venc_h264.h 与 venc_h265.h 的常量。\n'
+        ' * venc_tables_data.c 与 venc_tables.c 都包含本头，名字、类型或长度不一致时编译报错。'
+        '只有声明，不含数据。\n'
+        ' */\n'
+        '\n'
+        '#ifndef %s\n'
+        '#define %s\n'
+        '\n'
+        '#include <stdint.h>\n'
+        '\n'
+        '#include "venc_h264.h"\n'
+        '#include "venc_h265.h"\n'
+        '\n'
+        '%s\n'
+        '\n'
+        '#endif /* %s */\n'
+        % (len(decls), HEADER_GUARD, HEADER_GUARD, '\n'.join(decls), HEADER_GUARD))
 
 
 def default_mpp_root():
@@ -460,35 +505,45 @@ def main():
                         help='MPP source root (default: ROCKCHIP_MPP or the '
                              'repository layout)')
     parser.add_argument('-o', '--out', default=None,
-                        help='output file (default: venc_tables_data.c next to '
-                             'this script)')
+                        help='output .c file (default: venc_tables_data.c next to '
+                             'this script); the declaration header .h is written '
+                             'next to it')
     parser.add_argument('--check', action='store_true',
-                        help='compare only, do not write the file')
+                        help='compare only, do not write the files')
     args = parser.parse_args()
 
     mpp_root = args.mpp or default_mpp_root()
     out = args.out or os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    'venc_tables_data.c')
 
-    text = build(mpp_root)
+    header = os.path.join(os.path.dirname(out), HEADER_NAME)
+    text, header_text = build(mpp_root)
+    outputs = ((out, text), (header, header_text))
 
     if args.check:
-        try:
-            with open(out, 'r', encoding='utf-8') as cur:
-                old = cur.read()
-        except OSError as exc:
-            fail('cannot read %s: %s' % (out, exc))
-        if old != text:
-            fail('%s differs from the content regenerated from MPP' % out)
-        print('%s: identical to the content regenerated from MPP' % out)
+        differ = []
+        for path, want in outputs:
+            try:
+                with open(path, 'r', encoding='utf-8') as cur:
+                    old = cur.read()
+            except OSError as exc:
+                fail('cannot read %s: %s' % (path, exc))
+            if old != want:
+                differ.append(path)
+            else:
+                print('%s: identical to the content regenerated from MPP' % path)
+        if differ:
+            fail('%s differs from the content regenerated from MPP'
+                 % ', '.join(differ))
         return 0
 
-    try:
-        with open(out, 'w', encoding='utf-8', newline='\n') as dst:
-            dst.write(text)
-    except OSError as exc:
-        fail('cannot write %s: %s' % (out, exc))
-    print('%s: generated, %d lines' % (out, text.count('\n')))
+    for path, want in outputs:
+        try:
+            with open(path, 'w', encoding='utf-8', newline='\n') as dst:
+                dst.write(want)
+        except OSError as exc:
+            fail('cannot write %s: %s' % (path, exc))
+        print('%s: generated, %d lines' % (path, want.count('\n')))
     return 0
 
 

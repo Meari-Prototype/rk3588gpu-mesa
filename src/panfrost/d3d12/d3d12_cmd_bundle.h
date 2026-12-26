@@ -285,7 +285,7 @@ enum d3d12_cmd_bundle_state {
  * 是本次录制已经放进来的字节数。定义在 .c。 */
 struct d3d12_cmd_bundle_block;
 
-/* Bundle 对象：块链与三个状态。命令列表对象内嵌一份（d3d12_cmd_list.c）。 */
+/* Bundle 对象：块链与三个状态。命令列表对象内嵌一份（d3d12_cmd_list_state.h）。 */
 struct d3d12_cmd_bundle {
    enum d3d12_cmd_bundle_state state;
    struct d3d12_cmd_bundle_block *first;   /* 块链的头 */

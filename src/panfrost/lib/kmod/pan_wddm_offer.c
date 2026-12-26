@@ -14,65 +14,18 @@
 
 #ifdef PAN_WDDM
 
-#ifdef _WIN32
-/* 顶层 meson.build 已在命令行定义 WIN32_LEAN_AND_MEAN；加守卫以免宏重定义告警 */
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#include <process.h>       /* _getpid：预算采样行的进程号 */
-#include <winternl.h>      /* NTSTATUS（d3dkmthk.h 用它但自己不定义） */
-#include <d3dkmthk.h>
-#else
-/* Linux 来宾档：类型由 ABI 头提供，不包含 Windows SDK 头 */
-#include "pan_wddm_abi_dev.h"
-#include "pan_wddm_abi_alloc.h"
-#include "pan_wddm_abi_sync.h"
-#include <unistd.h>        /* getpid：预算采样行的进程号 */
-#endif
-
-#include <assert.h>
-#include <errno.h>      /* 让出阈值环境变量解析的 ERANGE；errno 返回码 */
+#include <errno.h>      /* 让出阈值环境变量解析的 ERANGE */
 #include <inttypes.h>
-#include <stdio.h>      /* snprintf：拼导入成功那一行的前缀 */
 #include <stdlib.h>     /* strtoull：解析让出阈值环境变量 */
 #include <string.h>
 
-#include "rk3588gpu_wddm.h"   /* Escape 信封/码表、RKG_ALLOC_PRIV2、RKG_PROT_*、QAI 头 */
-#include "rk3588gpu_uapi.h"   /* rkgpu_panthor_dev_query 与 DEV_QUERY 四类结构 */
-/* 两个 Windows 前端共用的共享描述块（只读包含）VK 导入档按它判"布局由描述块
- * 承担"，有合格描述块时头部字段一个都不核 */
-#include "pan_wddm_shared_desc.h"
-/* 可共享分配的运行时私有数据（导出时写 D3D12 认得的一份，按全局句柄打开时
- * 从中取键控互斥） */
-#include "pan_wddm_rt_priv.h"
-#include "pan_wddm_keyed_mutex_status.h"
-#include "pan_wddm_rt_version.h"
-
-#include "util/macros.h"
 #include "util/os_misc.h"   /* os_get_option：让出阈值的环境变量 */
-#include "util/os_time.h"   /* OS_TIMEOUT_INFINITE */
-#include "c11/threads.h"    /* 已让出的 BO 被批次引用的线程本地记录 */
 
-#include "pan_kmod.h"
-#include "pan_kmod_backend.h"
-#include "pan_wddm_kmod.h"
-#include "pan_wddm_fence.h"   /* VM 时间线的 monitored fence 原语 */
-/* 设备结构 pan_wddm_kmod_dev 与 to_wddm_dev 在私有头里，与
- * pan_wddm_kmod_submit.c（组/提交/tiler heap）共用；本文件的 bo/vm 结构
- * 与 to_wddm_bo/to_wddm_vm 只有本文件用，定义在下面 */
+/* 平台类型、共享契约头、pan_kmod.h、pan_wddm_kmod.h 与驻留管理头都经私有头取 */
 #include "pan_wddm_kmod_priv.h"
-/* 置错误态的那一次补读设备状态的日志拼行（纯函数） */
-#include "pan_wddm_devstate_log.h"
-/* 传输表（struct pan_wddm_xport）与 KMT 传输实例声明 */
+#include "pan_wddm_fence.h"   /* pan_wddm_fence_read：收回日志里的分页栅栏现值 */
+/* 传输表（struct pan_wddm_xport）：PAN_WDDM_CALL 经它的函数指针发调用 */
 #include "pan_wddm_xport.h"
-#include "pan_wddm_kmod_video.h"   /* pan_wddm_kmod_video_dev_destroyed */
-#include "pan_wddm_kmod_video_paging.h"   /* pan_wddm_kmod_video_forget_paging_fence */
-/* 分配日志（ETW）的登记记录与事件——每个 BO 一条记录。
- * Linux 来宾没有 ETW（也无法链接 advapi32），包含与调用都在 Windows 档。 */
-#ifdef _WIN32
-#include "pan_wddm_umdetw.h"
-#endif
 
 /* ---- rk3588gpu-win：BO 级让出与收回的拒绝日志 ----
  * 同一个原因只写第一次全文，之后只累加计数，不再写日志
@@ -487,7 +440,7 @@ pan_wddm_offer_stats_log_total(void)
 
 /* ---- rk3588gpu-win：已让出的 BO 被提交引用 → 拒绝提交 ----
  * gallium 在提交之前对批次引用的每块 BO 调 pan_wddm_kmod_note_offered_ref
- * （pan_csf.c 的 csf_submit_collect_wait_ops），之后在同一线程提交。所以挂点用
+ * （pan_csf_wddm.c 的 csf_submit_collect_wait_ops），之后在同一线程提交。所以挂点用
  * 线程本地记录：这里记下被引用的已让出 BO，
  * 提交路径（pan_wddm_kmod_submit.c）看见就拒，SubmitCommand 不发——BO 的内容
  * 可能已被 VidMm 丢弃，放它进 GPU 会读到垃圾或触发页错误

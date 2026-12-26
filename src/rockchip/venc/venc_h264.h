@@ -11,10 +11,11 @@
  * 色度行距、色度起点、重建帧的 FBC 头与体、缩略帧的大小与码流缓冲的最小容量。
  * 接着是参数集：按同样的宽、高与 profile 算出 SPS 与 PPS 的字段、写成 Annex B
  * 的字节流，并给出基础段两个语法寄存器（0x3B4、0x3B8）的取值。然后是每一帧的
- * 控制段与基础段、调优段：按配置、布局与序列状态算出写表的条目。最后是每帧的
+ * 控制段与基础段、调优段：按配置、布局与序列状态算出写表的条目。再往后是每帧的
  * 入口与结果：入口把上面几层合成一张写满可写区段的表，IDR 帧另把参数集写进码流
- * 缓冲；结果按内核读回的状态寄存器判定成败并推进序列状态。声明都集中在本文件，
- * 实现在同目录的各 .c 文件里。
+ * 缓冲；结果按内核读回的状态寄存器判定成败并推进序列状态。最后是参考帧管理（中立
+ * 入参）：参考标记与 L0 修改的规范化、L0 一致核对与长期参考的会话状态。声明都集中
+ * 在本文件，实现在同目录的各 .c 文件里。
  *
  * 编码单元的输入是 NV12 的一块平面：亮度在前，色度按对齐高度接在后面；重建帧是
  * FBC 压缩帧，头与体各占一段，体紧接在头之后。
@@ -1050,5 +1051,173 @@ venc_h264_slice_poc2 (const VENC_H264_PS *Ps, const uint8_t *Src, uint32_t SrcLe
 /* 片头改写原因码的短名（INPUT、POC_TYPE、START_CODE 等）；未知码返回 "?"。 */
 const char *
 venc_h264_poc2_reason_name (uint32_t Code);
+
+/* ---- 参考帧管理（venc_h264_refs.c） ---- */
+
+/*
+ * 与 API 无关的参考帧管理：参考标记与 L0 修改的规范化、L0 参考与描述符表的一致
+ * 核对、一次编码器会话里长期参考的状态。入参是本节的中立结构，前端各自把 API 的
+ * 结构换过来（目前只有 D3D12 前端，换算在 src/panfrost/d3d12/d3d12_video_enc_map.c，
+ * 它再把本节的原因码换回自己的原因码）。出参的 Field 沿用 D3D12 结构字段名的式样
+ * （"pRefPicMarkingOperationsCommands"、"List0ReferenceFrame" 等），前端的日志、
+ * 元数据与单测按这些字段名核对。
+ */
+#define VENC_H264_REFS_OK            0u
+#define VENC_H264_REFS_REJ_INPUT     1u   /* 入参指针为空、计数非 0 而数组指针为空，或 MaxFrameNum 为 0 */
+#define VENC_H264_REFS_REJ_REF       2u   /* L0 参考与描述符表不一致，或 L0 的下标落在表外 */
+#define VENC_H264_REFS_REJ_MARKING   3u   /* 参考标记或列表修改语法非法，或超出硬件条数上限 */
+#define VENC_H264_REFS_REJ_SESSION   4u   /* 本会话还没有 IDR，或长期帧索引本会话没有建立 */
+
+/* 出参：Code 与返回值相同；Field 是字段名，Value 是该字段的取值或读到的计数。 */
+typedef struct VENC_H264_REFS_ERROR {
+   uint32_t     Code;
+   const char  *Field;
+   uint32_t     Value;
+} VENC_H264_REFS_ERROR;
+
+/* 一条参考标记命令、一条 L0 修改命令、一个主机 DPB 描述符（H.264 语法元素一一对应）。
+ * 成员的类型、次序与个数不要改：D3D12 前端把 DDI 的数组按指针直接当本结构读，布局由
+ * d3d12_video_enc.c 的 _Static_assert 锁住。 */
+typedef struct VENC_H264_MMCO_CMD {
+   uint8_t      MemoryManagementControlOperation;
+   uint32_t     DifferenceOfPicNumsMinus1;
+   uint32_t     LongTermPicNum;
+   uint32_t     LongTermFrameIdx;
+   uint32_t     MaxLongTermFrameIdxPlus1;
+} VENC_H264_MMCO_CMD;
+
+typedef struct VENC_H264_MOD_CMD {
+   uint8_t      ModificationOfPicNumsIdc;
+   uint32_t     AbsDiffPicNumMinus1;
+   uint32_t     LongTermPicNum;
+} VENC_H264_MOD_CMD;
+
+typedef struct VENC_H264_REF_DESC {
+   uint32_t     ReconstructedPictureResourceIndex;
+   int32_t      IsLongTermReference;
+   uint32_t     LongTermPictureIdx;
+   uint32_t     PictureOrderCountNumber;
+   uint32_t     FrameDecodingOrderNumber;
+   uint32_t     TemporalLayerIndex;
+} VENC_H264_REF_DESC;
+
+/*
+ * 规范化与一致核对读的那几项（一帧图像控制的子集）。成员名沿用原来的写法，两个
+ * 函数的函数体因此原样搬。List0ReferenceFrame 是 L0 的第一项，即参考帧在重建帧
+ * 描述符表（Descs）里的下标。
+ */
+typedef struct VENC_H264_REFS_IN {
+   uint32_t     UsedAsReference;            /* 本帧作参考：0 或 1 */
+   uint32_t     PictureOrderCountNumber;    /* 完整的 POC */
+   uint32_t     FrameDecodingOrderNumber;   /* 解码顺序的帧号 */
+   uint32_t     ReferenceFramesReconPictureDescriptorsCount; /* 描述符表的条目数 */
+   uint32_t     List0ReferenceFrame;        /* L0 的第一项：参考在描述符表里的下标 */
+   uint32_t     AdaptiveRefPicMarkingModeFlag; /* adaptive_ref_pic_marking_mode_flag：0 或 1 */
+   uint32_t     RefPicMarkingOperationsCommandsCount; /* Mmco 的条数（结束码 0 可有可无） */
+   uint32_t     List0RefPicModificationsCount; /* L0Mods 的条数（结束码 3 可有可无） */
+   uint32_t     List1RefPicModificationsCount; /* 只收 0 */
+   const VENC_H264_MMCO_CMD *Mmco;          /* 参考标记命令（可为 NULL） */
+   const VENC_H264_MOD_CMD  *L0Mods;        /* L0 修改命令（可为 NULL） */
+   const VENC_H264_REF_DESC *Descs;         /* 主机 DPB 的描述符表（可为 NULL：不核一致） */
+} VENC_H264_REFS_IN;
+
+/*
+ * 把 H.264 参考标记与列表修改按 VEPU580 的容量规范化为定长 VENC_H264_REFMARK
+ * （D3D12 前端只在 VideoEncodeH264Ltr 打开时调）：
+ * - IDR：adaptive=1 置 LongTermReferenceFlag=1，忽略操作列表、仅核对操作码在 0～6，
+ *   L0 修改必须为 0（规约 D3D12_Video_Encoding_H264_HEVC.md:2934-2940；Chromium
+ *   d3d12_video_encode_h264_delegate.cc:474-479, 534-540；mesa 前端占位 1 条）；
+ * - 非参考帧（UsedAsReference=0）：片头无 dec_ref_pic_marking()，忽略 MMCO 不写也不拒
+ *   （Chromium L1T2 T1 / L1T3 T2 仍带 adaptive=1 与 MMCO）；
+ * - P/I 参考帧：adaptive=1 时收至多 3 条真实 MMCO（1～6），结束码 0 可有可无；
+ * - P 帧 L0 修改：收至多 1 条真实修改（idc=0/1/2），结束码 3 可有可无；帧内帧必须为 0；
+ * - L1 修改一律必须为 0。
+ *
+ * FrameType 是 VENC_H264_FRAME_IDR、_P 或 _I，IsIntra 是 venc_frame_is_intra 的结果。
+ * Pic 或 Rm 为空按 INPUT 拒绝（字段 "pic"，取值 0）。返回 VENC_H264_REFS_OK 或原因码；
+ * 被拒时 Rm 的内容不能用。Err 可省（NULL）。
+ */
+uint32_t
+venc_h264_refmark_normalize (const VENC_H264_REFS_IN *Pic, uint32_t FrameType,
+                             uint32_t IsIntra, VENC_H264_REFMARK *Rm,
+                             VENC_H264_REFS_ERROR *Err);
+
+/*
+ * P 帧参考一致性核对（Descs 非空时），只对 P 帧调用：保证解码端构造出的
+ * RefPicList0[0] 与硬件读的 L0[0] 重建帧是同一张图。Rm 是
+ * venc_h264_refmark_normalize 的结果，CurrFrameNum 是本帧的 frame_num，MaxFrameNum
+ * 是 2^(log2_max_frame_num_minus4 + 4)。
+ * - idc=2：L0[0] 必须是长期参考且 LongTermPictureIdx == long_term_pic_num；
+ * - idc=0/1：L0[0] 必须是短期参考且 frame_num 等于按 8.2.4.3.1 算出的目标 PicNum；
+ * - 无修改：L0[0] 必须是 8.2.4.2.1 默认排序的第一项（短期按 PicNum 降序在前，长期
+ *   按 LongTermPicNum 升序在后；跳过上游 HMFT 放在表里的当前帧条目）。
+ *
+ * Pic 或 Rm 为空按 INPUT 拒绝（字段 "pic"）；Descs 为空时不核对，返回 OK；MaxFrameNum
+ * 为 0 按 INPUT 拒绝（字段 "MaxFrameNum"）；L0 的下标落在描述符表外按 REF 拒绝（字段
+ * "List0ReferenceFrame"，取值是下标）。不一致时按 REF 拒绝；idc=0/1 的差值不小于
+ * MaxFrameNum 时按 MARKING 拒绝。Err 可省（NULL）。
+ */
+uint32_t
+venc_h264_ref_consistency_check (const VENC_H264_REFS_IN *Pic,
+                                 const VENC_H264_REFMARK *Rm,
+                                 uint32_t CurrFrameNum, uint32_t MaxFrameNum,
+                                 VENC_H264_REFS_ERROR *Err);
+
+/* 长期参考状态机读的那几项（一帧换算结果的子集）。 */
+typedef struct VENC_H264_REF_PIC {
+   uint32_t          FrameType;             /* VENC_H264_FRAME_IDR、_P 或 _I */
+   uint32_t          NonRef;                /* 1 = 本帧不作参考 */
+   uint32_t          FrameNum;              /* frame_num（按 MaxFrameNum 取模之后） */
+   uint32_t          Poc;                   /* 完整的 POC */
+   VENC_H264_REFMARK RefMark;               /* 规范化后的 L0 修改与参考标记 */
+} VENC_H264_REF_PIC;
+
+/*
+ * 一次编码器会话里 H.264 长期参考的状态（8.2.5.4 的 MaxLongTermFrameIdx 与"哪些
+ * 长期帧索引上有图"）。会话指一次建编码器到拆编码器：应用换分辨率重建编码器时是
+ * 一次新会话，状态从全 0 起。
+ *
+ * 为什么要在驱动里记一份：长期参考的索引只由片头的 MMCO 建立，解码端按收到的片头
+ * 推进同一份状态。应用（Chromium 的 D3D12VEA 委托）每帧按自己那份状态发 MMCO 4 与
+ * MMCO 6；重建之后若第一帧不是 IDR、或 MMCO 引用了本会话还没建立的长期帧索引，解
+ * 码端在 8.2.5.4 上找不到那张图，只能丢掉这一帧（实测 L1T2 换分辨率的爬坡期约 25%
+ * 的帧就是这样丢的：编码侧 `fail=0 reject=0`，接收端 `framesdropped` 却一直涨）。
+ * 记下状态就能在录制阶段拒掉这类请求，而不是把解码端必然丢掉的片写出去。
+ *
+ * 状态由调用方保存（D3D12 前端是 `d3d12_video_enc` 的 h264_ltr，按录制次序），初值
+ * 全 0。Prev* 与 LastFrameNum/LastPoc 用来认出"同一帧被重录"（命令列表 Reset 之后
+ * 重录）：重录时核对与推进都回到重录之前的那份状态上算，同一帧记两遍不会把状态推
+ * 两格。
+ */
+typedef struct VENC_H264_LTR {
+   uint32_t MaxLongTermFrameIdxPlus1;      /* MaxLongTermFrameIdx + 1：0 = 没有长期帧索引 */
+   uint32_t Established;                   /* bit i = 长期帧索引 i 上有图（低 16 位） */
+   uint32_t Frames;                        /* 本会话已记过的帧数：0 = 还没有 IDR */
+   uint32_t PrevMaxLongTermFrameIdxPlus1;  /* 上一帧记过之前的状态（重录时用） */
+   uint32_t PrevEstablished;
+   uint32_t PrevFrames;
+   uint32_t LastFrameNum;                  /* 上一次记过的帧：frame_num 与 POC */
+   uint32_t LastPoc;
+   uint32_t HasLast;                       /* 1 = LastFrameNum/LastPoc 有效 */
+} VENC_H264_LTR;
+
+/* 会话的开始：全 0（没有长期帧索引，还没有 IDR）。 */
+void
+venc_h264_ltr_reset (VENC_H264_LTR *Ltr);
+
+/* 把一帧与这份状态核对，不改状态。通过返回 VENC_H264_REFS_OK；Ltr 或 Frame 为空按
+ * INPUT 拒绝（字段 "ltr"）；不一致时按 SESSION 拒绝，字段写 "FrameType"（本会话还
+ * 没有 IDR，却来了 P 帧）、"long_term_pic_num"（L0 修改或 MMCO 2 指向本会话没建立的
+ * 长期帧索引）或 "long_term_frame_idx"（MMCO 3/6 的索引超出 MaxLongTermFrameIdx）。
+ * Err 可省（NULL）。 */
+uint32_t
+venc_h264_ltr_check (const VENC_H264_LTR *Ltr, const VENC_H264_REF_PIC *Frame,
+                     VENC_H264_REFS_ERROR *Err);
+
+/* 一帧通过核对之后推进状态：IDR 按片头的 long_term_reference_flag 重设，非 IDR 的
+ * 参考帧按 MMCO 2/3/4/5/6 改索引与 MaxLongTermFrameIdx（缩放窗口不动长期帧）。
+ * 同一帧重录时先回到 Prev 再重算，结果与第一次相同。Ltr 或 Frame 为空时不做事。 */
+void
+venc_h264_ltr_next (VENC_H264_LTR *Ltr, const VENC_H264_REF_PIC *Frame);
 
 #endif /* VENC_H264_H */

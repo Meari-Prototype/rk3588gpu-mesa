@@ -55,6 +55,7 @@
 #include "util/u_call_once.h"
 
 #include "pan_wddm_xport.h"
+#include "pan_wddm_kmod.h"   /* enum pan_wddm_kmod_xport_kind：表的 kind 项 */
 
 /* 传输不可用时的返回码：STATUS_INVALID_PARAMETER，与调用方处理失败参数的
  * 既有取值一致（0xC000000D，开发板 Escape 与结构校验失败都用它）。
@@ -617,6 +618,8 @@ const struct pan_wddm_xport pan_wddm_xport_dxcore = {
    /* libdxcore.so 导出 D3DKMTUpdateGpuVirtualAddress（电脑 WSL 实测，
     * nm -D --defined-only），透传同 KMT 传输 */
    .update_gpu_virtual_address = dxcore_update_gpu_virtual_address,
+   /* caps 为 0、两个槽不填：来宾里没有 D3D 运行时这一层 */
+   .kind = PAN_WDDM_KMOD_XPORT_DXCORE,
 };
 
 #endif /* PAN_WDDM && !_WIN32 */

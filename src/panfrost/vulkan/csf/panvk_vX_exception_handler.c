@@ -9,6 +9,10 @@
 #include "panvk_device.h"
 #include "panvk_tiler_oom_diag.h"
 
+#ifdef PAN_WDDM
+#include "lib/kmod/pan_wddm_kmod.h" /* 交接次序的上板对照开关 oom_order_* */
+#endif
+
 static enum cs_reg_perm
 tiler_oom_reg_perm_cb(struct cs_builder *b, unsigned reg)
 {
@@ -100,8 +104,9 @@ panvk_per_arch(cs_copy_ir_fbd)(
        * genxml（v10.xml 的 Tiler Context）只有字段定义，上游也没有说明这一硬件
        * 行为。依据：本树与上游的 get_tiler_desc 建描述符时都把多边形列表写 0
        * （"Reset the polygon list"），之后由命令流交给 RUN_IDVS，驱动不再写它；
-       * 本树与上游的处理程序在 FINISH_FRAGMENT 之后都把多边形列表与两个完成块
-       * 指针清零，再让分块接着进行。
+       * 本树与上游的处理程序交还块时都把多边形列表与两个完成块指针清零（上游在
+       * FINISH_FRAGMENT 之后，本树在之前，见 cs_emit_tiler_oom_handler 的交接
+       * 循环），再让分块接着进行。
        *
        * 按这一推断，多层通道每次绘制按描述符依次分块，处理程序处理完又把全部
        * 描述符清零，处理程序与通道末尾的片元作业都会遇到多边形列表为 0 的描述符：
@@ -126,15 +131,17 @@ panvk_per_arch(cs_copy_ir_fbd)(
    }
 }
 
-/* 诊断记录的第一段（panvk_tiler_oom_diag.h）。还有可记录的轮数时，把轮次、描述符
- * 个数、第一个描述符的地址与每个描述符的完成块首尾指针、多边形列表写进本轮的
- * 记录，并把本轮第二段的地址写进上下文；轮数用完时第二段指向丢弃区。只读平铺器
- * 描述符，不改它们，也不改 tiler_ptr。 */
+/* 诊断记录的第一段（panvk_tiler_oom_diag.h，64 轮的环）。到回绕还剩的格数为 0 时
+ * 写指针回到环的基址、格数重置；把轮次、描述符个数、第一个描述符的地址、轮序号与
+ * 每个描述符的完成块首尾指针、多边形列表写进本轮的记录，记入口时间戳，并把本轮
+ * 第二段的地址写进上下文。v10 的命令流没有与运算，环下标用倒数加比较分支。只读
+ * 平铺器描述符，不改它们，也不改 tiler_ptr。 */
 static void
 emit_tiler_oom_diag_entry(struct cs_builder *b, struct cs_index subqueue_ctx,
                           struct cs_index tiler_ptr)
 {
-   struct cs_index rounds = cs_scratch_reg32(b, 0);
+   struct cs_index slots_left = cs_scratch_reg32(b, 0);
+   struct cs_index seq = cs_scratch_reg32(b, 1);
    struct cs_index slot = cs_scratch_reg64(b, 2);
    /* 记录头的四个字：轮次、描述符个数、第一个描述符的地址。 */
    struct cs_index hdr = cs_scratch_reg_tuple(b, 4, 4);
@@ -154,47 +161,54 @@ emit_tiler_oom_diag_entry(struct cs_builder *b, struct cs_index subqueue_ctx,
    STATIC_ASSERT(sizeof(struct panvk_tiler_oom_diag_entry) == 6 * 4);
    STATIC_ASSERT(offsetof(struct panvk_tiler_oom_diag_entry, polygon_list) ==
                  4 * 4);
+   STATIC_ASSERT(PANVK_TILER_OOM_DIAG_REL(t_entry) >= INT16_MIN);
 
-   cs_load32_to(b, rounds, subqueue_ctx,
-                TILER_OOM_CTX_FIELD_OFFSET(diag_rounds_left));
-   cs_load64_to(b, release, subqueue_ctx,
-                TILER_OOM_CTX_FIELD_OFFSET(diag_trash));
+   cs_load32_to(b, slots_left, subqueue_ctx,
+                TILER_OOM_CTX_FIELD_OFFSET(diag_slots_left));
+   cs_load64_to(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
 
-   cs_if(b, MALI_CS_CONDITION_GREATER, rounds) {
-      cs_add32(b, rounds, rounds, -1);
-      cs_store32(b, rounds, subqueue_ctx,
-                 TILER_OOM_CTX_FIELD_OFFSET(diag_rounds_left));
+   /* 写满一圈（或建队列后的第一轮）：回到第 0 格。 */
+   cs_if(b, MALI_CS_CONDITION_EQUAL, slots_left) {
+      cs_load64_to(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_base));
+      cs_move32_to(b, slots_left, PANVK_TILER_OOM_DIAG_ROUNDS);
+   }
+   cs_add32(b, slots_left, slots_left, -1);
+   cs_store32(b, slots_left, subqueue_ctx,
+              TILER_OOM_CTX_FIELD_OFFSET(diag_slots_left));
 
-      cs_load64_to(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
-      cs_load32_to(b, hdr_counter, subqueue_ctx,
-                   TILER_OOM_CTX_FIELD_OFFSET(counter));
-      cs_load32_to(b, remaining_tds, subqueue_ctx,
-                   TILER_OOM_CTX_FIELD_OFFSET(td_count));
-      cs_add64(b, td, tiler_ptr, 0);
-      cs_store(b, hdr, slot, BITFIELD_MASK(4), 0);
-      /* 记录头里的描述符个数与地址接着当循环变量改，先等记录头写完。 */
+   cs_load32_to(b, seq, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_seq));
+   cs_load32_to(b, hdr_counter, subqueue_ctx,
+                TILER_OOM_CTX_FIELD_OFFSET(counter));
+   cs_load32_to(b, remaining_tds, subqueue_ctx,
+                TILER_OOM_CTX_FIELD_OFFSET(td_count));
+   cs_add64(b, td, tiler_ptr, 0);
+   cs_store(b, hdr, slot, BITFIELD_MASK(4), 0);
+   cs_store32(b, seq, slot, offsetof(struct panvk_tiler_oom_diag_round, seq));
+   cs_store_state(b, slot, offsetof(struct panvk_tiler_oom_diag_round, t_entry),
+                  MALI_CS_STATE_TIMESTAMP, cs_now());
+   /* 记录头里的描述符个数与地址、轮序号接着当循环变量改，先等记录头写完。 */
+   cs_flush_stores(b);
+   cs_add32(b, seq, seq, 1);
+   cs_store32(b, seq, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_seq));
+
+   cs_add64(b, rec, slot, offsetof(struct panvk_tiler_oom_diag_round, entry));
+   cs_add64(b, release, slot,
+            offsetof(struct panvk_tiler_oom_diag_round, release));
+
+   cs_while(b, MALI_CS_CONDITION_GREATER, remaining_tds) {
+      cs_load_to(b, completed, td, BITFIELD_MASK(4), 10 * 4);
+      cs_load64_to(b, polygon_list, td, 0);
+      cs_store(b, entry, rec, BITFIELD_MASK(6), 0);
+      /* 下一次循环重新装载这六个寄存器，先等这次写完。 */
       cs_flush_stores(b);
 
-      cs_add64(b, rec, slot, offsetof(struct panvk_tiler_oom_diag_round, entry));
-      cs_add64(b, release, slot,
-               offsetof(struct panvk_tiler_oom_diag_round, release));
-
-      cs_while(b, MALI_CS_CONDITION_GREATER, remaining_tds) {
-         cs_load_to(b, completed, td, BITFIELD_MASK(4), 10 * 4);
-         cs_load64_to(b, polygon_list, td, 0);
-         cs_store(b, entry, rec, BITFIELD_MASK(6), 0);
-         /* 下一次循环重新装载这六个寄存器，先等这次写完。 */
-         cs_flush_stores(b);
-
-         cs_add64(b, td, td, pan_size(TILER_CONTEXT));
-         cs_add64(b, rec, rec, sizeof(struct panvk_tiler_oom_diag_entry));
-         cs_add32(b, remaining_tds, remaining_tds, -1);
-      }
-
-      cs_add64(b, slot, slot, sizeof(struct panvk_tiler_oom_diag_round));
-      cs_store64(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
+      cs_add64(b, td, td, pan_size(TILER_CONTEXT));
+      cs_add64(b, rec, rec, sizeof(struct panvk_tiler_oom_diag_entry));
+      cs_add32(b, remaining_tds, remaining_tds, -1);
    }
 
+   cs_add64(b, slot, slot, sizeof(struct panvk_tiler_oom_diag_round));
+   cs_store64(b, slot, subqueue_ctx, TILER_OOM_CTX_FIELD_OFFSET(diag_next));
    cs_store64(b, release, subqueue_ctx,
               TILER_OOM_CTX_FIELD_OFFSET(diag_release));
    cs_flush_stores(b);
@@ -204,8 +218,8 @@ size_t
 panvk_per_arch(cs_emit_tiler_oom_handler)(
    const struct drm_panthor_csif_info *csif_info, uint16_t all_iters_mask,
    struct cs_buffer handler_mem, bool has_zs_ext, uint32_t rt_count,
-   bool tracing_enabled, bool diag_enabled, bool *valid,
-   uint32_t *dump_region_size)
+   bool tracing_enabled, bool diag_enabled, enum panvk_tiler_oom_order order,
+   bool *valid, uint32_t *dump_region_size)
 {
    assert(rt_count >= 1 && rt_count <= MAX_RTS);
 
@@ -304,6 +318,14 @@ panvk_per_arch(cs_emit_tiler_oom_handler)(
 
       cs_wait_slot(&b, SB_ID(LS));
 
+      /* 诊断：本轮第二段的地址，四个时间戳按它的负偏移写。16、17 号暂存寄存器
+       * 在入口一段之后不再有别的用途。 */
+      struct cs_index diag_round = cs_scratch_reg64(&b, 16);
+      if (diag_enabled) {
+         cs_load64_to(&b, diag_round, subqueue_ctx,
+                      TILER_OOM_CTX_FIELD_OFFSET(diag_release));
+      }
+
       cs_while(&b, MALI_CS_CONDITION_GREATER, layer_count) {
          cs_add32(&b, layer_count, layer_count, -1);
 
@@ -314,12 +336,23 @@ panvk_per_arch(cs_emit_tiler_oom_handler)(
          cs_trace_run_fragment(&b, &tracing_ctx, run_fragment_regs, false,
                                MALI_TILE_RENDER_ORDER_Z_ORDER);
 
+         /* 诊断：片元作业发出之后、不等它（多层通道留最后一层的值）。 */
+         if (diag_enabled)
+            cs_store_state(&b, diag_round,
+                           PANVK_TILER_OOM_DIAG_REL(t_ir_issue),
+                           MALI_CS_STATE_TIMESTAMP, cs_now());
+
          /* 两个数组各前进一层。 */
          cs_add64(&b, current_fbd_ptr_reg, current_fbd_ptr_reg, fbd_size);
          cs_add64(&b, ir_fbd_ptr_reg, ir_fbd_ptr_reg, fbd_size);
 
          /* Serialize run fragments since we reuse FBD for the runs */
          cs_wait_slots(&b, all_iters_mask);
+
+         /* 诊断：本层的片元作业做完。 */
+         if (diag_enabled)
+            cs_store_state(&b, diag_round, PANVK_TILER_OOM_DIAG_REL(t_ir_done),
+                           MALI_CS_STATE_TIMESTAMP, cs_now());
       }
 
       cs_load32_to(&b, td_count, subqueue_ctx,
@@ -332,6 +365,33 @@ panvk_per_arch(cs_emit_tiler_oom_handler)(
          cs_load64_to(&b, diag_release, subqueue_ctx,
                       TILER_OOM_CTX_FIELD_OFFSET(diag_release));
       }
+
+      /* 交接：每个平铺器描述符交还完成的块（FINISH_FRAGMENT），并把多边形列表
+       * （字 0、1）与完成块首尾指针（字 10～13）写 0，分块器下一次在这个描述符上
+       * 分块时从堆里重新取块。三种次序（ISS-VK-CMD-GFX-T560，开发板对照用
+       * PAN_WDDM_COHERENCY_DIAG 的 oom_order_old、oom_order_a 选）：
+       *
+       * - old：修复之前的次序，与上游 eaf68f744b 之前相同。先 FINISH_FRAGMENT
+       *   再写 0，循环之后失效其它缓存，写 0 与失效之间不等存储。开发板上偶有一次
+       *   处理的写 0 没有生效（出错次数与增量渲染次数成正比，每个通道的第一次
+       *   增量渲染从不出错）：描述符的多边形列表与完成块尾仍指向上一次处理之前的
+       *   旧头块，旧头块已被交还、又被新的一段取回写满，块链里出现 next 指向自己
+       *   的一块，片元作业沿旧多边形列表把数据字当指针读（plr 读页错误），分块器
+       *   沿坏链写（polygon-list-writer 写页错误）。写 0 没生效有三个候选：
+       *   (i) 失效先于写 0 落地；(ii) 固件在 FINISH_FRAGMENT 时就让分块器恢复，
+       *   抢在写 0 之前；(iii) 分块器自己缓存的描述符回写，盖掉写 0。
+       * - a：old 之上只在循环之后那次失效之前等存储写完，防 (i)。同上游 panvk
+       *   eaf68f744b（ext-src/mesa-main 的 panvk_vX_exception_handler.c:347）。
+       * - b（缺省）：每个描述符先写 0、等存储写完、失效其它缓存并等它做完，最后
+       *   才 FINISH_FRAGMENT；循环之后的失效之前同样等存储。写 0 在交还块、分块器
+       *   可能恢复之前已经落地并越过缓存，同时防 (i) 与 (ii)。(iii) a、b 都防
+       *   不住：开发板上 b 仍出错、块链仍有自环时指向它。
+       *
+       * 写 0 之前先等装载落地（old 与 a 由 FINISH_FRAGMENT 读这几个寄存器时自动
+       * 等，b 在写 0 之前显式等），所以三种次序交还的块相同。失效沿用 flush_id
+       * （与 zero 共用的 0 号暂存寄存器，值为 0），不另占寄存器，tiler_oom_ctx
+       * 的布局不变。 */
+      const bool zero_before_finish = order == PANVK_TILER_OOM_ORDER_B;
 
       cs_while(&b, MALI_CS_CONDITION_GREATER, td_count) {
          /* Load completed chunks */
@@ -346,17 +406,47 @@ panvk_per_arch(cs_emit_tiler_oom_handler)(
                      sizeof(struct panvk_tiler_oom_diag_release));
          }
 
-         cs_finish_fragment(&b, false, completed_top, completed_bottom,
-                            cs_now());
+         if (zero_before_finish) {
+            /* b：先等上面装载完成块首尾指针落地，再写 0，等写完，失效其它缓存并
+             * 等它做完，最后交还块。写 0 的源（zero）与地址（tiler_ptr）都不是
+             * 刚装载的寄存器，构造器不会自己补这条等待（cs_flush_load_to 只看
+             * 寄存器）；不等时装载与写 0 对同一地址的先后全看 LS 单元是否保序，
+             * genxml 与上游都没有说明，读到 0 时 FINISH_FRAGMENT 交还 0/0、块不
+             * 回收。带诊断时上面的 cs_store 与 cs_flush_stores 已等过，这里不再
+             * 多发指令。 */
+            cs_flush_loads(&b);
+            cs_store64(&b, zero, tiler_ptr, 0);
+            cs_store64(&b, zero, tiler_ptr, 10 * 4);
+            cs_store64(&b, zero, tiler_ptr, 12 * 4);
+            cs_wait_slot(&b, SB_ID(LS));
+            cs_flush_caches(&b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
+                            MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
+                            cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
+            cs_wait_slot(&b, SB_ID(IMM_FLUSH));
+            cs_finish_fragment(&b, false, completed_top, completed_bottom,
+                               cs_now());
+         } else {
+            cs_finish_fragment(&b, false, completed_top, completed_bottom,
+                               cs_now());
 
-         /* Zero out polygon list, completed_top and completed_bottom */
-         cs_store64(&b, zero, tiler_ptr, 0);
-         cs_store64(&b, zero, tiler_ptr, 10 * 4);
-         cs_store64(&b, zero, tiler_ptr, 12 * 4);
+            /* Zero out polygon list, completed_top and completed_bottom */
+            cs_store64(&b, zero, tiler_ptr, 0);
+            cs_store64(&b, zero, tiler_ptr, 10 * 4);
+            cs_store64(&b, zero, tiler_ptr, 12 * 4);
+         }
 
          cs_add64(&b, tiler_ptr, tiler_ptr, pan_size(TILER_CONTEXT));
          cs_add32(&b, td_count, td_count, -1);
       }
+
+      /* 诊断：最后一次 FINISH_FRAGMENT 之后（块已交还）。 */
+      if (diag_enabled)
+         cs_store_state(&b, diag_round, PANVK_TILER_OOM_DIAG_REL(t_release),
+                        MALI_CS_STATE_TIMESTAMP, cs_now());
+
+      /* a 与 b：失效之前等写 0 落地（上游 eaf68f744b）。old 不等。 */
+      if (order != PANVK_TILER_OOM_ORDER_OLD)
+         cs_wait_slot(&b, SB_ID(LS));
 
       /* We need to flush the texture caches so future preloads see the new
        * content. */
@@ -383,22 +473,45 @@ panvk_per_arch(cs_emit_tiler_oom_handler)(
    return MAX2(handler.length, emitted_instrs) * sizeof(uint64_t);
 }
 
+/* 交接次序：缺省 b；开发板对照时由 PAN_WDDM_COHERENCY_DIAG 的 oom_order_old、
+ * oom_order_a 选（两项都写按 old，kmod 进程里读一次，建设备之前设好）。 */
+static enum panvk_tiler_oom_order
+tiler_oom_order(struct panvk_device *dev)
+{
+#ifdef PAN_WDDM
+   STATIC_ASSERT(PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_B ==
+                 PANVK_TILER_OOM_ORDER_B);
+   STATIC_ASSERT(PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_A ==
+                 PANVK_TILER_OOM_ORDER_A);
+   STATIC_ASSERT(PAN_WDDM_COHERENCY_DIAG_OOM_ORDER_IS_OLD ==
+                 PANVK_TILER_OOM_ORDER_OLD);
+
+   return (enum panvk_tiler_oom_order)pan_wddm_coherency_diag_oom_order(
+      pan_wddm_kmod_coherency_diag(dev->kmod.dev));
+#else
+   (void)dev;
+   return PANVK_TILER_OOM_ORDER_B;
+#endif
+}
+
 static size_t
 generate_tiler_oom_handler(struct panvk_device *dev,
                            struct cs_buffer handler_mem, bool has_zs_ext,
                            uint32_t rt_count, bool tracing_enabled,
-                           bool *valid, uint32_t *dump_region_size)
+                           enum panvk_tiler_oom_order order, bool *valid,
+                           uint32_t *dump_region_size)
 {
    return panvk_per_arch(cs_emit_tiler_oom_handler)(
       panthor_kmod_get_csif_props(dev->kmod.dev), dev->csf.sb.all_iters_mask,
       handler_mem, has_zs_ext, rt_count, tracing_enabled,
-      PANVK_DEBUG(TILER_OOM_DIAG), valid, dump_region_size);
+      PANVK_DEBUG(TILER_OOM_DIAG), order, valid, dump_region_size);
 }
 
 VkResult
 panvk_per_arch(init_tiler_oom)(struct panvk_device *device)
 {
    const bool tracing_enabled = PANVK_DEBUG(TRACE);
+   const enum panvk_tiler_oom_order order = tiler_oom_order(device);
    VkResult result = panvk_priv_bo_create(
       device, PANVK_TILER_OOM_HANDLER_MAX_SIZE * 2 * MAX_RTS,
       panvk_device_adjust_internal_bo_flags(device, PAN_KMOD_BO_FLAG_WB_MMAP),
@@ -425,16 +538,17 @@ panvk_per_arch(init_tiler_oom)(struct panvk_device *device)
          bool valid;
          size_t handler_length =
             generate_tiler_oom_handler(device, handler_mem, zs_ext, rt_count,
-                                       tracing_enabled, &valid,
+                                       tracing_enabled, order, &valid,
                                        &dump_region_size);
 
          /* 程序超出一格时不能登记：片元子队列会执行到下一个变体或缓冲之外。 */
          if (!valid || handler_length > PANVK_TILER_OOM_HANDLER_MAX_SIZE) {
             return panvk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
                                 "tiler OOM handler (zs_ext %u, rt_count %u, "
-                                "tracing %u) takes %zu bytes, does not fit in "
-                                "%u bytes",
+                                "tracing %u, order %s) takes %zu bytes, does "
+                                "not fit in %u bytes",
                                 zs_ext, rt_count, tracing_enabled,
+                                panvk_tiler_oom_order_name(order),
                                 handler_length,
                                 PANVK_TILER_OOM_HANDLER_MAX_SIZE);
          }

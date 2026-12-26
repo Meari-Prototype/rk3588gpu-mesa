@@ -22,11 +22,14 @@
  *
  * 反汇编只在建管线状态之前把 RK_D3D12_SHADER_ASM 设成 "1" 时才留；开关在
  * OpenAdapter12 成功之后读一次，存进本进程的一份快照（同一个进程的适配器来自同一
- * 台机器，与 d3d12_adapter_afbc_qai 记同一份的口径相同）。PanVK 一侧建管线时读
- * 这份快照决定要不要带 VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA。
+ * 台机器，与 d3d12_adapter_afbc_qai 记同一份的口径相同）。桥
+ * （d3d12_shader_panvk.c 的两个编译项）读这份快照，经 PanVK 编译入口的
+ * capture_ir 参数交下去，由 PanVK 决定要不要带
+ * VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA。
  *
- * 本头不引 Vulkan 头与 kmod 的内部头；PanVK 一侧的 panvk_d3d12_shader.c 包含它，
- * 取下面三个结构并调用它的两个开关查询。
+ * 本头不引 Vulkan 头与 kmod 的内部头；PanVK 一侧（src/panfrost/vulkan/）不包含它：
+ * 下面三个结构在 panvk_d3d12.h 另有同形的 struct panvk_d3d12_comment_*，由桥
+ * d3d12_device_panvk.c 的 d3d12_panvk_pipeline_describe 逐字段换算。
  *
  * 文档：D12-INTG-TOOL
  */
@@ -42,6 +45,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* 一条管线状态的段表最多几段：顶点、外壳、域、几何、片段（计算与图形两路共用
+ * 一个缓冲）。前端的段表与桥换算 PanVK 一侧段表的栈上数组都按它定长；桥收到的
+ * 段数超过它时拒绝。 */
+#define D3D12_SHADER_COMMENT_STAGES 5u
 
 /* 一条管线状态里的一段：段名（vertex、hull、domain、geometry、fragment 或
  * compute）、这一段的散列与 PanVK 着色器对象（不透明指针，后端只存与用）。段表
@@ -87,12 +95,13 @@ d3d12_shader_comment_retrieve(
 bool
 d3d12_shader_comment_read_asm_switch(void);
 
-/* 改本进程的反汇编快照。只在 OpenAdapter12 成功之后调用一次；PanVK 一侧的编译
- * 入口只读。 */
+/* 改本进程的反汇编快照。只在 OpenAdapter12 成功之后调用一次（单测另在用例里
+ * 置位与清位）；桥的两个编译项只读。 */
 void
 d3d12_shader_comment_set_asm_capture(bool enabled);
 
-/* 快照的现值。PanVK 一侧建管线状态时读它，决定要不要带捕获标志。 */
+/* 快照的现值。桥（d3d12_shader_panvk.c）在两个编译项里读它，作为 PanVK 编译入口
+ * 的 capture_ir 参数交下去，决定要不要带捕获标志；PanVK 一侧不调本函数。 */
 bool
 d3d12_shader_comment_asm_capture_enabled(void);
 

@@ -32,8 +32,11 @@
  *
  * 3D、计算与复制队列建成后挂上设备的队列链表，拆队列时先摘下：拆堆没有队列
  * 参数，堆仍被保留资源的块映射时要借一条队列改页表（d3d12_queue_borrow_any）。
- * 借用持链表锁（共享）再取提交锁，完整的锁次序是 设备的队列链表锁 → 本队列的
- * 提交锁 → 设备的保留资源链表锁 → 堆的块映射锁。
+ * 借用只在链表锁内给这条队列的借用计数加一、随即放锁，然后在不持链表锁时取
+ * 提交锁（借用期间只持提交锁）；拆队列摘链后等借用计数归零才拆后端队列。锁次序
+ * 是 本队列的提交锁 → 设备的保留资源链表锁 → 堆的块映射锁；提交锁内也可取
+ * queue_list_lock 共享读提交点槽/队列链表，独占侧（摘链、标槽、借用计数）都是
+ * 叶子，没有反序。
  *
  * 日志：每个拒绝写出对象、字段与取值，按"只写一次再计数"登记；建成行与销毁行
  * 供开发板上核对（模块文档 reference.md 的"日志行"）。
@@ -49,10 +52,14 @@
 
 #include "../lib/kmod/pan_wddm_markers.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
+#include "d3d12_cmd_pool.h"
 #include "d3d12_device.h"
 #include "d3d12_log.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_query_heap.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_queue_rules.h"
 #include "d3d12_removed_rules.h"
 #include "d3d12_reserved.h"
@@ -83,6 +90,11 @@ struct d3d12_queue {
    SRWLOCK submit_lock;
    uint64_t submissions;
    uint64_t last_point;
+   /* rk3588gpu-win（UMC-KMOD.T564）：last_point 的无锁原子副本，提交线程在写
+    * last_point 的同一处发布（InterlockedExchange64）；提交点提供者
+    * d3d12_retire_points 只读它，不再取 submit_lock（提交线程已独占该锁，SRW
+    * 不可重入会自死锁）。 */
+   volatile LONG64 last_point_atomic;
    /* 视频队列的段号计数器（建有上下文组的解码、编码与视频处理队列使用，其余队列恒
     * 为 0）：每开一段加一，由执行器在提交锁内取下一个值（d3d12_video_exec.c），三
     * 条组栅栏的值都取它。跨批递增，拆队列时随对象消失。 */
@@ -101,6 +113,13 @@ struct d3d12_queue {
    struct d3d12_queue *list_next;
    struct d3d12_queue *list_prev;
    bool listed;
+   /* 设备提交点稳定槽（键 = 槽地址，见 d3d12_device.h 的 struct
+    * d3d12_retire_slot）：建队列时占槽，拆队列时先标 GONE 再交给后端拆队列；
+    * 视频上下文组队列不挂链表但同样占槽（命令池点表要稳定键）。 */
+   struct d3d12_retire_slot *retire_slot;
+   /* 借这条队列改页表的借用者个数（d3d12_queue_borrow_any 增、return 减）：
+    * 拆队列先摘链再等它归零，借用期间不长期持 queue_list_lock。 */
+   volatile LONG borrow_count;
    /* 驱动自录命令（写保留资源的驻留表、清零页）用的命令池与命令缓冲：池在第一次
     * 用时建，每张命令缓冲记它最后一次交出的点；GPU 执行完的那张下次复用。几项都
     * 在提交锁内读写，拆队列时在后端拆队列（等空闲）之后拆池。internal_open 是正在
@@ -128,7 +147,7 @@ struct d3d12_queue_internal_cmdbuf {
 };
 
 /* 挂上与摘下设备的队列链表（拆堆时借队列改页表用，见 d3d12_queue_borrow_any）。
- * 两个函数自己取 dev->queue_list_lock 独占，调用方不持本队列的提交锁。 */
+ * 链表锁（独占）只保护链表与提交点稳定槽，是叶子锁；调用方不持本队列的提交锁。 */
 static void
 queue_list_link(struct d3d12_queue *queue)
 {
@@ -162,6 +181,113 @@ queue_list_unlink(struct d3d12_queue *queue)
       queue->listed = false;
    }
    ReleaseSRWLockExclusive(&dev->queue_list_lock);
+}
+
+/* 拆队列在摘链之后、拆后端队列之前等这条队列的借用者全部归还：借用者可能
+ * 持着本队列的提交锁在跑后端提交，不能拆。等待用设备级条件变量，等待期间
+ * 不持链表锁。 */
+static void
+queue_wait_borrowers(struct d3d12_queue *queue)
+{
+   struct d3d12_device *dev = queue->dev;
+
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   while (queue->borrow_count > 0)
+      SleepConditionVariableSRW(&dev->queue_list_cv, &dev->queue_list_lock,
+                                INFINITE, 0);
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
+}
+
+/* 取一个提交点稳定槽并填上本条队列的后端队列与完成时间线句柄。调用方在建好
+ * 后端队列之后调；没有空闲槽（同时活着的队列超过 64 条，超出前提）时返回 NULL，
+ * 这条队列的提交点就不进快照（按 B6 的截断口径处理）。 */
+static struct d3d12_retire_slot *
+retire_slot_acquire(struct d3d12_device *dev, void *backend_queue,
+                    void *completion)
+{
+   struct d3d12_retire_slot *slot = NULL, *gone = NULL;
+   unsigned i;
+
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   for (i = 0; i < D3D12_RETIRE_SLOT_COUNT; i++) {
+      struct d3d12_retire_slot *cand = &dev->retire_slots[i];
+
+      if (cand->state == D3D12_RETIRE_SLOT_FREE) {
+         slot = cand;
+         break;
+      }
+      if (cand->state == D3D12_RETIRE_SLOT_GONE && gone == NULL)
+         gone = cand;
+   }
+   if (slot == NULL)
+      slot = gone;
+   if (slot != NULL) {
+      slot->state = D3D12_RETIRE_SLOT_ACTIVE;
+      slot->backend_queue = backend_queue;
+      slot->completion = completion;
+   }
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
+   return slot;
+}
+
+/* 把本条队列的槽标成 GONE 并清掉句柄：此后判该槽的点直接按已完成，不再碰
+ * 后端队列与完成时间线（随后后端拆队列会释放它们）。须在后端 queue_destroy /
+ * group_destroy 之前调用；在它之前先做完 forget_queue 的等点与清点表。 */
+static void
+retire_slot_retire(struct d3d12_device *dev, struct d3d12_retire_slot *slot)
+{
+   if (slot == NULL)
+      return;
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   slot->state = D3D12_RETIRE_SLOT_GONE;
+   slot->backend_queue = NULL;
+   slot->completion = NULL;
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
+}
+
+/* 取后端队列的完成时间线句柄（真 PanVK 后端才有；单测假后端的哨兵队列不解
+ * 引用）。建队列时取一次存进稳定槽，判点不再经后端队列对象取。 */
+static void *
+queue_completion_handle(struct d3d12_device *dev, void *backend_queue)
+{
+   extern void *panvk_d3d12_internal_queue_completion(void *queue);
+
+   if (dev == NULL || backend_queue == NULL ||
+       !d3d12_device_backend_is_panvk(dev))
+      return NULL;
+   return panvk_d3d12_internal_queue_completion(backend_queue);
+}
+
+/* 拆队列在把稳定槽标 GONE、交给后端拆之前，先用槽直读等到这条队列最后提交点
+ * 完成（正常很快完成；已达上限按超时回真，由调用方把设备置为移除）。这样槽
+ * 标 GONE 之后旧快照里这条队列的点按已完成放行 BO 时，GPU 确实已读完；设备
+ * 已移除/跳过等待时不等。返回是否超时。 */
+static bool
+queue_wait_last_point_before_destroy(struct d3d12_queue *queue, bool skip_wait)
+{
+   struct d3d12_device *dev = queue->dev;
+   uint64_t pt;
+   unsigned long waited = 0;
+
+   if (queue->video_group != NULL || queue->retire_slot == NULL || skip_wait)
+      return false;
+   pt = (uint64_t)InterlockedCompareExchange64(&queue->last_point_atomic, 0, 0);
+   if (pt == 0)
+      return false;
+   for (;;) {
+      HRESULT hr = d3d12_queue_point_done_key(dev, queue->retire_slot, pt);
+
+      if (hr != S_FALSE)
+         return false;
+      if (d3d12_device_is_removed(dev) ||
+          (dev->backend != NULL && dev->backend->device_lost != NULL &&
+           dev->backend->device_lost(dev)))
+         return false;
+      if (waited >= 10000u)
+         return true;
+      Sleep(1);
+      waited++;
+   }
 }
 
 SIZE_T
@@ -406,6 +532,8 @@ d3d12_queue_create(D3D12DDI_HDEVICE hDevice,
             queue->flags = pArgs->QueueFlags;
             queue->backend_queue = backend_queue;
             queue->video_group = group;
+            queue->retire_slot = retire_slot_acquire(
+               dev, backend_queue, queue_completion_handle(dev, backend_queue));
             queue->live_contexts = contexts;
             queue->live_sync_objects = sync_objects;
             d3d12_device_live_add(dev, D3D12_DEVICE_LIVE_CONTEXT, contexts);
@@ -503,6 +631,9 @@ d3d12_queue_create(D3D12DDI_HDEVICE hDevice,
    queue->live_sync_objects = 1;
    d3d12_device_live_add(dev, D3D12_DEVICE_LIVE_CONTEXT, 1);
    d3d12_device_live_add(dev, D3D12_DEVICE_LIVE_SYNC_OBJECT, 1);
+   /* 提交点稳定槽：键不随这条队列拆掉而失效。 */
+   queue->retire_slot = retire_slot_acquire(
+      dev, backend_queue, queue_completion_handle(dev, backend_queue));
    /* 这条队列有后端时间线上的信号点，拆堆时可以借来改页表。 */
    queue_list_link(queue);
 
@@ -575,9 +706,10 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
       return;
    }
 
-   /* 先从设备的队列链表摘下：此后拆堆不再借这条队列；正被借用时摘链等到借用
-    * 结束（借用期间持链表的共享锁）。 */
+   /* 先从设备的队列链表摘下：此后拆堆不再借这条队列；再等已借出的借用者全部
+    * 归还（两者都不持提交锁）。 */
    queue_list_unlink(queue);
+   queue_wait_borrowers(queue);
 
    /* 处理队列拆除前：四个硬件段合计计数不全为 0 时写出一行合计，供开发板上与
     * 会话统计核对。 */
@@ -611,6 +743,12 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
       d3d12_reserved_forget_queue(dev, queue->backend_queue,
                                   d3d12_device_is_removed(dev),
                                   "pfnDestroyCommandQueue");
+      d3d12_cmd_pool_forget_queue(dev, (void *)queue->retire_slot,
+                                  d3d12_device_is_removed(dev),
+                                  "pfnDestroyCommandQueue");
+      /* 点表清完、等点做完之后再把稳定槽标 GONE，随后组拆掉伴随队列与完成
+       * 时间线；此后任何对该槽的判点都按已完成，不再解引用已释放对象。 */
+      retire_slot_retire(dev, queue->retire_slot);
       if (dev->backend != NULL && dev->backend->video != NULL &&
           dev->backend->video->group_destroy != NULL) {
          dev->backend->video->group_destroy(dev, queue->video_group,
@@ -620,6 +758,7 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
       queue->video_group = NULL;
    } else if (dev->backend != NULL && dev->backend->queue_destroy != NULL) {
       bool removed = d3d12_device_is_removed(dev);
+      bool pre_wait_timed_out;
       HRESULT destroy_hr;
 
       /* 保留资源记着执行绑定的后端队列与完成点（每份资源一条，设备上还有最近
@@ -628,8 +767,18 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
        * 销毁资源与别的队列提交不再访问它。点已完成，清记录不丢次序。 */
       d3d12_reserved_forget_queue(dev, queue->backend_queue, removed,
                                   "pfnDestroyCommandQueue");
-      destroy_hr =
-         dev->backend->queue_destroy(dev, queue->backend_queue, removed);
+      d3d12_cmd_pool_forget_queue(dev, (void *)queue->retire_slot, removed,
+                                  "pfnDestroyCommandQueue");
+      /* 先把本队列最后提交点等到（正常很快），再把稳定槽标 GONE：标 GONE 后
+       * 旧快照按已完成放行 BO 时 GPU 已读完；超时按拆队列惯例置设备移除并让
+       * 后端跳过等待。随后后端拆队列释放 PanVK 队列与完成时间线，此后任何对
+       * 该槽的判点都按已完成，不再解引用它们。 */
+      pre_wait_timed_out = queue_wait_last_point_before_destroy(queue, removed);
+      retire_slot_retire(dev, queue->retire_slot);
+      destroy_hr = dev->backend->queue_destroy(dev, queue->backend_queue,
+                                               removed || pre_wait_timed_out);
+      if (pre_wait_timed_out && destroy_hr == S_OK)
+         destroy_hr = DXGI_ERROR_WAIT_TIMEOUT;
 
       if (d3d12_removed_destroy_marks(destroy_hr))
          d3d12_device_mark_removed(dev, "pfnDestroyCommandQueue", destroy_hr);
@@ -649,8 +798,8 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
                    "is left: the queue did not become idle, its command buffers "
                    "may still run",
                    (void *)queue, queue->internal_pool);
-      else if (dev->backend != NULL && dev->backend->cmd_pool_destroy != NULL)
-         dev->backend->cmd_pool_destroy(dev, queue->internal_pool);
+      else if (dev->backend != NULL && dev->backend->cmd->cmd_pool_destroy != NULL)
+         dev->backend->cmd->cmd_pool_destroy(dev, queue->internal_pool);
       queue->internal_pool = NULL;
    }
    if (queue->internal != NULL)
@@ -672,6 +821,7 @@ d3d12_queue_destroy(D3D12DDI_HDEVICE hDevice, D3D12DDI_HCOMMANDQUEUE hQueue)
    queue->magic = 0;
    queue->backend_queue = NULL;
    queue->video_group = NULL;
+   queue->retire_slot = NULL;
 }
 
 /* ---- 提交（pfnExecuteCommandLists） -------------------------------------- */
@@ -963,6 +1113,33 @@ queue_submit_batch(struct d3d12_device *dev, struct d3d12_queue *queue,
                                      init_count, cmdbufs, count, out_point);
 }
 
+/* 把本批提交点记到本批各列表所属的命令池上（ISS-UMC-KMOD-T564）：池复位与销毁
+ * 据此等 GPU 读完再回收命令缓冲与 BO。同一池在一批里出现多次只更新同一个点；
+ * 列表没有池（Bundle 或测试的假对象）时跳过。本批成功交出之后，已 Close 未提交
+ * 的列表不再算未提交：池的计数减掉自己那一份（B2 的诊断计数）。调用方持有本
+ * 队列的提交锁。 */
+static void
+queue_note_pool_points(const D3D12DDI_HCOMMANDLIST *cmd_lists, UINT count,
+                       void *queue_key, uint64_t point)
+{
+   UINT i;
+
+   for (i = 0; i < count; i++) {
+      struct d3d12_queue_submittable *list =
+         (struct d3d12_queue_submittable *)cmd_lists[i].pDrvPrivate;
+
+      if (list == NULL)
+         continue;
+      if (list->pool_closed_counted) {
+         if (list->pool != NULL)
+            d3d12_cmd_pool_closed_drop(list->pool, list->pool_reset_gen);
+         list->pool_closed_counted = false;
+      }
+      if (queue_key != NULL && point != 0u && list->pool != NULL)
+         d3d12_cmd_pool_note_submit(list->pool, queue_key, point);
+   }
+}
+
 /* 本次调用里带历史缓冲的列表个数（视频处理队列的硬件段一路据此写丢弃原因）。
  * 与收集同口径：只数 DIRECT 列表、同一张列表只数一次。 */
 static uint32_t
@@ -1099,15 +1276,20 @@ d3d12_queue_last_point_locked(const struct d3d12_queue *queue)
 void
 d3d12_queue_note_point_locked(struct d3d12_queue *queue, uint64_t point)
 {
-   if (d3d12_queue_is_created(queue) && point > queue->last_point)
+   if (d3d12_queue_is_created(queue) && point > queue->last_point) {
       queue->last_point = point;
+      InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
+   }
 }
 
-/* 拆堆时借一条队列改页表（声明在 d3d12_reserved.h）。取设备队列链表的共享锁，
- * 找链上第一条建出的队列（链上只有 3D、计算与复制队列：它们的 last_point 是后端
- * 时间线上的点），再取它的提交锁；两把锁都留到 d3d12_queue_return_borrowed。
- * 共享锁让拆这条队列的摘链等到借用结束，提交锁让页表更新与这条队列的提交串行。
- * 链上没有队列时放掉共享锁、返回 NULL。 */
+/* 拆堆时借一条队列改页表（声明在 d3d12_reserved.h）。在队列链表锁内找链上
+ * 第一条建出的队列（链上只有 3D、计算与复制队列：它们的 last_point 是后端时间
+ * 线上的点），给它的借用计数加一并马上放链表锁；再在**不持链表锁**时取它的
+ * 提交锁。借用期间只持有提交锁（与普通提交同一条锁），提交锁内 panvk 池的
+ * 提交点快照/判点会取队列链表锁与稳定槽；不再长期持链表锁跨越后端提交（那会
+ * 在遇到拆/建队列的排队写者时与快照的再次共享取锁自死锁）。拆队列摘链后等借用
+ * 计数归零才拆后端队列，因此借到的队列对象在归还之前不会释放。链上没有队列时
+ * 返回 NULL。 */
 struct d3d12_queue *
 d3d12_queue_borrow_any(struct d3d12_device *dev)
 {
@@ -1115,16 +1297,21 @@ d3d12_queue_borrow_any(struct d3d12_device *dev)
 
    if (dev == NULL)
       return NULL;
-   AcquireSRWLockShared(&dev->queue_list_lock);
-   for (queue = dev->queue_list_head; queue != NULL; queue = queue->list_next) {
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   for (queue = dev->queue_list_head; queue != NULL;
+        queue = queue->list_next) {
       if (queue->magic == D3D12_QUEUE_MAGIC && queue->video_group == NULL &&
           queue->backend_queue != NULL)
          break;
    }
    if (queue == NULL) {
-      ReleaseSRWLockShared(&dev->queue_list_lock);
+      ReleaseSRWLockExclusive(&dev->queue_list_lock);
       return NULL;
    }
+   InterlockedIncrement(&queue->borrow_count);
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
+
+   /* 不持链表锁等提交锁：提交线程会在提交锁内取链表锁/稳定槽（判点与快照）。 */
    AcquireSRWLockExclusive(&queue->submit_lock);
    return queue;
 }
@@ -1132,10 +1319,16 @@ d3d12_queue_borrow_any(struct d3d12_device *dev)
 void
 d3d12_queue_return_borrowed(struct d3d12_queue *queue)
 {
+   struct d3d12_device *dev;
+
    if (queue == NULL)
       return;
    ReleaseSRWLockExclusive(&queue->submit_lock);
-   ReleaseSRWLockShared(&queue->dev->queue_list_lock);
+   dev = queue->dev;
+   AcquireSRWLockExclusive(&dev->queue_list_lock);
+   if (InterlockedDecrement(&queue->borrow_count) == 0)
+      WakeAllConditionVariable(&dev->queue_list_cv);
+   ReleaseSRWLockExclusive(&dev->queue_list_lock);
 }
 
 /* ---- 驱动自录的命令（声明在 d3d12_reserved.h） --------------------------- */
@@ -1186,8 +1379,8 @@ d3d12_queue_internal_begin_locked(struct d3d12_queue *queue, const char *entry,
    }
    dev = queue->dev;
    b = dev->backend;
-   if (b == NULL || b->cmd_pool_create == NULL || b->cmdbuf_acquire == NULL ||
-       b->cmdbuf_end == NULL || b->cmd_barrier == NULL ||
+   if (b == NULL || b->cmd->cmd_pool_create == NULL || b->cmd->cmdbuf_acquire == NULL ||
+       b->cmd->cmdbuf_end == NULL || b->cmd->cmd_barrier == NULL ||
        b->queue_submit == NULL || b->queue_point_done == NULL ||
        queue->backend_queue == NULL) {
       /* 逐项写出缺的入口（或没有后端队列），去重键取同一串：缺的组合不同，键
@@ -1199,13 +1392,13 @@ d3d12_queue_internal_begin_locked(struct d3d12_queue *queue, const char *entry,
       if (b == NULL) {
          queue_append_word(missing, sizeof(missing), "backend table");
       } else {
-         if (b->cmd_pool_create == NULL)
+         if (b->cmd->cmd_pool_create == NULL)
             queue_append_word(missing, sizeof(missing), "cmd_pool_create");
-         if (b->cmdbuf_acquire == NULL)
+         if (b->cmd->cmdbuf_acquire == NULL)
             queue_append_word(missing, sizeof(missing), "cmdbuf_acquire");
-         if (b->cmdbuf_end == NULL)
+         if (b->cmd->cmdbuf_end == NULL)
             queue_append_word(missing, sizeof(missing), "cmdbuf_end");
-         if (b->cmd_barrier == NULL)
+         if (b->cmd->cmd_barrier == NULL)
             queue_append_word(missing, sizeof(missing), "cmd_barrier");
          if (b->queue_submit == NULL)
             queue_append_word(missing, sizeof(missing), "queue_submit");
@@ -1221,7 +1414,7 @@ d3d12_queue_internal_begin_locked(struct d3d12_queue *queue, const char *entry,
       return E_FAIL;
    }
    if (queue->internal_pool == NULL) {
-      hr = b->cmd_pool_create(dev, &queue->internal_pool);
+      hr = b->cmd->cmd_pool_create(dev, &queue->internal_pool);
       if (FAILED(hr)) {
          queue->internal_pool = NULL;
          d3d12_log_once(entry, "internal cmdbuf pool",
@@ -1238,7 +1431,10 @@ d3d12_queue_internal_begin_locked(struct d3d12_queue *queue, const char *entry,
 
       if (!c->busy ||
           (c->point != 0u &&
-           b->queue_point_done(dev, queue->backend_queue, c->point) == S_OK)) {
+           (queue->retire_slot != NULL
+              ? d3d12_queue_point_done_key(dev, queue->retire_slot, c->point)
+              : b->queue_point_done(dev, queue->backend_queue, c->point)) ==
+              S_OK)) {
          slot = c;
          break;
       }
@@ -1268,7 +1464,7 @@ d3d12_queue_internal_begin_locked(struct d3d12_queue *queue, const char *entry,
       slot->busy = false;
    }
 
-   hr = b->cmdbuf_acquire(dev, queue->internal_pool, slot->cmdbuf, &cmdbuf);
+   hr = b->cmd->cmdbuf_acquire(dev, queue->internal_pool, slot->cmdbuf, &cmdbuf);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "internal cmdbuf acquire",
                      "%s: queue %p: taking a driver command buffer from pool %p "
@@ -1313,7 +1509,7 @@ d3d12_queue_internal_submit_locked(struct d3d12_queue *queue, const char *entry,
    slot = &queue->internal[queue->internal_open];
    queue->internal_open = UINT32_MAX;
 
-   hr = dev->backend->cmdbuf_end(dev, slot->cmdbuf);
+   hr = dev->backend->cmd->cmdbuf_end(dev, slot->cmdbuf);
    if (FAILED(hr)) {
       slot->busy = false;
       d3d12_log_once(entry, "internal cmdbuf end",
@@ -1335,6 +1531,7 @@ d3d12_queue_internal_submit_locked(struct d3d12_queue *queue, const char *entry,
    }
    slot->point = point;
    queue->last_point = point;
+   InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
    *out_point = point;
    return S_OK;
 }
@@ -1349,7 +1546,7 @@ d3d12_queue_internal_cancel_locked(struct d3d12_queue *queue)
    slot = &queue->internal[queue->internal_open];
    queue->internal_open = UINT32_MAX;
    /* 结束录制后句柄可复用（cmdbuf_acquire 的 reuse 要求已结束录制）。 */
-   (void)queue->dev->backend->cmdbuf_end(queue->dev, slot->cmdbuf);
+   (void)queue->dev->backend->cmd->cmdbuf_end(queue->dev, slot->cmdbuf);
    slot->busy = false;
    slot->point = 0u;
 }
@@ -1438,6 +1635,33 @@ d3d12_queue_execute_command_lists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
          d3d12_device_mark_removed(dev,
                                    "pfnExecuteCommandLists: command list "
                                    "rejected",
+                                   D3DDDIERR_DEVICEREMOVED);
+         report_removed(dev);
+         return;
+      }
+      /* 列表所属的池在录制之后被 pfnResetCommandPool 复位过（或池已销毁）：
+       * 池的复位已把命令缓冲收回/作废，这张旧列表再提交是违约，整批不交
+       * （ISS-UMC-KMOD-T564 的 B2）。校验只经进程注册表查池，不解引用可能悬空
+       * 的 submit.pool；list->pool 为空时跳过（Bundle 列表与测试假对象）。 */
+      if (list->pool != NULL &&
+          !d3d12_cmd_pool_generation_current(list->pool,
+                                             list->pool_reset_gen)) {
+         char key[128];
+
+         snprintf(key, sizeof(key), "pool %p stale command list",
+                  (void *)list->pool);
+         if (d3d12_log_count("pfnExecuteCommandLists", key) <= 1)
+            d3d12_log_error(
+               "pfnExecuteCommandLists: command list %u rejected: its command "
+               "pool %p was reset or destroyed after the list was recorded "
+               "(recorded generation %u), the reset discarded the command "
+               "buffer(s): the batch is not submitted, reported "
+               "D3DDDIERR_DEVICEREMOVED (0x%08lx) via pfnSetErrorCb",
+               i, (void *)list->pool, (unsigned)list->pool_reset_gen,
+               (unsigned long)D3DDDIERR_DEVICEREMOVED);
+         d3d12_device_mark_removed(dev,
+                                   "pfnExecuteCommandLists: command list pool "
+                                   "was reset",
                                    D3DDDIERR_DEVICEREMOVED);
          report_removed(dev);
          return;
@@ -1556,6 +1780,9 @@ d3d12_queue_execute_command_lists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
          if (SUCCEEDED(hr)) {
             queue->submissions++;
             queue->last_point = point;
+            InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
+            queue_note_pool_points(pCommandLists, Count,
+                                   (void *)queue->retire_slot, point);
             init_sent = init_pool_count != 0;
             init_point = point;
          } else if (hr == E_OUTOFMEMORY) {
@@ -1579,6 +1806,9 @@ d3d12_queue_execute_command_lists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
          if (SUCCEEDED(hr)) {
             queue->submissions++;
             queue->last_point = point;
+            InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
+            queue_note_pool_points(pCommandLists, Count,
+                                   (void *)queue->retire_slot, point);
             queue->vp_hw_totals.fallback += seg_total;
             init_sent = init_pool_count != 0;
             init_point = point;
@@ -1609,8 +1839,12 @@ d3d12_queue_execute_command_lists(D3D12DDI_HCOMMANDQUEUE hQueue, UINT Count,
                                      pCommandLists, Count, collected,
                                      init_pools, init_pool_count, &init_point,
                                      &point, &any_point, &init_sent);
-      if (any_point)
+      if (any_point) {
          queue->last_point = point;
+         InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
+         queue_note_pool_points(pCommandLists, Count,
+                                (void *)queue->retire_slot, point);
+      }
       if (SUCCEEDED(hr)) {
          queue->submissions++;
       } else if (hr == E_OUTOFMEMORY && !init_sent) {
@@ -1819,11 +2053,13 @@ d3d12_queue_last_point(const struct d3d12_queue *queue)
    return point;
 }
 
-/* ---- 视频执行器用的五项 ---------------------------------------------------- */
+/* ---- 交给视频执行器、块映射与视频解码核心的六项 ---------------------------- */
 
 /* 执行器（d3d12_video_exec.c）要读队列的设备、在队列的提交锁内执行、取下一个
- * 视频段号并记一次视频提交。队列对象对外不透明，这五项放在这里实现；声明写在
- * 使用方（d3d12_video_exec.c 的文件头），不进 d3d12_queue.h。 */
+ * 视频段号、记一次视频提交并取各上下文已等到的初始化点记录序号；块映射
+ * （d3d12_tile_map.c）与视频解码核心（d3d12_video_dec_core.cpp）用其中的设备与
+ * 提交锁。队列对象对外不透明，这六项放在这里实现；声明在 d3d12_queue_internal.h
+ * （理由见那个头），不进公开的 d3d12_queue.h。 */
 struct d3d12_device *
 d3d12_queue_device(const struct d3d12_queue *queue)
 {
@@ -1864,11 +2100,12 @@ d3d12_queue_note_video_submission(struct d3d12_queue *queue, uint64_t point)
       return;
    queue->submissions++;
    queue->last_point = point;
+   InterlockedExchange64(&queue->last_point_atomic, (LONG64)point);
 }
 
 /* 视频上下文组的队列在 role 的上下文上已处理到的初始化点记录序号（视频执行器用，
- * 声明在 d3d12_video_exec.c）：伴随队列一份，其余角色（MAIN）一份。调用方持有提交
- * 锁。队列为空时返回 NULL。 */
+ * 声明在 d3d12_queue_internal.h）：伴随队列一份，其余角色（MAIN）一份。调用方持有
+ * 提交锁。队列为空时返回 NULL。 */
 uint64_t *
 d3d12_queue_video_init_seen(struct d3d12_queue *queue,
                             enum d3d12_video_role role)
@@ -1935,7 +2172,7 @@ d3d12_queue_present_handles(const struct d3d12_queue *queue,
    }
 
    dev = queue->dev;
-   if (dev->backend == NULL || dev->backend->queue_present_handles == NULL) {
+   if (dev->backend == NULL || dev->backend->present->queue_present_handles == NULL) {
       D3D12_LOG_ONCE("no present handles backend",
                      "pfnPresent: queue %p: this build has no present handles "
                      "backend, the present context and queue stay empty",
@@ -1944,7 +2181,236 @@ d3d12_queue_present_handles(const struct d3d12_queue *queue,
    }
 
    /* 只读查询：后端转给 PanVK 一侧，失败原因由那一侧写出，这里只回答返回码。 */
-   return dev->backend->queue_present_handles(dev, queue->backend_queue,
+   return dev->backend->present->queue_present_handles(dev, queue->backend_queue,
                                               out_rt_context, out_hw_queue,
                                               out_has_hw_queue);
+}
+
+/* ---- 私有 BO 延迟释放表的提交点提供者（UMC-KMOD.T564） --------------------
+ * panvk 层的私有 BO 延迟释放表与 BO 缓存要知道"各 GPU 队列已提交的最大点"以及
+ * "是否已完成"。D3D12 前端持有队列对象与各队列的完成时间线：这里把两个回调注册给
+ * 内部 PanVK 逻辑设备。点 = 非视频队列提交时原子发布的 last_point（d3d12_retire_points
+ * 不取提交锁、只读 last_point_atomic）；键是设备级稳定槽的地址（&dev->retire_slots[i]，
+ * 建队列时占槽、拆队列时只标 GONE 并清掉句柄，不随 PanVK 队列释放而失效）；视频
+ * 队列的 last_point 是段号不是后端时间线点，不纳入快照。完成判据 = 槽里存下的该队列
+ * 完成时间线句柄直读 monitored fence 值（panvk_priv_bo_semaphore_done，不进内核；
+ * 单测假后端没有真时间线时回退到假后端的 queue_point_done 替身）；槽已 GONE 时
+ * 按已完成，不再解引用已拆队列。判点取 queue_list_lock 共享（只读槽与纯 CPU 直读
+ * 都在锁内，不嵌套其它锁）。借用队列期间不再长期持 queue_list_lock（见
+ * d3d12_queue_borrow_any），提交内对快照/判点的共享取锁不会与排队写者自死锁。
+ *
+ * 结构布局与 panvk 的 struct panvk_retire_point 相同（const void *key; uint64_t
+ * point）。d3d12 层不 include panvk 头，用 d3d12_queue_install_points_provider 在
+ * 建完逻辑设备后把两个回调交给 panvk 库。
+ *
+ * 队列数前提：快照缓冲上限 PANVK_RETIRE_MAX_POINTS=64（panvk_priv_bo_retire.h）
+ * 与稳定槽数 D3D12_RETIRE_SLOT_COUNT=64 一致，D3D12 前端同设备的常用队列上限为 32
+ * （命令 + 视频，非视频更少），64 足够且留余量；同一设备同时建超过 64 条非视频队列
+ * 属超出前提，本函数按 max 截断超出部分（见 handback.md 的"没做完"）。 */
+struct d3d12_retire_point_key {
+   const void *key;
+   uint64_t point;
+};
+
+static unsigned
+d3d12_retire_points(void *ctx, void *out, unsigned max)
+{
+   struct d3d12_device *dev = ctx;
+   struct d3d12_retire_point_key *points = out;
+   unsigned n = 0;
+
+   if (dev == NULL || out == NULL || max == 0)
+      return 0;
+
+   AcquireSRWLockShared(&dev->queue_list_lock);
+   for (struct d3d12_queue *q = dev->queue_list_head; q != NULL && n < max;
+        q = q->list_next) {
+      uint64_t pt;
+
+      if (q->video_group != NULL || q->backend_queue == NULL ||
+          q->retire_slot == NULL)
+         continue;
+      pt = (uint64_t)InterlockedCompareExchange64(&q->last_point_atomic, 0, 0);
+      if (pt == 0)
+         continue;
+      points[n].key = q->retire_slot;
+      points[n].point = pt;
+      n++;
+   }
+   ReleaseSRWLockShared(&dev->queue_list_lock);
+   return n;
+}
+
+/* 键是不是本设备的稳定槽（按地址区间与对齐判定，不解引用调用方给的键）。 */
+static struct d3d12_retire_slot *
+device_retire_slot_for_key(struct d3d12_device *dev, const void *key)
+{
+   uintptr_t base, off;
+
+   if (dev == NULL || key == NULL)
+      return NULL;
+   base = (uintptr_t)&dev->retire_slots[0];
+   if ((uintptr_t)key < base)
+      return NULL;
+   off = (uintptr_t)key - base;
+   if (off >= sizeof(dev->retire_slots) ||
+       off % sizeof(dev->retire_slots[0]) != 0)
+      return NULL;
+   return &dev->retire_slots[off / sizeof(dev->retire_slots[0])];
+}
+
+/* 按提交点键判完成（命令池点表、拆队列 forget、等全部点与 panvk 提供者共用）。
+ * 键是稳定槽时：槽 GONE/FREE 按已完成（不再解引用已释放的后端队列/时间线）；
+ * 槽 ACTIVE 且是真 PanVK 设备时直读槽里存下的完成时间线（纯 CPU，锁内完成）；
+ * 单测假后端没有完成时间线时回退到假的 queue_point_done（用槽里记的后端队列）。
+ * 不是稳定槽的键：只在假后端单测里走假的 queue_point_done 替身（调用方直接给假
+ * 队列指针），生产路径不认识的键按已完成、不解引用。 */
+HRESULT
+d3d12_queue_point_done_key(struct d3d12_device *dev, const void *key,
+                           uint64_t point)
+{
+   extern bool panvk_priv_bo_semaphore_done(void *panvk_device,
+                                             const void *sem_handle,
+                                             uint64_t point);
+   struct d3d12_retire_slot *slot;
+   HRESULT hr;
+
+   if (dev == NULL || key == NULL)
+      return S_OK;
+   slot = device_retire_slot_for_key(dev, key);
+   if (slot != NULL) {
+      AcquireSRWLockShared(&dev->queue_list_lock);
+      if (slot->state != D3D12_RETIRE_SLOT_ACTIVE) {
+         hr = S_OK;
+      } else if (slot->completion != NULL) {
+         bool done = panvk_priv_bo_semaphore_done(dev->logical_device,
+                                                  slot->completion, point);
+         hr = done ? S_OK : S_FALSE;
+      } else if (dev->backend != NULL &&
+                 dev->backend->queue_point_done != NULL) {
+         hr = dev->backend->queue_point_done(dev, slot->backend_queue, point);
+      } else {
+         hr = S_FALSE;
+      }
+      ReleaseSRWLockShared(&dev->queue_list_lock);
+      return hr;
+   }
+   if (!d3d12_device_backend_is_panvk(dev) && dev->backend != NULL &&
+       dev->backend->queue_point_done != NULL)
+      return dev->backend->queue_point_done(dev, (void *)(uintptr_t)key,
+                                            point);
+   return S_OK;
+}
+
+static bool
+d3d12_retire_point_done(void *ctx, const void *key, uint64_t point)
+{
+   if (ctx == NULL || key == NULL)
+      return true;
+   return d3d12_queue_point_done_key((struct d3d12_device *)ctx, key, point) ==
+          S_OK;
+}
+
+void
+d3d12_queue_install_points_provider(struct d3d12_device *dev)
+{
+   /* 同一 DLL 里的 panvk 库符号（panvk_priv_bo.h 的同一签名，按 void* 参数写，
+    * 两个头不互相包含）。 */
+   extern void panvk_priv_bo_set_points_provider(
+      void *panvk_device, void *ctx,
+      unsigned (*points)(void *ctx, void *out, unsigned max),
+      bool (*done)(void *ctx, const void *key, uint64_t point));
+
+   if (dev == NULL || dev->logical_device == NULL ||
+       !d3d12_device_backend_is_panvk(dev))
+      return;
+   /* done 由 d3d12 层给：key 是稳定槽 → 槽里的完成时间线句柄 → panvk 直读
+    * （不进内核）。只给真 PanVK 后端注册：单测假后端没有真的 panvk_device。 */
+   panvk_priv_bo_set_points_provider(dev->logical_device, dev, d3d12_retire_points,
+                                     d3d12_retire_point_done);
+}
+
+/* 提交点提供者的只读测试入口：直接调注册给 panvk 的同一对函数（行为与
+ * pfnExecuteCommandLists 成功处更新的队列 last_point 完全一致）。 */
+unsigned
+d3d12_queue_retire_points_for_test(struct d3d12_device *dev,
+                                   struct d3d12_retire_point *out,
+                                   unsigned max)
+{
+   return d3d12_retire_points(dev, out, max);
+}
+
+bool
+d3d12_queue_retire_point_done_for_test(struct d3d12_device *dev,
+                                       const void *key, uint64_t point)
+{
+   return d3d12_retire_point_done(dev, key, point);
+}
+
+/* 等本设备全部非视频队列的当前最后提交点完成（0 超时外的 1 ms 轮询，最多
+ * timeout_ms）。应用堆销毁前调用：heap destroy 之后它的 BO 会 UNMAP 并销毁，
+ * 必须等已提交工作完成（WDDM 的页表更新是立即的）。全完成/没有可查入口/设备
+ * 移除回 true；超时回 false。不持队列链表锁做睡眠。 */
+bool
+d3d12_queue_wait_all_points(struct d3d12_device *dev, unsigned timeout_ms)
+{
+   unsigned long waited = 0;
+
+   if (dev == NULL || dev->backend == NULL ||
+       dev->backend->queue_point_done == NULL)
+      return true;
+
+   for (;;) {
+      struct {
+         const void *key;
+         uint64_t point;
+      } snap[D3D12_RETIRE_SLOT_COUNT];
+      unsigned n = 0;
+      bool all_done = true;
+
+      /* 锁内只取快照（稳定槽键 + 原子读的 last_point）；判点在锁外用稳定槽键
+       * 走 d3d12_queue_point_done_key（生产直读时间线、不持锁进内核；槽在并发拆
+       * 队列后仍是有效键，见 GONE 按已完成）。 */
+      AcquireSRWLockShared(&dev->queue_list_lock);
+      for (struct d3d12_queue *q = dev->queue_list_head; q != NULL;
+           q = q->list_next) {
+         uint64_t pt;
+
+         if (q->video_group != NULL || q->backend_queue == NULL)
+            continue;
+         if (q->retire_slot == NULL) {
+            /* 稳定槽耗尽（同时活着的队列超过 64 条，超出前提）：保守按未完成。 */
+            all_done = false;
+            continue;
+         }
+         pt = (uint64_t)InterlockedCompareExchange64(&q->last_point_atomic, 0, 0);
+         if (pt == 0)
+            continue;
+         if (n == D3D12_RETIRE_SLOT_COUNT) {
+            all_done = false;
+            break;
+         }
+         snap[n].key = q->retire_slot;
+         snap[n].point = pt;
+         n++;
+      }
+      ReleaseSRWLockShared(&dev->queue_list_lock);
+
+      if (all_done) {
+         for (unsigned i = 0; i < n; i++) {
+            if (d3d12_queue_point_done_key(dev, snap[i].key, snap[i].point) !=
+                S_OK) {
+               all_done = false;
+               break;
+            }
+         }
+      }
+
+      if (all_done)
+         return true;
+      if (waited >= timeout_ms)
+         return false;
+      Sleep(1);
+      waited++;
+   }
 }

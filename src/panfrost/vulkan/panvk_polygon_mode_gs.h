@@ -57,7 +57,7 @@ struct nir_shader;
  * 距离个数、流输出信息。剔除是运行时的，输出顶点数编译时定不下来，poly 拆出的形状是动态
  * 索引（POLY_GS_SHAPE_DYNAMIC_INDEXED），绘制要走 count 与主 GS 两段，直通几何
  * 着色器的静态形状折空路径用不上。设备级缓存（照 panvk_passthrough_gs 的表与
- * 锁）与绑定时机：缓存在 panvk_vX_device.c 的
+ * 锁）与绑定时机：缓存在 panvk_vX_internal_gs.c 的
  * get_polygon_mode_gs，选路在 csf/panvk_vX_cmd_gs.c 的 cmd_gs_bind_polygon_mode。
  *
  * 本文件不依赖 PAN_ARCH，也不碰 Vulkan 对象：sysval 的字节偏移由调用方经 layout
@@ -190,7 +190,7 @@ panvk_polygon_mode_flat_corner(bool flat, bool provoking_last, unsigned corner)
 }
 
 /* 片元着色器声明为平直插值（Flat）的输入槽，按 VARYING_SLOT 编号的位掩码。要在
- * 输入变量还在时调用（panvk_vX_shader.c 的片元一支，nir_lower_io 之前）。数组
+ * 输入变量还在时调用（panvk_vX_shader_variants.c 的片元一支，nir_lower_io 之前）。数组
  * 输入按它占的全部槽算。绘制时经 poly_geometry_params::flat_outputs 交给几何链，
  * 多边形模式的换法按它选每个槽的源顶点（panvk_polygon_mode_flat_corner）。 */
 uint64_t panvk_fs_flat_input_slots(const struct nir_shader *fs);
@@ -494,7 +494,7 @@ panvk_polygon_mode_app_gs_variants_needed(bool internal_gs,
 }
 
 /* 并进应用几何着色器的换法要的参数。layout 与多边形模式几何着色器的是同一份
- * （panvk_vX_device.c 的 polygon_mode_gs_layout）。 */
+ * （panvk_vX_shader_variants.c 的 polygon_mode_gs_layout）。 */
 struct panvk_polygon_mode_app_gs_options {
    bool point_mode;
 
@@ -827,7 +827,7 @@ int panvk_polygon_mode_diag_format(char *buf, size_t size,
  * gs_params_set_polygon_mode_trace）。不记录的绘制槽数是 0，光栅化段不写。
  *
  * 编译入口按编译入参的种类（panvk_shader.h 的 PANVK_INTERNAL_GS_POLYGON_MODE，由
- * panvk_vX_device.c 的 get_polygon_mode_gs 传入）认出多边形模式几何着色器：开关打开
+ * panvk_vX_internal_gs.c 的 get_polygon_mode_gs 传入）认出多边形模式几何着色器：开关打开
  * 时只给它加记录写，应用的几何着色器与直通几何着色器不加。着色器的名字只用于调试
  * 输出。 */
 #define PANVK_POLYGON_MODE_GS_NAME            "panvk polygon mode GS"
@@ -1134,7 +1134,7 @@ struct panvk_fs_polygon_facing_layout {
  * 开关是图形 sysval 里的 fs_polygon_mode.facing，绘制准备按绑的几何着色器填。
  * 硬件的取法保留：没绑多边形模式几何着色器的绘制（开关为 0）仍走硬件。
  *
- * 只在应用打开 fillModeNonSolid 时由驱动调用（panvk_vX_shader.c 的 FRAGMENT 一支）；
+ * 只在应用打开 fillModeNonSolid 时由驱动调用（panvk_vX_shader_variants.c 的 FRAGMENT 一支）；
  * 没用 gl_FrontFacing 的程序一条指令不加，二进制不变。要排在
  * nir_assign_io_var_locations 之前：新加的朝向槽输入要分配驱动位置。
  */

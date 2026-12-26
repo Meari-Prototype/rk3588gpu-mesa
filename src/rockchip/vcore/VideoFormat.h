@@ -6,15 +6,17 @@
 /*
  * VideoFormat.h --
  *    D3D11 与 D3D9 视频格式资源的纯逻辑：四种视频格式（NV12、P010、YUY2、
- *    AYUV）的平面构成、视图格式兼容、布局公式、映射起点、像素框到平面纹素框
+ *    AYUV）的平面构成、视图格式兼容、布局结果、映射起点、像素框到平面纹素框
  *    的换算、拷贝框拆分、建资源的尺寸约束、共享打开的分配大小核对与
  *    CheckFormatSupport 位。建资源、视图、映射、拷贝、
- *    上传、清除、解码、视频处理器与共享打开都从本头取布局与框换算，本头之外
- *    不另算行距、平面偏移与平面坐标。
+ *    上传、清除、解码、视频处理器与共享打开都从本头与 VideoFormatLayout.h（四个
+ *    布局函数）取布局与框换算，这两份头之外不另算行距、平面偏移与平面坐标。
  *
  *    依赖：标准头。DXGI 格式值与 DDI 的格式支持位按原值写出并注明出处，单测
  *    （VideoFormat_test.cpp）逐个与 SDK 的 dxgiformat.h 核对。不引 WDK 的
- *    d3d10umddi.h。
+ *    d3d10umddi.h。本头经 vcore_c.h、panvk_video.h、panvk_physical_device.h
+ *    进全部 PanVK 源文件；Linux 来宾档与几个 d3d10umd 单测没有主仓库 driver/
+ *    的 -I，所以本头不得包含 driver/ 的头。布局公式在 VideoFormatLayout.h。
  */
 // 文档：VID-D11V-FMT
 #pragma once
@@ -137,7 +139,7 @@ static inline int vfmtHasCompact(uint32_t dxgi_format, int is_decoder)
    return is_decoder && dxgi_format == DXGIF_P010;
 }
 
-/* 是否按解码布局排（vfmtComputeLayout 的 is_decoder：对齐高度取
+/* 是否按解码布局排（VideoFormatLayout.h 的 vfmtComputeLayout 的 is_decoder：对齐高度取
  * align(Height, 64)，P010 另带紧凑区）。只有带 BIND_DECODER 且 CPU 映射不到的
  * 纹理按解码布局排；能被 CPU 映射的纹理（D3D11 的 DYNAMIC、STAGING 用法，或带
  * CPU 访问位）即使带 BIND_DECODER 也按 Height 排。
@@ -154,109 +156,13 @@ static inline int vfmtDecoderLayout(int bind_decoder, int cpu_mappable)
 
 /* 紧凑区一行的有效字节数：一行 width 个 10 位样本 = ceil(width × 10 / 8)。
  * 色度平面一行是 width / 2 对交错的 Cb、Cr，同样是 width 个样本，字节数相同。
- * 解码单元收到 8 位码流时按 NV12 写这块区域（一行 width 字节），不超过这个值。 */
+ * 解码单元收到 8 位码流时按 NV12 写这块区域（一行 width 字节），不超过这个值。
+ * 与 driver/rk_yuv420_layout.h 的 RkgYuv420CompactRowBytes 同式，
+ * VideoFormat_test.cpp 逐值对拍；留在本头是因为 VideoB10State.h 用它，而包含
+ * VideoB10State.h 的单测有的不带 driver/ 的 -I。 */
 static inline uint64_t vfmtCompactRowBytes(uint32_t width)
 {
    return ((uint64_t)width * 10u + 7u) / 8u;
-}
-
-/* 计算布局。
- * is_decoder: 按解码布局排时为 true（判定见 vfmtDecoderLayout），对齐高度取
- *             align(Height, 64)；
- *             否则对齐高度 = Height。64 行对齐是 VDPU381 的色度起点与 VP9
- *             输出表面的共同要求（H.264 同样适用，见
- *             rk3588gpu-win/docs/video/d3d11-video/formats/reference.md）。
- * 行距 = align(平面宽 × bpp, 256)。
- * 层 = 亮度(行距×对齐高) + 色度(行距×对齐高/2)，向上取整 4096；
- *     打包格式只有亮度（层 = 行距×对齐高，取整 4096）。
- * 平面偏移：0 与 行距×对齐高。
- * 带 BIND_DECODER 的 P010 在两个平面之后另有紧凑区（vfmtHasCompact）：
- *     紧凑行距 = align(ceil(宽 × 10 / 8), 256)，紧凑亮度 = 紧凑行距 × 对齐高、
- *     紧凑色度 = 紧凑行距 × 对齐高 / 2，依次接在 P010 色度之后，再一起取整 4096。
- *     对齐高度与 P010 相同。紧凑区在同一份分配的每一层里，32 位映射、驻留与
- *     共享两侧的布局都随资源走，不另建分配。
- * 层距 = 层大小（单层时写 0）。
- * 总大小 = 层距 × ArraySize（单层 = 层大小）。
- *
- * 布局的公式只在 vfmtFillLayout 一处：自算行距（vfmtComputeLayout）与按创建方
- * 的行距重排（vfmtLayoutWithPitch）都调它，两者只在行距的来源上不同。 */
-
-/* 按给定的行距、对齐高度与紧凑行距填平面偏移、紧凑区偏移、层大小、层距与总
- * 大小。compact_pitch 为 0 表示没有紧凑区。 */
-static inline void vfmtFillLayout(const struct VfmtInfo *info, uint64_t row_pitch,
-                                  uint32_t aligned_height, uint64_t compact_pitch,
-                                  uint32_t array_size, struct VfmtLayout *out)
-{
-   out->row_pitch = row_pitch;
-   out->aligned_height = aligned_height;
-
-   const uint64_t luma_bytes = row_pitch * aligned_height;
-   uint64_t slice_raw = info->num_planes == 2
-      ? luma_bytes + row_pitch * (aligned_height / 2)
-      : luma_bytes;
-   out->plane_offset[0] = 0;
-   out->plane_offset[1] = info->num_planes == 2 ? luma_bytes : 0;
-
-   /* 紧凑区：接在 P010 色度之后，两个紧凑平面共用一个行距。 */
-   out->compact_pitch = compact_pitch;
-   out->compact_offset[0] = 0;
-   out->compact_offset[1] = 0;
-   if (compact_pitch != 0) {
-      const uint64_t compact_luma = compact_pitch * aligned_height;
-      out->compact_offset[0] = slice_raw;
-      out->compact_offset[1] = slice_raw + compact_luma;
-      slice_raw += compact_luma + compact_pitch * (aligned_height / 2);
-   }
-   out->slice_size = vfmtAlignUp(slice_raw, 4096);
-
-   if (array_size > 1) {
-      out->array_stride = out->slice_size;
-      out->total_size = out->array_stride * array_size;
-   } else {
-      out->array_stride = 0;
-      out->total_size = out->slice_size;
-   }
-}
-
-static inline void vfmtComputeLayout(const struct VfmtInfo *info,
-                                     uint32_t width, uint32_t height,
-                                     uint32_t array_size, int is_decoder,
-                                     struct VfmtLayout *out)
-{
-   const uint64_t row_pitch = vfmtAlignUp(
-      (uint64_t)(width / info->planes[0].width_div) *
-         info->planes[0].bytes_per_pixel, 256);
-   const uint32_t aligned_height =
-      is_decoder ? (uint32_t)vfmtAlignUp(height, 64) : height;
-   const uint64_t compact_pitch =
-      vfmtHasCompact(info->dxgi_format, is_decoder)
-         ? vfmtAlignUp(vfmtCompactRowBytes(width), 256) : 0;
-   vfmtFillLayout(info, row_pitch, aligned_height, compact_pitch, array_size, out);
-}
-
-/* D3D12 视频纹理的布局。
- *
- * 状态：D3D12 一侧的 NV12 与 P010 一律按解码布局排——对齐高度取
- * align(Height, 64)，不带紧凑区。原因：D3D12 建资源时没有解码输出的绑定标志，
- * 看不出同一张纹理以后会不会作解码输出或参考帧，而视频单元要求色度起点按 64 行
- * 对齐；D3D11 为 Map 只交行距做的"按 Height 排"的例外在 D3D12 不出现，CPU 读写
- * 走驱动交出的子资源偏移，拷贝按平面进行。
- * 结果：行距 = align(平面宽 × bpp, 256)（与 vfmtComputeLayout 相同），对齐高度 =
- * align(Height, 64)，层 = 亮度 + 色度，向上取整 4096，层距 = 层大小（单层写 0），
- * 总大小 = 层距 × 层数。
- * 做法：紧凑行距传 0，经 vfmtFillLayout 一处公式算；本函数不另写行距、平面偏移
- * 与对齐。紧凑参考面由解码包另按 vfmtCompactRowBytes 排，不进这份布局。 */
-static inline void vfmtComputeD3d12Layout(const struct VfmtInfo *info,
-                                          uint32_t width, uint32_t height,
-                                          uint32_t array_size,
-                                          struct VfmtLayout *out)
-{
-   const uint64_t row_pitch = vfmtAlignUp(
-      (uint64_t)(width / info->planes[0].width_div) *
-         info->planes[0].bytes_per_pixel, 256);
-   const uint32_t aligned_height = (uint32_t)vfmtAlignUp(height, 64);
-
-   vfmtFillLayout(info, row_pitch, aligned_height, 0, array_size, out);
 }
 
 /* 一个平面的逻辑尺寸：平面别名（pipe 资源）的 width0 与 height0。
@@ -729,29 +635,4 @@ static inline enum VfmtOpenSizeVerdict vfmtCheckOpenAllocSize(int has_priv2,
    if (layout_total > alloc_size)
       return VFMT_OPEN_SIZE_SHORT;
    return VFMT_OPEN_SIZE_OK;
-}
-
-/* 共享打开时按创建方写进 RKG_SURF_PRIV.Pitch 的行距重排布局。
- * 两平面格式的色度起点 = 行距 × 对齐高度，打开方必须用创建方的行距，否则色度
- * 平面落在别处（颜色错乱、亮度正常）。本驱动建的视频格式资源写的行距就是
- * vfmtComputeLayout 的 row_pitch，此时布局不变；创建方的行距不同（别的组件按
- * 自己的规则建的共享表面）时按它重算平面偏移、层大小、层距与总大小，对齐高度
- * 不变。带 BIND_DECODER 的 P010 的紧凑区只由本驱动读写，紧凑行距不变，两个
- * 紧凑平面接在按新行距排好的色度平面之后。内核描述共享 NV12 与 P010 表面用同一
- * 条公式（driver/surfdesc.h 的 RkgSurfYuvLayout），两端的单测按同一组取值核对。
- * 行距须是 16 的倍数且不小于平面 0 一行的字节数，否则回 0（调用方拒绝打开并写
- * 原因）；通过回 1。 */
-static inline int vfmtLayoutWithPitch(const struct VfmtInfo *info,
-                                      uint32_t width, uint32_t array_size,
-                                      uint64_t pitch, struct VfmtLayout *io)
-{
-   const uint64_t min_pitch =
-      (uint64_t)(width / info->planes[0].width_div) * info->planes[0].bytes_per_pixel;
-   if (pitch < min_pitch || (pitch % 16u) != 0u)
-      return 0;
-   if (pitch == io->row_pitch)
-      return 1;
-   vfmtFillLayout(info, pitch, io->aligned_height, io->compact_pitch, array_size,
-                  io);
-   return 1;
 }

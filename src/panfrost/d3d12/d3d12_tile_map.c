@@ -57,22 +57,13 @@
 #include "d3d12_heap.h"
 #include "d3d12_log.h"
 #include "d3d12_queue.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_removed_rules.h"
 #include "d3d12_reserved.h"
 #include "d3d12_resource.h"
 #include "d3d12_resource_rules.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_tile_rules.h"
-
-/* 队列对象对外不透明，这三项实现在 d3d12_queue.c（与 d3d12_video_exec.c 的同一
- * 组声明相同）。 */
-struct d3d12_device *
-d3d12_queue_device(const struct d3d12_queue *queue);
-
-void
-d3d12_queue_lock_submit(struct d3d12_queue *queue);
-
-void
-d3d12_queue_unlock_submit(struct d3d12_queue *queue);
 
 /* ---- 小工具 ---------------------------------------------------------------- */
 
@@ -536,7 +527,7 @@ d3d12_tile_map_apply(struct d3d12_queue *queue, struct d3d12_resource *resource,
    d3d12_queue_lock_submit(queue);
    hr = d3d12_queue_run_reserved_pending_locked(queue, entry);
    if (SUCCEEDED(hr)) {
-      if (dev->backend == NULL || dev->backend->sparse_bind == NULL ||
+      if (dev->backend == NULL || dev->backend->sparse->sparse_bind == NULL ||
           backend_queue == NULL) {
          stage = "the backend, which has no sparse bind or no queue";
          hr = E_FAIL;
@@ -544,7 +535,7 @@ d3d12_tile_map_apply(struct d3d12_queue *queue, struct d3d12_resource *resource,
          after_point = d3d12_queue_last_point_locked(queue);
          sent = true;
          stage = "this batch";
-         hr = dev->backend->sparse_bind(dev, backend_queue, after_point, &batch,
+         hr = dev->backend->sparse->sparse_bind(dev, backend_queue, after_point, &batch,
                                         &done);
          /* 成功与失败同一处写回完成点（文件头"完成点"）：失败而 done 不为 0
           * 时已排出的部分照样会把时间线信号到 done。 */
@@ -559,7 +550,7 @@ d3d12_tile_map_apply(struct d3d12_queue *queue, struct d3d12_resource *resource,
                                   zero_offset, &bad_tile)) {
                batch.opaque_count = ops.opaque_count;
                batch.image_bind_count = ops.image_count;
-               rb_hr = dev->backend->sparse_bind(dev, backend_queue, rb_after,
+               rb_hr = dev->backend->sparse->sparse_bind(dev, backend_queue, rb_after,
                                                  &batch, &rb_done);
             } else {
                rb_hr = E_FAIL;
@@ -1162,7 +1153,7 @@ tile_map_bind_back(struct d3d12_device *dev, struct d3d12_queue *queue,
    object = d3d12_reserved_object(resource, &is_buffer);
    if (table == NULL || zero_memory == NULL || object == NULL ||
        backend_queue == NULL || dev->backend == NULL ||
-       dev->backend->sparse_bind == NULL ||
+       dev->backend->sparse->sparse_bind == NULL ||
        !tile_map_ops_fill(ops, resource, table, zero_memory, zero_offset,
                           &bad_tile))
       return E_FAIL;
@@ -1176,7 +1167,7 @@ tile_map_bind_back(struct d3d12_device *dev, struct d3d12_queue *queue,
       .image_bind_count = ops->image_count,
       .what = "pfnDestroyHeapAndResource",
    };
-   hr = dev->backend->sparse_bind(dev, backend_queue, *out_after, &batch,
+   hr = dev->backend->sparse->sparse_bind(dev, backend_queue, *out_after, &batch,
                                   out_done);
    if (*out_done != 0u) {
       d3d12_queue_note_point_locked(queue, *out_done);

@@ -138,6 +138,7 @@
 #include "d3d12_log.h"
 /* 视图实例化的两个特化常量号（D3D12_VINST_SPEC_ID_*）。 */
 #include "d3d12_device.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_shader_dxil.h"
 #include "d3d12_tess_primid_spirv.h"
 #include "d3d12_tess_spirv.h"
@@ -581,7 +582,7 @@ pair_interface(struct panvk_device *ldev, struct panvk_shader *vs,
    dev.backend = &d3d12_device_backend_panvk;
    dev.logical_device = ldev;
    memset(out, 0, sizeof(*out));
-   return d3d12_device_backend_panvk.gfx_shader_pair_interface(&dev, vs, ps,
+   return d3d12_device_backend_panvk.shader->gfx_shader_pair_interface(&dev, vs, ps,
                                                                out) == S_OK;
 }
 
@@ -694,7 +695,7 @@ gfx_compile_stages(const struct d3d12_dxil_corpus_entry *vs_entry,
       gs_spirv != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, ps.spirv,
       ps.spirv_size,
       ps_entry != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, layouts,
-      push_constant_size, state, xfb, 0, NULL, 0, NULL, vs_out, NULL, NULL,
+      push_constant_size, state, xfb, 0, NULL, 0, NULL, false, vs_out, NULL, NULL,
       &hull_out, &domain_out, &geometry_out, ps_out, info_out);
 
    if (hs_out != NULL)
@@ -766,7 +767,7 @@ gfx_compile_raw(struct panvk_device *ldev, const void *vs_spirv,
    return panvk_d3d12_internal_gfx_shader_compile(ldev, vs_spirv,
       vs_spirv_size, vs_entry, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL,
       NULL, 0, NULL, NULL, 0, NULL, ps_spirv, ps_spirv_size, ps_entry, layouts,
-      push_constant_size, state, NULL, 0, NULL, 0, NULL, out_vs, NULL, NULL,
+      push_constant_size, state, NULL, 0, NULL, 0, NULL, false, out_vs, NULL, NULL,
       &hull_out, &domain_out, &geometry_out, out_ps, info_out);
 }
 
@@ -1098,7 +1099,7 @@ case_ps_feedback(struct panvk_device *ldev,
       vs.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv,
       ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state,
-      NULL, 0, NULL, 0, NULL, &out_vs, NULL, NULL, &out_hull, &out_domain,
+      NULL, 0, NULL, 0, NULL, false, &out_vs, NULL, NULL, &out_hull, &out_domain,
       &out_geometry, &out_ps, &info);
    CHECK(result == VK_SUCCESS && out_vs != NULL && out_ps != NULL,
          "the feedback pixel shader links and compiles with gfx_vs_interp_two");
@@ -1253,7 +1254,7 @@ fp16_compile_pair(struct panvk_device *ldev,
       vs.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv,
       ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state,
-      NULL, 0, NULL, 0, NULL, &out_vs, NULL, NULL, &out_hull, &out_domain,
+      NULL, 0, NULL, 0, NULL, false, &out_vs, NULL, NULL, &out_hull, &out_domain,
       &out_geometry, &out_ps, &info);
    snprintf(what, sizeof(what), "%s and %s compile and link together",
             vs_entry->name, ps_entry->name);
@@ -1356,7 +1357,7 @@ case_fp16_corpus(struct panvk_device *ldev,
                NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0,
                NULL, ps.spirv, ps.spirv_size,
                D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state, NULL,
-               0, NULL, 0, NULL, &out_vs, NULL, NULL, &out_hull, &out_domain,
+               0, NULL, 0, NULL, false, &out_vs, NULL, NULL, &out_hull, &out_domain,
                &out_geometry, &out_ps, &ginfo);
             CHECK(result == VK_SUCCESS && out_vs != NULL && out_ps != NULL,
                   "fp16_ps_image compiles and links with gfx_vs_position");
@@ -1384,7 +1385,7 @@ case_fp16_corpus(struct panvk_device *ldev,
       memset(&info, 0, sizeof(info));
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, cs.spirv, cs.spirv_size,
-         D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &shader, &info);
+         D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, false, &shader, &info);
       CHECK(result == VK_SUCCESS && shader != NULL,
             "fp16_cs_packed compiles to a PanVK shader object");
       if (result == VK_SUCCESS && shader != NULL) {
@@ -1559,7 +1560,7 @@ wave_compile(struct panvk_device *ldev,
       entries[n] != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL
    result = panvk_d3d12_internal_gfx_shader_compile(ldev, WAVE_SPV(0), NULL, 0,
       NULL, NULL, 0, NULL, WAVE_SPV(1), WAVE_SPV(2), WAVE_SPV(3), WAVE_SPV(4),
-      layouts, 0, state, NULL, 0, NULL, 0, NULL, &obj->vs, NULL, NULL,
+      layouts, 0, state, NULL, 0, NULL, 0, NULL, false, &obj->vs, NULL, NULL,
       &obj->hs, &obj->ds, &obj->gs, &obj->ps, info);
 #undef WAVE_SPV
    if (result == VK_SUCCESS && st->hs == NULL && st->ds == NULL &&
@@ -2085,7 +2086,7 @@ case_barycentrics(struct panvk_device *ldev,
          vs.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL,
          NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv,
          ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0,
-         &state, NULL, 0, NULL, 0, NULL, &out_vs, NULL, NULL, &out_hull,
+         &state, NULL, 0, NULL, 0, NULL, false, &out_vs, NULL, NULL, &out_hull,
          &out_domain, &out_geometry, &out_ps, &info);
       CHECK(result == VK_SUCCESS && out_vs != NULL && out_ps != NULL,
             "the barycentrics pixel shader links and compiles with "
@@ -2158,7 +2159,7 @@ case_view_mask_compile(struct panvk_device *ldev,
       vs.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv,
       ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state,
-      NULL, 0, NULL, 0, NULL, &out_vs, NULL, NULL, &out_hull, &out_domain,
+      NULL, 0, NULL, 0, NULL, false, &out_vs, NULL, NULL, &out_hull, &out_domain,
       &out_geometry, &out_ps, &info);
    CHECK(result == VK_SUCCESS && out_vs != NULL && out_ps != NULL,
          "the single-view compile (view mask 0, no spec info) succeeds");
@@ -2180,7 +2181,7 @@ case_view_mask_compile(struct panvk_device *ldev,
       vs.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv,
       ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state,
-      NULL, 0x3, NULL, 0, &spec, &out_vs, NULL, NULL, &out_hull, &out_domain,
+      NULL, 0x3, NULL, 0, &spec, false, &out_vs, NULL, NULL, &out_hull, &out_domain,
       &out_geometry, &out_ps, &info);
    CHECK(result == VK_SUCCESS && out_vs != NULL && out_ps != NULL,
          "the two-view compile (view mask 0x3, spec constant 1 = 0x4) succeeds");
@@ -2199,7 +2200,7 @@ case_view_mask_compile(struct panvk_device *ldev,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, gfx_gs_passthrough_spirv,
       sizeof(gfx_gs_passthrough_spirv), D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT,
       ps.spirv, ps.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0,
-      &state, NULL, 0x3, NULL, 0, &spec, &out_vs, NULL, NULL, &out_hull,
+      &state, NULL, 0x3, NULL, 0, &spec, false, &out_vs, NULL, NULL, &out_hull,
       &out_domain, &out_geometry, &out_ps, &info);
    CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT && out_vs == NULL &&
             out_hull == NULL && out_domain == NULL && out_geometry == NULL &&
@@ -2364,7 +2365,7 @@ compile_view_instancing(
       vs->spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL,
       0, NULL, NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, ps->spirv,
       ps->spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, state,
-      NULL, vi->view_mask, NULL, 0, spec_info, out_vs, NULL, NULL, &hull,
+      NULL, vi->view_mask, NULL, 0, spec_info, false, out_vs, NULL, NULL, &hull,
       &domain, &geometry, out_ps, &info);
 }
 
@@ -3432,7 +3433,7 @@ tess_primid_compile(struct panvk_device *ldev,
       sizeof(tess_tesc_spv), "main", tes_spirv, tes_spirv_size, "main", NULL,
       0, NULL, fs_spirv, fs_spirv_size, fs_spirv != NULL ? "main" : NULL,
       layouts, TESS_PRIMID_PUSH_CONSTANT_SIZE, &gfx_tess_state, NULL, 0, NULL,
-      0, NULL, vs, NULL, NULL, hs, tes, &gs, ps, &info);
+      0, NULL, false, vs, NULL, NULL, hs, tes, &gs, ps, &info);
 }
 
 /* 细分之后、没有几何段时，像素段读到的图元号由 tiler 从域段硬件变体写的补丁号
@@ -3574,7 +3575,7 @@ mesh_compile_group(struct panvk_device *ldev,
       mesh.spirv, mesh.spirv_size, D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0,
       NULL, NULL, 0, NULL, NULL, 0, NULL, ps.spirv, ps.spirv_size,
       D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, layouts, 0, &state, NULL, 0,
-      primitive_inputs, primitive_input_count, NULL, &vs, out_task, out_mesh,
+      primitive_inputs, primitive_input_count, NULL, false, &vs, out_task, out_mesh,
       &hull, &domain, &geometry, out_ps, out_info);
 
    CHECK(vs == NULL, "a mesh pipeline hands out no vertex object");
@@ -3753,7 +3754,7 @@ case_mesh_stages(struct panvk_device *ldev,
             ldev, NULL, 0, NULL, task.spirv, task.spirv_size,
             D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL, 0, NULL,
             NULL, 0, NULL, NULL, 0, NULL, NULL, 0, NULL, layouts, 0, &state,
-            NULL, 0, NULL, 0, NULL, &out_vs, &out_task, &out_mesh, &out_hull,
+            NULL, 0, NULL, 0, NULL, false, &out_vs, &out_task, &out_mesh, &out_hull,
             &out_dom, &out_geom, &out_ps, &info);
          CHECK(result == VK_ERROR_INITIALIZATION_FAILED,
                "a task stage without the mesh stage is rejected");
@@ -3783,7 +3784,7 @@ case_mesh_stages(struct panvk_device *ldev,
             ldev, NULL, 0, NULL, NULL, 0, NULL, mesh.spirv, mesh.spirv_size,
             D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT, NULL, 0, NULL, NULL, 0, NULL,
             NULL, 0, NULL, NULL, 0, NULL, layouts, 0, &state, &xfb_plan, 0,
-            NULL, 0, NULL, &out_vs, &out_task, &out_mesh, &out_hull, &out_dom,
+            NULL, 0, NULL, false, &out_vs, &out_task, &out_mesh, &out_hull, &out_dom,
             &out_geom, &out_ps, &info);
          CHECK(result == VK_ERROR_INITIALIZATION_FAILED,
                "stream output with a mesh stage is rejected");
@@ -5821,7 +5822,7 @@ vary16_compile(struct panvk_device *ldev,
       gs_entry != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, ps.spirv,
       ps.spirv_size,
       ps_entry != NULL ? D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT : NULL, layouts,
-      0, &state, NULL, 0, NULL, 0, NULL, &obj->vs, NULL, NULL, &obj->hs,
+      0, &state, NULL, 0, NULL, 0, NULL, false, &obj->vs, NULL, NULL, &obj->hs,
       &obj->ds, &obj->gs, &obj->ps, &info);
    ok = result == VK_SUCCESS && obj->vs != NULL &&
         (gs_entry == NULL) == (obj->gs == NULL) &&

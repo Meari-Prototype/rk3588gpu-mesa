@@ -1946,9 +1946,8 @@ answer_architecture(D3D12DDI_HDEVICE hDrvDevice,
 
 /* ---- 编码 15 类（31～45） ----------------------------------------------------- */
 
-/* 编码库 venc_d3d12.h 的取值常量与 WDK 头的枚举逐项相等：库在没有 WDK 头的档
- * （编码探针、普通单测档）里也要编，枚举值在库里另定，两边由这里的编译期断言
- * 锁住（编码实现包同样断言）。 */
+/* 换算头 d3d12_video_enc_map.h 的取值常量与 WDK 头的枚举逐项相等：换算头不含 WDK
+ * 头，枚举值在那里另定，两边由这里的编译期断言锁住（编码实现包同样断言）。 */
 _Static_assert((int)D3D12DDI_VIDEO_ENCODER_PROFILE_H264_0080_MAIN ==
                   (int)VENC_D3D12_H264_PROFILE_MAIN,
                "H.264 profile values match the encoder library");

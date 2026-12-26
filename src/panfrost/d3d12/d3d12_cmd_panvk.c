@@ -23,7 +23,7 @@
  *   VkQueryPipelineStatisticFlags 交下去，相等由下面的编译期断言核对。
  *   改状态的间接派发一项的补丁描述是例外：前端的结构经 d3d12_panvk_istat_desc
  *   （d3d12_panvk_backend.h）逐字段换成 PanVK 一侧的，两份不要求布局相同。
- * - VkResult 折算成 HRESULT 按 d3d12_device.h 的规则：内存不足折算成
+ * - VkResult 折算成 HRESULT 按 d3d12_device_backend.h"命令"一节的规则：内存不足折算成
  *   E_OUTOFMEMORY，其余失败折算成 E_FAIL。失败原因由 PanVK 一侧写出，本文件
  *   只在设备或内部逻辑设备不在时写一行原因（与内存一节同一道检查）。
  * - 阶段与访问掩码（cmd_barrier 的四个 64 位参数）是 d3d12_cmd_rules.h 的
@@ -623,7 +623,8 @@ d3d12_panvk_cmd_set_predicate(struct d3d12_device *dev, void *cmdbuf,
       return E_FAIL;
 
    /* 谓词缓冲按不透明指针传：空句柄表示清掉谓词，此时 PanVK 一侧不看偏移与
-    * 覆盖位。快照由调用方在设之前解析进这块缓冲（d3d12_device.h 的"命令"一节）。 */
+    * 覆盖位。快照由调用方在设之前解析进这块缓冲（d3d12_device_backend.h 的"命令"
+    * 一节）。 */
    return d3d12_panvk_hr(panvk_d3d12_internal_cmd_set_predicate(
       dev->logical_device, cmdbuf, D3D12_PANVK_TO_VK(VkBuffer, buffer), offset,
       cover_meta));

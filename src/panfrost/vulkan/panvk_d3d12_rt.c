@@ -6,7 +6,7 @@
 /* 文档：D12-ADV-RT
  *
  * 后端表"光线追踪"一节的 PanVK 一侧（声明、调用规则与中立结构在 panvk_d3d12.h，
- * 后端表的一节在 d3d12_device.h）。D3D12 前端把 DDI 的输入核对并换成中立结构
+ * 后端表的一节在 d3d12_rt_backend.h）。D3D12 前端把 DDI 的输入核对并换成中立结构
  * （d3d12/d3d12_rt_rules.h），把目标、源与草稿的 GPU 地址经地址查找表
  * （d3d12/d3d12_va_map.h）换成"堆的 VkBuffer + 偏移"交下来；本文件把它们换成
  * Vulkan 的结构，调公共运行时与 PanVK 的构建、拷贝入口。
@@ -76,8 +76,10 @@
  * pan_bvh_compat_uuid，生成方法见 panvk_vX_acceleration_structure.c 的文件头，
  * GetDeviceAccelerationStructureCompatibilityKHR 用同一取值）。
  *
- * 本文件只被 D3D12 驱动调用，同时登记在 libpanvk 的源文件表里供内部接口单测
- * 链接。Vulkan 驱动那一档没有调用方，行为不因本文件改变。
+ * 本文件只被 D3D12 驱动调用，编进 d3d12/meson.build 的 d3d12_panvk_dev，不进
+ * libpanvk（Vulkan 驱动那一档的编译单元一个也不多）；内部接口单测经
+ * d3d12_panvk_dev_link 链接它。不加架构条件：经分发表调用，不读按架构展开的成员，
+ * 因此编进不定义 PAN_ARCH 的那一份。
  */
 
 #include <inttypes.h>

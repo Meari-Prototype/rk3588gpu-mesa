@@ -5,8 +5,8 @@
 
 /*
  * VideoAv1State.h --
- *    AV1 解码器状态的纯逻辑。解码器公共层（vcore_decode.cpp，D3D11 与 D3D9
- *    两侧共用）的建块与结束帧用本头做七件事：
+ *    AV1 解码器状态的纯逻辑。解码器公共层（D3D11 与 D3D9 两侧共用）的建块
+ *    （vcore_decode.cpp）与结束帧（vcore_decode_av1.cpp）用本头做七件事：
  *      1. 一帧的缓冲集合规则：图像参数一份（DXVA_PicParams_AV1）、tile 控制一份
  *         （n 项 DXVA_Tile_AV1，n 取 1～128）、码流一份；量化矩阵与其它类型拒绝。
  *         判定是各格式共用的一份（VideoDecoderState.h 的 CheckFrameBuffersFor）。
@@ -26,7 +26,7 @@
  *      7. 结束帧的组库输入：把图像参数、tile 表、表面表（各纹理号的内部参考地址
  *         与 CDF 副本指针）、码流、解码器级块与它的布局、两张 CDF 表与输出目标组装成
  *         VCODEC_AV1_BUILD_IN，并清好这一帧的写表。设备侧（取内部参考面、CDF
- *         副本、节点 2 上下文）在 vcore_decode.cpp。
+ *         副本、节点 2 上下文）在 vcore_decode_av1.cpp。
  *
  *    依赖：标准头、<windows.h>、<dxva.h>、主仓库 driver/ 的 rk3588gpu_wddm.h 与
  *    寄存器库的公开头 vcodec_av1.h（纯 C，头不带 extern "C"）。包含次序照

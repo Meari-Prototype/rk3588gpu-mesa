@@ -46,7 +46,8 @@
  * 后仍然开通道（更高版本可能加位）。
  *
  * 依赖：D3D12 的 DDI 头经 d3d12_adapter.h 一并引入；附件加载方式的常量在
- * d3d12_device.h（取值与 VkAttachmentLoadOp 相等）。不含 PanVK 与 kmod 的头
+ * d3d12_draw_types.h（取值与 VkAttachmentLoadOp 相等，纯头，本头不含
+ * d3d12_device.h）。不含 PanVK 与 kmod 的头
  * 文件，x64 档在电脑上单测。
  *
  * 文档：D12-X12-RPASS
@@ -56,7 +57,7 @@
 #define D3D12_RPASS_RULES_H
 
 #include "d3d12_adapter.h"
-#include "d3d12_device.h"
+#include "d3d12_draw_types.h"
 
 #include <stdbool.h>
 #include <stdint.h>

@@ -106,37 +106,47 @@ blend_print(const char *member, const void *object_ptr)
 {
    const struct d3d12_blend_state *state = object_ptr;
    const D3D12DDI_BLEND_DESC_0010 *desc = &state->desc;
+   void (*out)(const char *fmt, ...);
+   int key_line;
    unsigned i;
+
+   /* 整组（建成行、八个渲染目标行与"RT[1..7] are not used"行）一次判定：游戏
+    * 一局要建几百个 blend 状态（文明 6 一局这一组占 320 行），本进程前 8 个写
+    * 关键行，之后详细开关下写详细行、关闭时只计数（d3d12_log_first_n_wanted）。
+    * 组内不拆开判定，同一对象的几行级别相同。 */
+   if (!d3d12_log_first_n_wanted(member, "blend state", &key_line))
+      return;
+   out = key_line ? d3d12_log : d3d12_log_verbose;
 
    /* 八个渲染目标逐项写一行：全部字段写进一行会超过单行的字节预算，行会被
     * 截断，末尾的渲染目标因此丢字段。IndependentBlendEnable=0 时其余七项的
     * 取值不参与校验，照样写出，供开发板上核对运行时给的值。 */
-   d3d12_log("%s: blend state %p created: AlphaToCoverageEnable=%u, "
-             "IndependentBlendEnable=%u, render targets=%u, "
-             "LibraryReference.hLibrary=%p, PipelineIndex=%u",
-             member, (void *)state, (unsigned)desc->AlphaToCoverageEnable,
-             (unsigned)desc->IndependentBlendEnable,
-             (unsigned)D3D12DDI_SIMULTANEOUS_RENDER_TARGET_COUNT,
-             (void *)desc->LibraryReference.hLibrary.pDrvPrivate,
-             (unsigned)desc->LibraryReference.PipelineIndex);
+   out("%s: blend state %p created: AlphaToCoverageEnable=%u, "
+       "IndependentBlendEnable=%u, render targets=%u, "
+       "LibraryReference.hLibrary=%p, PipelineIndex=%u",
+       member, (void *)state, (unsigned)desc->AlphaToCoverageEnable,
+       (unsigned)desc->IndependentBlendEnable,
+       (unsigned)D3D12DDI_SIMULTANEOUS_RENDER_TARGET_COUNT,
+       (void *)desc->LibraryReference.hLibrary.pDrvPrivate,
+       (unsigned)desc->LibraryReference.PipelineIndex);
    for (i = 0; i < D3D12DDI_SIMULTANEOUS_RENDER_TARGET_COUNT; i++) {
       const D3D12DDI_RENDER_TARGET_BLEND_DESC *rt = &desc->RenderTarget[i];
 
-      d3d12_log("%s: blend state %p: RT[%u]: BlendEnable=%u, "
-                "LogicOpEnable=%u, SrcBlend=%u, DestBlend=%u, BlendOp=%u, "
-                "SrcBlendAlpha=%u, DestBlendAlpha=%u, BlendOpAlpha=%u, "
-                "LogicOp=%u, WriteMask=0x%02x",
-                member, (void *)state, i, (unsigned)rt->BlendEnable,
-                (unsigned)rt->LogicOpEnable, (unsigned)rt->SrcBlend,
-                (unsigned)rt->DestBlend, (unsigned)rt->BlendOp,
-                (unsigned)rt->SrcBlendAlpha, (unsigned)rt->DestBlendAlpha,
-                (unsigned)rt->BlendOpAlpha, (unsigned)rt->LogicOp,
-                (unsigned)rt->RenderTargetWriteMask);
+      out("%s: blend state %p: RT[%u]: BlendEnable=%u, "
+          "LogicOpEnable=%u, SrcBlend=%u, DestBlend=%u, BlendOp=%u, "
+          "SrcBlendAlpha=%u, DestBlendAlpha=%u, BlendOpAlpha=%u, "
+          "LogicOp=%u, WriteMask=0x%02x",
+          member, (void *)state, i, (unsigned)rt->BlendEnable,
+          (unsigned)rt->LogicOpEnable, (unsigned)rt->SrcBlend,
+          (unsigned)rt->DestBlend, (unsigned)rt->BlendOp,
+          (unsigned)rt->SrcBlendAlpha, (unsigned)rt->DestBlendAlpha,
+          (unsigned)rt->BlendOpAlpha, (unsigned)rt->LogicOp,
+          (unsigned)rt->RenderTargetWriteMask);
    }
    if (!desc->IndependentBlendEnable) {
-      d3d12_log("%s: blend state %p: RT[1..7] are not used, "
-                "IndependentBlendEnable=0 reuses the first render target entry",
-                member, (void *)state);
+      out("%s: blend state %p: RT[1..7] are not used, "
+          "IndependentBlendEnable=0 reuses the first render target entry",
+          member, (void *)state);
    }
 }
 

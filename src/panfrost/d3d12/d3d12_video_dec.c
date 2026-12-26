@@ -64,11 +64,6 @@ _Static_assert((unsigned)D3D12_VIDEO_DEC_STATUS_RATE_EXCEEDED ==
 static SRWLOCK video_dec_heap_registry_lock = SRWLOCK_INIT;
 static struct d3d12_video_decoder_heap *video_dec_heap_registry;
 
-/* 拆堆时放掉堆里的紧凑参考面（d3d12_video_dec_core.cpp 实现；那个文件是 C++，
- * 按 C 的链接名导出，声明写在这里）。 */
-void
-d3d12_video_dec_heap_surfaces_release(struct d3d12_video_decoder_heap *heap);
-
 /* 一次设备上的 profile 计划：与能力回答（d3d12_video_caps.c 的判定）同一组输入
  * 与同一个 C 外壳入口。能力一侧的计划是那个模块的私有量，这里按同一输入再算
  * 一遍，结果相同。设备没有适配器时计划全零（一行都不报）。 */

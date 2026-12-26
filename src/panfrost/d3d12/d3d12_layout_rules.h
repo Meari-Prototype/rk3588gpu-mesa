@@ -21,8 +21,10 @@
  * 则）：本头文件的函数都按收下的描述回答，调用前先校验。缓冲不换算（校
  * 验已拒）。只依赖 D3D12 DDI 头（经 d3d12_adapter.h 一并引入）、
  * d3d12_format.h 的格式换算、d3d12_texture_rules.h 的完整链级数与块几何、
- * d3d12_resource_rules.h 的分配信息初值，以及 util/format/u_format.h 的 sRGB
- * 判定；不含 PanVK 与 kmod 的头文件，x64 档在电脑上单测。
+ * d3d12_resource_rules.h 的分配信息初值、util/format/u_format.h 的 sRGB
+ * 判定，以及视频公共层的 VideoFormat.h 与 VideoFormatLayout.h（经它带进主仓库
+ * driver/ 的 rk_yuv420_layout.h 与契约头）；不含 PanVK 与 kmod 的头文件，x64 档在
+ * 电脑上单测。
  *
  * 文档：D12-TEX-LAYT
  */
@@ -36,10 +38,11 @@
 #include "d3d12_texture_rules.h"
 #include "d3d12_video_res.h"
 
-/* 视频平面格式的平面构成、布局（vfmtGetInfo、vfmtComputeD3d12Layout）与视图兼容
- * 表（vfmtFindView）。这三个表与公式是 D3D11、D3D9 与 D3D12 三个前端共用的唯一
- * 一份。 */
+/* 视频平面格式的平面构成（vfmtGetInfo）与视图兼容表（vfmtFindView）在
+ * VideoFormat.h；布局（vfmtComputeD3d12Layout）在 VideoFormatLayout.h。这三个
+ * 表与公式是 D3D11、D3D9 与 D3D12 三个前端共用的唯一一份。 */
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 #include <stdbool.h>
 #include <stdint.h>

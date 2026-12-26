@@ -63,8 +63,12 @@ static const struct debug_control debug_control[] = {
    { NULL, },
 };
 
+/* T450 的直方图类型与读点只在 Windows 上有（wsi_common_win32_rules.h，wsi_common.h
+ * 在 _WIN32 下包含）；别的平台上打点宏什么也不做，只把起点时刻消费掉，免得未用
+ * 变量告警。 */
+#ifdef _WIN32
 /* MESA_VK_WSI_DEBUG=t450：一次 vkQueuePresentKHR 里公共层自己花掉的两段。呈现调用
- * 的其余时间在驱动那一侧（wsi_common_win32.cpp 的同名读点），探针的 seg=present
+ * 的其余时间在驱动那一侧（wsi_win32_d3d11.cpp 的同名读点），探针的 seg=present
  * 减掉这两段与驱动那一侧的 total，剩下的才是 wsi_common_queue_present 里的记账与
  * 信号量准备。
  *
@@ -87,7 +91,7 @@ static const char *const wsi_t450_common_name[WSI_T450_COMMON_COUNT] = {
 };
 
 /* 公共层两段的分布：与链级的那些行同形（X-T450 pres=<段名> at=common …）。
- * 由 wsi_common_win32.cpp 的 wsi_win32_t450_emit 在每次打链级读数时一起调。 */
+ * 由 wsi_win32_d3d11.cpp 的 wsi_win32_t450_emit 在每次打链级读数时一起调。 */
 void
 wsi_t450_common_emit(void)
 {
@@ -114,6 +118,9 @@ wsi_t450_common_emit(void)
          wsi_win32_t450_add(&wsi_t450_common[(slice)],                         \
                             (os_time_get_nano() - (t0)) / 1000);               \
    } while (0)
+#else
+#define WSI_T450_COMMON_MARK(slice, t0) ((void)(t0))
+#endif /* _WIN32 */
 
 static bool present_false(VkPhysicalDevice pdevice, int fd) {
    return false;

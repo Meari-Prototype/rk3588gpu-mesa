@@ -15,15 +15,21 @@
 /* Win32 交换链的呈现标识与呈现等待的纯判定：呈现环、延迟记账与限速、等待一
  * 轮的判定、截止时刻与一轮等待的时长。
  *
+ * 建成的合成链都带帧延迟等待对象，由这里的延迟记账限住排队深度，与是否启用
+ * 呈现等待无关：带这个标志的链 Present1 不限速，每帧在取即时上下文的锁之前
+ * 限流，Present1 在锁里只做一次不阻塞的入列。只有等待对象建不出、建链退回不
+ * 带标志的合成链不限流，仍由 DXGI 隐式限速（见 wsi_win32_comp_pacing_for）。
+ *
  * 一帧完成的依据有三种来源，建链时定下、之后不再变：
  *
- *   LATENCY      启用呈现等待的合成链。帧延迟等待对象每次置位对应一次成功的
- *                Present1，所以“置位次数”就是离开 DXGI 队列的帧数；带这个
- *                标志的链 Present1 不限速，排队深度由这里的延迟记账限住。
+ *   LATENCY      启用呈现等待、带帧延迟等待对象的合成链。等待对象每次置位对应
+ *                一次成功的 Present1，所以“置位次数”就是离开 DXGI 队列的帧数。
  *   FRAME_STATS  启用呈现等待的独占链。IDXGISwapChain::GetFrameStatistics 的
  *                PresentCount 到达这一帧的 GetLastPresentCount 时算完成。独占
  *                链不能用帧延迟等待对象（DXGI 的这个标志在独占全屏下不支持），
  *                最小化或被盖住时 PresentCount 会停住，由后面的窗口状态判定。
+ *                没开呈现等待的合成链，以及建链退回不带标志的合成链，也记这个
+ *                来源；前者不登记完成，来源只影响等待入口在这种链上的判定。
  *   IMMEDIATE    软件路线。GDI 呈现返回即上屏，不再有等待的一轮。
  *
  * 链内的键是 32 位的呈现计数（或 PresentCount），会回绕；呈现标识是 64 位，
@@ -282,6 +288,33 @@ enum wsi_win32_pwait_source {
    WSI_WIN32_PWAIT_SOURCE_FRAME_STATS,
    WSI_WIN32_PWAIT_SOURCE_IMMEDIATE,
 };
+
+/* 合成交换链建成之后的两项取值，建链时定下、之后不再变：
+ *   throttle  带帧延迟等待对象：每帧在取即时上下文的锁之前由
+ *             wsi_win32_latency_throttle 限住排队深度，Present1 在锁里只做一次
+ *             不阻塞的入列；
+ *   source    一帧完成的来源：启用呈现等待且带等待对象为 LATENCY，否则
+ *             FRAME_STATS（没开呈现等待的链不登记完成，来源只影响等待入口在这种
+ *             链上的判定，与改前相同）。
+ * waitable_ok 为真表示带标志建链、取 IDXGISwapChain2、设最大延迟、取句柄四步都
+ * 成功。 */
+struct wsi_win32_comp_pacing {
+   bool throttle;
+   enum wsi_win32_pwait_source source;
+};
+
+static inline struct wsi_win32_comp_pacing
+wsi_win32_comp_pacing_for(bool present_wait, bool waitable_ok)
+{
+   struct wsi_win32_comp_pacing pacing;
+
+   pacing.throttle = waitable_ok;
+   pacing.source = present_wait && waitable_ok ?
+                   WSI_WIN32_PWAIT_SOURCE_LATENCY :
+                   WSI_WIN32_PWAIT_SOURCE_FRAME_STATS;
+
+   return pacing;
+}
 
 /* 窗口状态。窗口最小化或被完全遮住时客户区为空，独占链的 PresentCount 停住；
  * 合成链带等待对象时照样置位，所以两者只在 FRAME_STATS 来源上区别对待。 */

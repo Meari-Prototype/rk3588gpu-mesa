@@ -30,9 +30,12 @@
  * 绑定布局入口（下方的 create 与 destroy）建四套描述符集布局：第 0 套是
  * CBV/SRV/UAV 堆（可变类型，个数 1,000,000）、第 1 套是采样器堆（个数 4080）、
  * 第 2 套是与堆同下标的辅助数组（一个 SSBO）、第 3 套是静态采样器集合（2032
- * 个绑定，每个绑定 1 个采样器）。前两套的个数取自
- * ../d3d12/d3d12_bind_layout.h，与建描述符堆的上限、能力 1082 的回答是同一组宏；
- * 第 3 套的绑定个数与根签名的静态采样器上限一致（同一头文件的注释）。
+ * 个绑定，每个绑定 1 个采样器）。前两套的个数取 panvk_d3d12.h 的
+ * PANVK_D3D12_MAX_SHADER_VISIBLE_VIEWS 与 _SAMPLERS：它们与前端建描述符堆的上限、
+ * 能力 1082 的回答所用的 D3D12_BIND_MAX_SHADER_VISIBLE_*（d3d12_bind_layout.h）
+ * 同值，相等由桥 d3d12_shader_panvk.c 的 static_assert 核对，本文件不包含前端的头；
+ * 第 3 套的绑定个数与根签名的静态采样器上限一致（PANVK_D3D12_STATIC_SAMPLER_
+ * BINDINGS，同样在桥里核对）。
  * 建之前经设备的 GetDescriptorSetLayoutSupport 核对每一套，不支持时写套号、
  * 类型与个数。四套的字节位置与范围映射写在模块文档
  * rk3588gpu-win/docs/d3d12/shaders/resource-lowering/。
@@ -79,9 +82,6 @@
 
 #include "panvk_device.h"
 #include "panvk_shader.h"
-
-#include "../d3d12/d3d12_bind_layout.h"
-#include "../d3d12/d3d12_shader_comment.h"
 
 #ifdef PAN_WDDM
 
@@ -149,7 +149,9 @@ static uint32_t
  * 在 D3D12 描述符堆里的 6 种。UPDATE_AFTER_BIND 要求布局带上
  * UPDATE_AFTER_BIND_POOL 标志；PARTIALLY_BOUND 允许只填用到的下标；前两套的
  * 个数是布局允许的最大值（VARIABLE_DESCRIPTOR_COUNT），实际个数在建描述符集
- * 时给出，这两个个数就是着色器可见堆的上限（d3d12_bind_layout.h）。第 2 套
+ * 时给出，这两个个数就是着色器可见堆的上限（panvk_d3d12.h 的
+ * PANVK_D3D12_MAX_SHADER_VISIBLE_VIEWS / _SAMPLERS，与前端 d3d12_bind_layout.h
+ * 的同名上限相等，由 d3d12_shader_panvk.c 在编译期核对）。第 2 套
  * 只有 1 个描述符：辅助数组是这一个 SSBO 里的运行时数组。第 3 套是静态采样器
  * 集合：2032 个绑定、每个绑定 1 个采样器、不带标志，绑定号就是静态采样器在
  * 根签名里的序号；不带 VARIABLE_DESCRIPTOR_COUNT 是因为变长个数只落在最高号
@@ -191,14 +193,14 @@ struct panvk_d3d12_layout_spec {
 static const struct panvk_d3d12_layout_spec panvk_d3d12_layout_specs[] = {
    {
       .type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
-      .count = D3D12_BIND_MAX_SHADER_VISIBLE_VIEWS,
+      .count = PANVK_D3D12_MAX_SHADER_VISIBLE_VIEWS,
       .binding_count = 1,
       .binding_flags = PANVK_D3D12_LAYOUT_BINDING_FLAGS,
       .layout_flags = PANVK_D3D12_LAYOUT_FLAGS,
    },
    {
       .type = VK_DESCRIPTOR_TYPE_SAMPLER,
-      .count = D3D12_BIND_MAX_SHADER_VISIBLE_SAMPLERS,
+      .count = PANVK_D3D12_MAX_SHADER_VISIBLE_SAMPLERS,
       .binding_count = 1,
       .binding_flags = PANVK_D3D12_LAYOUT_BINDING_FLAGS,
       .layout_flags = PANVK_D3D12_LAYOUT_FLAGS,
@@ -774,8 +776,8 @@ panvk_d3d12_internal_shader_compile(
    struct panvk_device *device, VkShaderStageFlagBits stage,
    const void *spirv, size_t spirv_size, const char *entry_point,
    const struct panvk_d3d12_binding_layouts *binding_layouts,
-   uint32_t push_constant_size, struct panvk_shader **out_shader,
-   struct panvk_d3d12_shader_info *out_info)
+   uint32_t push_constant_size, bool capture_ir,
+   struct panvk_shader **out_shader, struct panvk_d3d12_shader_info *out_info)
 {
    /* 四套布局都必须是建好的句柄：编译时按它们算描述符集的信息，缺一套就会
     * 读到空指针。 */
@@ -842,9 +844,10 @@ panvk_d3d12_internal_shader_compile(
       .push_constant_ranges = &push_range,
    };
    /* 着色器注释的反汇编（模块文档 rk3588gpu-win/docs/d3d12/integration/capture-replay/）：
-    * 建管线状态之前把 RK_D3D12_SHADER_ASM 设成 "1" 时多留一份文本，PanVK 生成
-    * asm_str 并在反序列化时读回。快照在 OpenAdapter12 里读过一次。 */
-   if (d3d12_shader_comment_asm_capture_enabled())
+    * capture_ir 为真时多留一份文本，PanVK 生成 asm_str 并在反序列化时读回。取值
+    * 由调用方按参数给（D3D12 一侧是桥按 RK_D3D12_SHADER_ASM 的快照传），本入口
+    * 不读前端的状态。 */
+   if (capture_ir)
       info.flags |= VK_SHADER_CREATE_CAPTURE_INTERNAL_REPRESENTATIONS_BIT_MESA;
 
    /* state 传 NULL：没有管线状态，编译器按全动态的最保守口径编（vk_shader.h
@@ -895,6 +898,83 @@ panvk_d3d12_internal_shader_destroy(struct panvk_device *device,
    vk_shader_destroy(&device->vk, &shader->vk, NULL);
 }
 
+/* ---- 着色器摘要 --------------------------------------------------------------
+ *
+ * 把 D3D12 前端要读的着色器字段逐项复制成 struct panvk_d3d12_shader_summary
+ * （panvk_d3d12.h），前端因此不必按某个架构展开 panvk_shader.h。本文件按
+ * -DPAN_ARCH=10 编，读的偏移（变体数组、变体里的 info、cs、desc_info 与 bin_size）
+ * 在 v10、v12、v13 上相同，由 panvk_vX_d3d12_layout_check.c 在每个架构的 PanVK 库里
+ * 断言；软件变体 variants[PANVK_VS_VARIANT_SW] 的偏移随变体大小变，只在 v10 上对，
+ * 见那个文件的说明。 */
+
+/* 摘要的 varying 表与编译器的表同长、两项都能无损放进 uint32_t。 */
+static_assert(PANVK_D3D12_SHADER_SUMMARY_VARYINGS == PAN_MAX_VARYINGS,
+              "the summary varying tables have PAN_MAX_VARYINGS entries");
+static_assert(sizeof(gl_varying_slot) <= sizeof(uint32_t) &&
+                 sizeof(enum pipe_format) <= sizeof(uint32_t),
+              "a varying slot and a pipe format fit the summary entry");
+
+static void
+panvk_d3d12_summary_varyings(const struct pan_shader_varying *src,
+                             struct panvk_d3d12_shader_varying *dst)
+{
+   for (unsigned i = 0; i < PAN_MAX_VARYINGS; i++) {
+      dst[i].location = (uint32_t)src[i].location;
+      dst[i].format = (uint32_t)src[i].format;
+   }
+}
+
+void
+panvk_d3d12_internal_shader_summary(const struct panvk_shader *shader,
+                                    struct panvk_d3d12_shader_summary *out)
+{
+   const struct panvk_shader_variant *variant;
+
+   if (out == NULL)
+      return;
+   memset(out, 0, sizeof(*out));
+   if (shader == NULL)
+      return;
+
+   /* 每个阶段都至少有变体 0：计算阶段只有它（panvk_shader_only_variant），图形各段
+    * 的硬件变体也是它（panvk_shader_hw_variant）。 */
+   variant = panvk_shader_hw_variant(shader);
+   out->stage = (uint32_t)shader->vk.stage;
+   out->binary_size = variant->bin_size;
+   out->shared_size = variant->info.wls_size;
+   out->used_set_mask = variant->desc_info.used_set_mask;
+   out->writes_global = variant->info.writes_global;
+   out->varyings_noperspective = variant->info.varyings.noperspective;
+   panvk_d3d12_summary_varyings(variant->info.varyings.input,
+                                out->varyings_input);
+   panvk_d3d12_summary_varyings(variant->info.varyings.output,
+                                out->varyings_output);
+
+   /* info 的 vs/fs 与变体的 cs/fs 都是按阶段解释的联合，只读本阶段的那一支。 */
+   switch (shader->vk.stage) {
+   case MESA_SHADER_COMPUTE:
+      out->workgroup_x = variant->cs.local_size.x;
+      out->workgroup_y = variant->cs.local_size.y;
+      out->workgroup_z = variant->cs.local_size.z;
+      break;
+   case MESA_SHADER_VERTEX:
+      out->vertex_writes_point_size = variant->info.vs.writes_point_size;
+      out->vertex_software_binary_size =
+         shader->variants[PANVK_VS_VARIANT_SW].bin_size;
+      break;
+   case MESA_SHADER_FRAGMENT:
+      out->fragment_writes_depth = variant->info.fs.writes_depth;
+      out->fragment_writes_stencil = variant->info.fs.writes_stencil;
+      out->fragment_writes_coverage = variant->info.fs.writes_coverage;
+      out->fragment_sample_shading = variant->info.fs.sample_shading;
+      out->fragment_early_fragment_tests =
+         variant->info.fs.early_fragment_tests;
+      break;
+   default:
+      break;
+   }
+}
+
 /* ---- 管线一节：着色器注释的逐段统计与反汇编 --------------------------------- */
 
 /* 一项可执行文件统计的值换成文本（按 VkPipelineExecutableStatisticKHR 的格式：
@@ -927,7 +1007,7 @@ panvk_d3d12_comment_stat_value(const VkPipelineExecutableStatisticKHR *stat,
 static VkResult
 panvk_d3d12_comment_stage_describe(struct panvk_device *device,
                                    struct vk_shader *shader,
-                                   struct d3d12_shader_comment_sink *sink,
+                                   struct panvk_d3d12_comment_sink *sink,
                                    const char *stage_name)
 {
    const struct vk_shader_ops *ops = shader->ops;
@@ -960,6 +1040,9 @@ panvk_d3d12_comment_stage_describe(struct panvk_device *device,
       stats = calloc(count, sizeof(*stats));
       if (stats == NULL)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      /* 第二次调用的计数是数组的容量（VK_OUTARRAY 按它写），交回时改成写了几项；
+       * 传 0 时一项也不写、回 VK_INCOMPLETE。 */
+      filled = count;
       result = ops->get_executable_statistics(&device->vk, shader, 0, &filled,
                                               stats);
       if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
@@ -993,6 +1076,8 @@ panvk_d3d12_comment_stage_describe(struct panvk_device *device,
       irs = calloc(count, sizeof(*irs));
       if (irs == NULL)
          return VK_ERROR_OUT_OF_HOST_MEMORY;
+      /* 同上：容量是 count。第三次调用沿用这次交回的项数。 */
+      filled = count;
       result = ops->get_executable_internal_representations(
          &device->vk, shader, 0, &filled, irs);
       if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
@@ -1033,8 +1118,8 @@ panvk_d3d12_comment_stage_describe(struct panvk_device *device,
 VkResult
 panvk_d3d12_internal_pipeline_describe(
    struct panvk_device *device,
-   const struct d3d12_shader_comment_pipeline *pipeline,
-   struct d3d12_shader_comment_sink *sink)
+   const struct panvk_d3d12_comment_pipeline *pipeline,
+   struct panvk_d3d12_comment_sink *sink)
 {
    unsigned i;
 
@@ -1055,7 +1140,7 @@ panvk_d3d12_internal_pipeline_describe(
    }
 
    for (i = 0; i < pipeline->stage_count; i++) {
-      const struct d3d12_shader_comment_stage *stage = &pipeline->stages[i];
+      const struct panvk_d3d12_comment_stage *stage = &pipeline->stages[i];
       const char *name = stage->name != NULL ? stage->name : "(unnamed)";
       struct panvk_shader *shader = stage->shader;
       VkResult result;

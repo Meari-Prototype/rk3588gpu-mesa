@@ -41,6 +41,7 @@
  */
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_cmd_predicate.h"
@@ -1938,6 +1939,7 @@ struct rec_push {
 #define REC_PARAMS_BYTES 4096
 
 static struct d3d12_device_backend rec_backend;
+static struct d3d12_cmd_backend rec_cmd;
 static int rec_backend_ready;
 static struct rec_push rec_pushes[REC_PUSH_CALLS];
 static unsigned rec_push_count;
@@ -1964,7 +1966,7 @@ rec_capture_push_root(struct d3d12_device *dev, void *cmdbuf, uint32_t stages,
       rec_pushes[rec_push_count].pass = vp->pass;
       ++rec_push_count;
    }
-   return d3d12_fake_backend_table()->cmd_push_root(dev, cmdbuf, stages, push,
+   return d3d12_fake_backend_table()->cmd->cmd_push_root(dev, cmdbuf, stages, push,
                                                    dwords);
 }
 
@@ -1976,7 +1978,7 @@ rec_capture_update_buffer(struct d3d12_device *dev, void *cmdbuf, void *buffer,
       memcpy(rec_params, data, (size_t)size);
       rec_params_size = size;
    }
-   return d3d12_fake_backend_table()->cmd_update_buffer(dev, cmdbuf, buffer,
+   return d3d12_fake_backend_table()->cmd->cmd_update_buffer(dev, cmdbuf, buffer,
                                                       offset, size, data);
 }
 
@@ -1986,8 +1988,10 @@ rec_backend_table(void)
 {
    if (!rec_backend_ready) {
       rec_backend = *d3d12_fake_backend_table();
-      rec_backend.cmd_push_root = rec_capture_push_root;
-      rec_backend.cmd_update_buffer = rec_capture_update_buffer;
+      rec_cmd = *rec_backend.cmd;
+      rec_cmd.cmd_push_root = rec_capture_push_root;
+      rec_cmd.cmd_update_buffer = rec_capture_update_buffer;
+      rec_backend.cmd = &rec_cmd;
       rec_backend_ready = 1;
    }
    return &rec_backend;

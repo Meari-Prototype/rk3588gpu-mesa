@@ -100,9 +100,9 @@ panvk_emit_prims_generated_direct_add(struct cs_builder *b,
 #include "panvk_cmd_tess_indirect.h"
 #include "panvk_cmd_tess_params.h"
 #include "panvk_cmd_ts.h"
-/* rk3588gpu-win: D3D12 的强制采样数照这个头的三个纯函数填帧缓冲描述符、采样位置表与
+/* rk3588gpu-win: D3D12 的强制采样数照这个头的四个纯函数填帧缓冲描述符、采样位置表与
  * 绘制描述符；取值只由 D3D12 的入口设，Vulkan 驱动那一档恒为 0。 */
-#include "panvk_d3d12.h"
+#include "panvk_d3d12_core.h"
 #include "panvk_device.h"
 #include "panvk_draw_set_mask.h"
 #include "panvk_entrypoints.h"
@@ -116,6 +116,7 @@ panvk_emit_prims_generated_direct_add(struct cs_builder *b,
 #include "panvk_query_pool.h"
 #include "panvk_shader.h"
 #include "panvk_tess.h"
+#include "panvk_tiler_oom_diag.h"
 #include "panvk_tls_layout.h"
 #include "panvk_tracepoints.h"
 #include "panvk_view_index.h"
@@ -6537,6 +6538,10 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
    ++cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].relative_sync_point;
 }
 
+/* 单测钩子（tests/panvk_query_ts_mask_test.c 自带同一原型、按架构名调用）：定义前
+ * 先声明一次，Linux 档的 -Werror=missing-prototypes 才不拒绝这个外部定义。 */
+void panvk_per_arch(cmd_flush_tiling_for_test)(struct panvk_cmd_buffer *cmdbuf);
+
 void
 panvk_per_arch(cmd_flush_tiling_for_test)(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -6661,6 +6666,56 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
               TILER_OOM_CTX_FIELD_OFFSET(layer_count));
 
    cs_flush_stores(b);
+}
+
+/* 通道末尾的诊断（PANVK_DEBUG=tiler_oom_diag，ISS-VK-CMD-GFX-T560 的一次性探针；布局见
+ * panvk_tiler_oom_diag.h 的通道末尾小环）：发生过增量渲染的通道在最后一遍
+ * RUN_FRAGMENT 之前取小环的一格，写最近一轮的轮序号（上下文 diag_seq 减一）。返回
+ * 时 slot 是这一格的地址，调用方在 RUN_FRAGMENT 前后写 t_last_issue 与 t_last_done。
+ * 只用 14～17 号暂存寄存器（增量渲染一支的复制与发作业用 0～13 号）。小环的头在
+ * 缓冲里：剩余格数为 0 时写指针回到第 0 格。开关关时不调用，命令流不变。 */
+static struct cs_index
+emit_tiler_oom_diag_last_slot(struct cs_builder *b)
+{
+   struct cs_index hdr = cs_scratch_reg64(b, 14);
+   struct cs_index seq = cs_scratch_reg32(b, 14);
+   struct cs_index slots_left = cs_scratch_reg32(b, 16);
+   struct cs_index slot = cs_scratch_reg64(b, 16);
+   const int hdr_to_slot0 = (int)(PANVK_TILER_OOM_DIAG_LAST_OFFSET -
+                                  PANVK_TILER_OOM_DIAG_LAST_HDR_OFFSET);
+
+   cs_load64_to(b, hdr, cs_subqueue_ctx_reg(b),
+                TILER_OOM_CTX_FIELD_OFFSET(diag_base));
+   cs_add64(b, hdr, hdr, PANVK_TILER_OOM_DIAG_LAST_HDR_OFFSET);
+   cs_load32_to(b, slots_left, hdr,
+                offsetof(struct panvk_tiler_oom_diag_last_hdr, slots_left));
+   cs_if(b, MALI_CS_CONDITION_EQUAL, slots_left) {
+      /* 回到第 0 格：next = 头 + hdr_to_slot0。用 hdr 本身算出再写回头里。 */
+      cs_move32_to(b, slots_left, PANVK_TILER_OOM_DIAG_LAST_SLOTS);
+      cs_add64(b, hdr, hdr, hdr_to_slot0);
+      cs_store64(b, hdr, hdr,
+                 -hdr_to_slot0 +
+                    (int)offsetof(struct panvk_tiler_oom_diag_last_hdr, next));
+      cs_flush_stores(b);
+      cs_add64(b, hdr, hdr, -hdr_to_slot0);
+   }
+   cs_add32(b, slots_left, slots_left, -1);
+   cs_store32(b, slots_left, hdr,
+              offsetof(struct panvk_tiler_oom_diag_last_hdr, slots_left));
+   cs_flush_stores(b);
+   /* slots_left 与 slot 共用 16 号寄存器：剩余格数写回之后再装写指针。 */
+   cs_load64_to(b, slot, hdr, offsetof(struct panvk_tiler_oom_diag_last_hdr, next));
+   cs_add64(b, slot, slot, sizeof(struct panvk_tiler_oom_diag_last));
+   cs_store64(b, slot, hdr, offsetof(struct panvk_tiler_oom_diag_last_hdr, next));
+   cs_flush_stores(b);
+   cs_add64(b, slot, slot, -(int)sizeof(struct panvk_tiler_oom_diag_last));
+   /* hdr 用完：14 号改装最近一轮的轮序号。 */
+   cs_load32_to(b, seq, cs_subqueue_ctx_reg(b),
+                TILER_OOM_CTX_FIELD_OFFSET(diag_seq));
+   cs_add32(b, seq, seq, -1);
+   cs_store32(b, seq, slot, offsetof(struct panvk_tiler_oom_diag_last, seq));
+   cs_flush_stores(b);
+   return slot;
 }
 
 static VkResult
@@ -6796,13 +6851,31 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
                    TILER_OOM_CTX_FIELD_OFFSET(ir_descs) +
                       sizeof(uint64_t) * PANVK_IR_LAST_PASS);
 
+      /* 通道末尾的诊断（PANVK_DEBUG=tiler_oom_diag）：最后一遍片元作业前后各一个
+       * GPU 时间戳，带最近一轮增量渲染的轮序号。开关关时不发这些指令。 */
+      const bool oom_diag = PANVK_DEBUG(TILER_OOM_DIAG);
+      struct cs_index last_slot = cs_scratch_reg64(b, 16);
+      if (oom_diag)
+         last_slot = emit_tiler_oom_diag_last_slot(b);
+
       if (enabled_layer_count <= 1) {
          panvk_per_arch(cs_copy_ir_fbd)(b, has_zs_ext, rt_count,
                                         layer_fbd_ptr_reg, ir_fbd_ptr_reg,
                                         scratch_fbd_ptr_reg, scratch_regs);
 
+         if (oom_diag)
+            cs_store_state(b, last_slot,
+                           offsetof(struct panvk_tiler_oom_diag_last, t_last_issue),
+                           MALI_CS_STATE_TIMESTAMP, cs_now());
          cs_trace_run_fragment(b, tracing_ctx, run_fragment_regs, false,
                                MALI_TILE_RENDER_ORDER_Z_ORDER);
+         /* 片元作业做完时记（延迟到全部迭代槽，不挡后面的命令流）。 */
+         if (oom_diag)
+            cs_store_state(b, last_slot,
+                           offsetof(struct panvk_tiler_oom_diag_last, t_last_done),
+                           MALI_CS_STATE_TIMESTAMP,
+                           cs_defer(dev->csf.sb.all_iters_mask,
+                                    SB_ID(DEFERRED_SYNC)));
       } else {
          cs_move32_to(b, layer_count, enabled_layer_count);
          cs_while(b, MALI_CS_CONDITION_GREATER, layer_count) {
@@ -6812,6 +6885,11 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
                                            layer_fbd_ptr_reg, ir_fbd_ptr_reg,
                                            scratch_fbd_ptr_reg, scratch_regs);
 
+            /* 诊断：多层通道留最后一层的两个时间戳。 */
+            if (oom_diag)
+               cs_store_state(b, last_slot,
+                              offsetof(struct panvk_tiler_oom_diag_last, t_last_issue),
+                              MALI_CS_STATE_TIMESTAMP, cs_now());
             cs_trace_run_fragment(b, tracing_ctx, run_fragment_regs, false,
                                   MALI_TILE_RENDER_ORDER_Z_ORDER);
 
@@ -6821,6 +6899,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
 
             /* Serialize run fragments since we reuse FBD for the runs */
             cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+            if (oom_diag)
+               cs_store_state(b, last_slot,
+                              offsetof(struct panvk_tiler_oom_diag_last, t_last_done),
+                              MALI_CS_STATE_TIMESTAMP, cs_now());
          }
       }
    }
@@ -7051,6 +7133,11 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
 
    return VK_SUCCESS;
 }
+
+/* 单测钩子（tests/panvk_query_ts_mask_test.c 自带同一原型、按架构名调用）：定义前
+ * 先声明一次，Linux 档的 -Werror=missing-prototypes 才不拒绝这个外部定义。 */
+VkResult panvk_per_arch(cmd_issue_fragment_jobs_for_test)(
+   struct panvk_cmd_buffer *cmdbuf);
 
 VkResult
 panvk_per_arch(cmd_issue_fragment_jobs_for_test)(

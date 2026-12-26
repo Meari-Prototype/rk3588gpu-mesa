@@ -10,7 +10,7 @@
  *
  * pfnDispatch（命令列表表下标 4，_0000 版原型：列表句柄加三维组数）按
  * d3d12_cmd_dispatch.h 写的次序处理：录制态核对与设备、命令缓冲取自命令列表
- * 一方（d3d12_cmd_list.c 的派发入口）；管线状态的编译结果与根签名摘要取自
+ * 一方（d3d12_cmd_list_state.c 的派发入口）；管线状态的编译结果与根签名摘要取自
  * 管线状态一方（d3d12_pipeline.h 的两个只读查询）；根参数上传走
  * d3d12_cmd_root.c 的 d3d12_root_apply_compute（堆代数决定绑定四套外部描述符
  * 集、脏标记与表偏移决定推常量，都经设备后端表）；着色器绑定与派发经设备后
@@ -35,6 +35,7 @@
 
 #include "d3d12_cmd_dispatch.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_bundle.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
@@ -149,7 +150,7 @@ d3d12_cmd_compute_apply(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
     * 管线状态，或内部计算着色器刚派过）绑编译结果，成功后记账。 */
    if (d3d12_cmd_list_compute_bound(list) == compute->pipeline)
       return true;
-   if (dev->backend == NULL || dev->backend->cmd_bind_compute_shader == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_bind_compute_shader == NULL) {
       d3d12_log_once(entry, "compute no shader bind backend",
                      "%s: command list %p: this build has no shader bind "
                      "backend, the %s is not recorded",
@@ -157,7 +158,7 @@ d3d12_cmd_compute_apply(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_bind_compute_shader(dev, cmdbuf, compute->shader);
+   hr = dev->backend->cmd->cmd_bind_compute_shader(dev, cmdbuf, compute->shader);
    if (FAILED(hr)) {
       d3d12_log_once(entry, "compute bind shader failed",
                      "%s: command list %p: backend cmd_bind_compute_shader "
@@ -188,7 +189,7 @@ dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
                                 cmdbuf, compute))
       return;
 
-   if (dev->backend == NULL || dev->backend->cmd_dispatch == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_dispatch == NULL) {
       D3D12_LOG_ONCE("no dispatch backend",
                      "%s: command list %p: this build has no dispatch backend, "
                      "the dispatch is not recorded",
@@ -196,7 +197,7 @@ dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_dispatch(dev, cmdbuf, ThreadGroupCountX,
+   hr = dev->backend->cmd->cmd_dispatch(dev, cmdbuf, ThreadGroupCountX,
                                    ThreadGroupCountY, ThreadGroupCountZ);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("backend dispatch failed",

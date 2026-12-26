@@ -1077,6 +1077,68 @@ test_xport_safety(void)
    }
 }
 
+/* 传输表尾四项（kind、caps、dev_destroyed、ctx_lookup）的取值。kmod 按这四项判
+ * 驻留管理、共享栅栏、拆设备时摘登记与按组号查运行时上下文，不再比较表的地址；
+ * 回调传输与 KMT 传输各核一遍（KMT 表取自 libpankmod_lib）。 */
+static void
+test_xport_table_fields(void)
+{
+   CHECK(pan_wddm_xport_d3dddi.kind == PAN_WDDM_KMOD_XPORT_D3DDDI);
+   CHECK(pan_wddm_xport_d3dddi.caps ==
+         (PAN_WDDM_XPORT_CAP_RESIDENCY | PAN_WDDM_XPORT_CAP_NO_SHARED_FENCE));
+   CHECK(pan_wddm_xport_d3dddi.dev_destroyed ==
+         pan_wddm_xport_d3dddi_dev_destroyed);
+   CHECK(pan_wddm_xport_d3dddi.ctx_lookup == pan_wddm_xport_d3dddi_ctx_lookup);
+
+   CHECK(pan_wddm_xport_kmt.kind == PAN_WDDM_KMOD_XPORT_KMT);
+   CHECK(pan_wddm_xport_kmt.caps == 0);
+   CHECK(pan_wddm_xport_kmt.dev_destroyed == NULL);
+   CHECK(pan_wddm_xport_kmt.ctx_lookup == NULL);
+}
+
+/* 开不开驻留管理只看 caps 位，传输种类只看 kind 项（表里没填按 OTHER）。现有用例
+ * 没有一处读 resid_enabled 或 pan_wddm_kmod_dev_xport_kind，这里补上：回调传输
+ * 建的设备开驻留、报 D3DDDI；同一张表的拷贝只清 caps 时不开驻留、仍报 D3DDDI；
+ * 再清 kind 时报 OTHER。拷贝建的设备与 rt_dev 共用同一个传输上下文，拷贝的
+ * dev_destroyed 清成 NULL，拆它时不摘 rt_dev 在呈现登记表里的那一项。 */
+static void
+test_xport_table_dispatch(void)
+{
+   struct pan_kmod_dev *rt_dev, *cp_dev;
+   struct pan_wddm_xport xp_copy;
+   void *xctx = NULL;
+
+   CHECK(pan_wddm_kmod_dev_xport_kind(NULL) == PAN_WDDM_KMOD_XPORT_NONE);
+
+   fake_reset();
+   kt_fill();
+   rt_dev = pan_wddm_kmod_dev_create_from_rt(FAKE_RT_ADAPTER, FAKE_RT_DEVICE,
+                                             &kt_fake, NULL, &xctx, 0, NULL);
+   CHECK(rt_dev && xctx);
+   if (!rt_dev)
+      return;
+   CHECK(to_wddm_dev(rt_dev)->resid_enabled);
+   CHECK(pan_wddm_kmod_dev_xport_kind(rt_dev) == PAN_WDDM_KMOD_XPORT_D3DDDI);
+
+   memcpy(&xp_copy, &pan_wddm_xport_d3dddi, sizeof(xp_copy));
+   xp_copy.caps = 0;
+   xp_copy.dev_destroyed = NULL;
+   cp_dev = pan_wddm_kmod_dev_create_with_xport(&xp_copy, xctx, 0, 0, 0, 0,
+                                                rt_dev->allocator);
+   CHECK(cp_dev != NULL);
+   if (cp_dev) {
+      CHECK(!to_wddm_dev(cp_dev)->resid_enabled);
+      CHECK(pan_wddm_kmod_dev_xport_kind(cp_dev) == PAN_WDDM_KMOD_XPORT_D3DDDI);
+      /* kind 清 0：按 OTHER（离线传输与单测假表的口径） */
+      xp_copy.kind = 0;
+      CHECK(pan_wddm_kmod_dev_xport_kind(cp_dev) == PAN_WDDM_KMOD_XPORT_OTHER);
+      pan_kmod_dev_destroy(cp_dev);
+   }
+
+   pan_kmod_dev_destroy(rt_dev);
+   pan_wddm_xport_d3dddi_ctx_free(xctx);
+}
+
 int
 main(void)
 {
@@ -1109,6 +1171,9 @@ main(void)
       { (HRESULT)0x887A0007L, (int)0xC00002B6L },
       { (HRESULT)0x887A0020L, (int)0xC00002B6L },
    };
+
+   /* 0. 传输表尾四项的取值 */
+   test_xport_table_fields();
 
    /* 1. 折算表：S_OK / E_PENDING / 6 码 / 其余 */
    for (unsigned i = 0; i < ARRAY_SIZE(folds); i++)
@@ -2374,6 +2439,9 @@ main(void)
 
    /* 回调表完整性、上下文/硬件队列失败回滚与销毁计数 */
    test_xport_safety();
+
+   /* 驻留管理与传输种类按表尾的 caps、kind 判 */
+   test_xport_table_dispatch();
 
    printf("pan_wddm_xport_d3dddi_test: %s (%d checks failed)\n",
           fails ? "FAIL" : "PASS", fails);

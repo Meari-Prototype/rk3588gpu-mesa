@@ -33,7 +33,7 @@
  *   - 开发板实测值（rk3588gpu-win/docs/umd-common/kmod-win/sync/platform.md）：栅栏已执行到 141、
  *     排着 274 时主机发 228，回 0xC000000D；带 AllowFenceRewind 时接受。提交收尾的
  *     各组取 141 作提交前的 VM 点、274 作提交前的上下文点。
- *   - 拆上下文之前的有限等待取 pan_csf.c 的 CSF_CLEANUP_FAILED_WAIT_NS（5 秒，
+ *   - 拆上下文之前的有限等待取 pan_csf_wddm.h 的 CSF_CLEANUP_FAILED_WAIT_NS（5 秒，
  *     大于 TdrDelay 2 秒）。
  *   - TDR 饱和值 UINT64_MAX 取自 pan_wddm_fence.h 的 PAN_WDDM_FENCE_TDR_VALUE 说明。
  * 文档：CMP-FEAT-EXTM
@@ -793,7 +793,7 @@ test_reset_status_after_reinit(void)
 }
 
 /*
- * 拆上下文的次序。上下文记过提交失败时，清理只等有限的时间（pan_csf.c 的
+ * 拆上下文的次序。上下文记过提交失败时，清理只等有限的时间（pan_csf_wddm.h 的
  * CSF_CLEANUP_FAILED_WAIT_NS，5 秒），超时之后在途批可能仍在执行。内核销毁 tiler
  * heap 时立即释放全部块（driver/heap.c 的 RkgHeapDestroyLocked），不查是否仍在使用；
  * 销毁在槽的组时发 TERMINATE 并等固件应答（driver/group.c 的 RkgGroupDestroyWddm），

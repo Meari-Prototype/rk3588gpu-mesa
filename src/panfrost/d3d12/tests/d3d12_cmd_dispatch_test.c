@@ -56,6 +56,7 @@
 #include "d3d12_caps.h"
 #include "d3d12_ddi_areas.h"
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_dxil_program.h"
 #include "d3d12_fake_backend.h"
@@ -901,13 +902,16 @@ static void
 case_upload_failure(D3D12DDI_HROOTSIGNATURE h_const)
 {
    struct d3d12_device_backend fail_backend;
+   struct d3d12_cmd_backend fail_cmd;
    const struct d3d12_device_backend *saved = dev_mem.backend;
    const UINT constants[4] = { 1, 2, 3, 4 };
 
    d3d12_fake_backend_reset();
    sink_reset();
    fail_backend = *d3d12_fake_backend_table();
-   fail_backend.cmd_push_root = fail_cmd_push_root;
+   fail_cmd = *fail_backend.cmd;
+   fail_cmd.cmd_push_root = fail_cmd_push_root;
+   fail_backend.cmd = &fail_cmd;
    dev_mem.backend = &fail_backend;
 
    begin_recording();

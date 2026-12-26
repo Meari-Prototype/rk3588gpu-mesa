@@ -55,9 +55,10 @@
 
 #include "VideoVp9State.h"
 #include "VideoB10State.h" /* P010 解码纹理的布局与紧凑区（profile 2 的输出目标） */
+#include "VideoFormatLayout.h"
 
 /* 真实输入：三段一致性码流的逐帧图像参数、片控制与块大小常数（生成物，不改）。 */
-#include "../../../rockchip/vcodec/vcodec_vp9_vectors_data.h"
+#include "vcodec_vp9_vectors_data.h"
 
 #include <stdio.h>
 #include <stdlib.h>

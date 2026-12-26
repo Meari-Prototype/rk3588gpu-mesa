@@ -13,9 +13,9 @@
  * 数就是那一份算布局的实现：建方把实际用的属性记进描述块，打开方按描述块里的属
  * 性再算一次，两侧比较的就是同一个结构。
  *
- * 属性的取值照 gallium 导入 WDDM 分配的既有做法（pan_resource.c 的
- * panfrost_wddm_shared_linear_layout、panfrost_afbc_primary_layout 与
- * panfrost_resource_from_handle 的模板路线），与 PanVK 建图像时的缺省取值不同的
+ * 属性的取值照 gallium 导入 WDDM 分配的既有做法（pan_resource_wddm.c 的
+ * panfrost_wddm_shared_linear_layout、panfrost_afbc_primary_layout 与 pan_resource.c
+ * 的 panfrost_resource_from_handle 的模板路线），与 PanVK 建图像时的缺省取值不同的
  * 几项：
  *   - nr_samples 恒 1。WDDM 共享的提交纹理不带多重采样，PanVK 取图像自己的采样
  *     数。

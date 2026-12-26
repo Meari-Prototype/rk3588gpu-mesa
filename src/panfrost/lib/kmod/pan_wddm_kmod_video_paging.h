@@ -72,6 +72,10 @@
 
 #include "pan_wddm_fence.h"   /* struct pan_wddm_fence */
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct pan_kmod_dev;   /* 只当不透明句柄 */
 
 /* 表的容量，也是一次 GPU 等待至多带的对象数（D3DDDI_MAX_OBJECT_WAITED_ON）。记录
@@ -278,5 +282,9 @@ pan_wddm_kmod_video_note_paging(struct pan_kmod_dev *dev,
 void
 pan_wddm_kmod_video_forget_paging_fence(struct pan_kmod_dev *dev,
                                         uint32_t handle);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* PAN_WDDM */

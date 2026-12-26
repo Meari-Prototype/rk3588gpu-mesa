@@ -116,13 +116,26 @@ if with_tests
     suite : ['zink'],
   )
 
+  # 按驱动取舍的纯函数单测（zink_driver_rules.h）：只编这一个 .c，只要 Vulkan 头。
+  test(
+    'zink_driver_rules_test',
+    executable(
+      'zink_driver_rules_test',
+      ['zink_driver_rules_test.c'],
+      include_directories : [inc_include],
+    ),
+    suite : ['zink'],
+  )
+
   # Windows 导出判定的纯函数单测：只编这一个 .c，不链 zink 库。
   test(
     'zink_export_win32_test',
     executable(
       'zink_export_win32_test',
       ['zink_export_win32_test.c'],
-      include_directories : [inc_gallium],
+      include_directories : [inc_gallium, inc_include],
+      # drm_fourcc.h 经 drm.h 在非 Linux 上要 <sys/ioccom.h>；GL 档不开 panthor-win，没有全局的替身头 -I，只给本测试加
+      c_args : host_machine.system() == 'windows' ? ['-I' + (shim_dir / 'include')] : [],
     ),
     suite : ['zink'],
   )

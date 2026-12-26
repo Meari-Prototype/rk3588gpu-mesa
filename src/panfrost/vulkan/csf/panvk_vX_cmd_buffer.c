@@ -299,38 +299,6 @@ cmdbuf_segmented_subqueues(const struct panvk_cmd_buffer *cmdbuf)
    return mask;
 }
 
-/* rk3588gpu-win：把这条流此前缺席的进度号增量补进它的进度号寄存器。空流在
- * flush_sync_points 里被跳过、增量记在 pending_progress_sync 中；这条流第一次要
- * 发等待或真实工作时先补上，之后等待的目标点才算得对。 */
-static void
-emit_pending_progress_sync(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
-{
-   struct panvk_cs_state *cs_state = &cmdbuf->state.cs[subqueue];
-   bool any = false;
-
-   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
-      any |= cs_state->pending_progress_sync[j] != 0;
-
-   if (!any)
-      return;
-
-   struct cs_builder *b = &cs_state->builder;
-
-   cs_update_progress_seqno(b) {
-      for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
-         int32_t rel = cs_state->pending_progress_sync[j];
-
-         if (!rel)
-            continue;
-
-         cs_add64(b, cs_progress_seqno_reg(b, j), cs_progress_seqno_reg(b, j),
-                  rel);
-         cmdbuf->state.progress_emitted[subqueue][j] += (uint64_t)rel;
-         cs_state->pending_progress_sync[j] = 0;
-      }
-   }
-}
-
 /**
  * Write all sync point updates to seqno registers and reset the relative sync
  * points to 0.
@@ -358,8 +326,9 @@ panvk_per_arch(cmd_flush_sync_points)(struct panvk_cmd_buffer *cmdbuf)
        * 会被 finish_cs 与提交路径当成一条要运行的流。增量攒进这条流的
        * pending_progress_sync，等它第一次启用时在 emit_pending_progress_sync 里补。
        * 命令缓冲结尾仍空着的子队列，其欠账由提交层的队列账本在下次出流前补成一条
-       * prelude 流（见 panvk_queue_progress）。 */
-      if (i != PANVK_SUBQUEUE_COMPUTE &&
+       * prelude 流（见 panvk_queue_progress）。三流模式（state.force_all_streams）
+       * 下照写，三条流都出。 */
+      if (i != PANVK_SUBQUEUE_COMPUTE && !cmdbuf->state.force_all_streams &&
           !panvk_sync_point_stream_needs_flush(
              cs_is_empty(b), (seg_subqueues & BITFIELD_BIT(i)) != 0)) {
          for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
@@ -403,10 +372,11 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
     * 屏障的源侧等待限定在本命令缓冲录过命令的子队列上（add_execution_dependency），
     * 查询收尾按 ts_written_sq_mask（finish_queries），时间戳清零只在要写的子队列上
     * （csf/panvk_vX_cmd_query.c）。含图形工作的命令缓冲三条流都有命令，行为与
-    * 改动前相同。cs_root_chunk_size 与提交路径都要求 cs_end 已经调用过，这里照调。 */
+    * 改动前相同。三流模式（D3D12 的 Blt 呈现）下照发：内核随后在 VT 的环上接着
+    * 跑 Blt。cs_root_chunk_size 与提交路径都要求 cs_end 已经调用过，这里照调。 */
    if (!panvk_cs_stream_needs_end(cs_is_empty(b),
-                                  (seg_subqueues & BITFIELD_BIT(subqueue)) !=
-                                     0)) {
+                                  (seg_subqueues & BITFIELD_BIT(subqueue)) != 0,
+                                  cmdbuf->state.force_all_streams)) {
       cs_end(&cmdbuf->state.cs[subqueue].builder);
       return;
    }
@@ -477,89 +447,6 @@ finish_cs(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
       subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_CMDBUF, &instr_info_cmdbuf);
 
    cs_end(&cmdbuf->state.cs[subqueue].builder);
-}
-
-/* rk3588gpu-win：把一个堆描述符单元的 base 补写成执行队列堆的起点、
- * bottom 清零。内核与参数块引用的都是这个单元（录制期地址已知），执行队列的堆
- * 录制期不知道，base 因此在执行时从子队列上下文取。清零写在使用 heap 的子队列
- * 上（顶点/分块）：几何与细分的计算都在它上面。清零之前不等前面的作业：它只写
- * 单元的 base 与 bottom、不写堆的内容，从堆分块的绘制各自先等再清（调用方的
- * force 语义）。
- */
-static void
-cmd_reset_poly_heap_cell(struct panvk_cmd_buffer *cmdbuf, uint64_t cell)
-{
-   panvk_per_arch(cmd_flush_pending_sync)(cmdbuf,
-                                          PANVK_SUBQUEUE_VERTEX_TILER);
-   struct cs_builder *b =
-      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
-   struct cs_index cell_addr = cs_scratch_reg64(b, 0);
-   struct cs_index heap_base = cs_scratch_reg64(b, 2);
-   struct cs_index zero = cs_scratch_reg32(b, 4);
-
-   cs_move64_to(b, cell_addr, cell);
-   cs_load64_to(b, heap_base, cs_subqueue_ctx_reg(b),
-                offsetof(struct panvk_cs_subqueue_context, poly_heap_buffer));
-   cs_store64(b, heap_base, cell_addr, offsetof(struct poly_heap, base));
-   cs_move32_to(b, zero, 0);
-   cs_store32(b, zero, cell_addr, offsetof(struct poly_heap, bottom));
-   cs_flush_stores(b);
-}
-
-uint64_t
-panvk_per_arch(cmd_poly_heap_cell)(struct panvk_cmd_buffer *cmdbuf)
-{
-   if (cmdbuf->state.poly_heap_cell)
-      return cmdbuf->state.poly_heap_cell;
-
-   struct pan_ptr mem = panvk_cmd_alloc_dev_mem(cmdbuf, desc,
-                                                sizeof(struct poly_heap), 16);
-   if (!mem.gpu)
-      return 0;
-
-   panvk_poly_heap_cell_init(mem.cpu, PANVK_POLY_HEAP_SIZE);
-
-   cmdbuf->state.poly_heap_cell = mem.gpu;
-   return mem.gpu;
-}
-
-/* rk3588gpu-win：第一次用到本命令缓冲的堆描述符单元。堆本身
- * 每条 GPU 队列一块（csf/panvk_vX_gpu_queue.c 建队列时分配），命令缓冲引用的是
- * 自己的单元；每个主命令缓冲第一次用到时把单元的 bottom 清零、base 从子队列
- * 上下文补写成执行队列堆的起点，前一次提交的分配不累积到这一次。
- *
- * 次级命令缓冲记录时不发这第一次清零：它可能先于主命令缓冲的其他绘制执行，
- * 清零会抹掉前面已经分出去的块。单元本身照分（内核与参数块引用它的地址，执行期
- * 才填 base），清零由主命令缓冲在执行它之前按这条单元补（CmdExecuteCommands）。
- *
- * force 为真时不管本命令缓冲是否用过都发清零：间接绘制与图元重启的每次绘制
- * 都从堆的起点分块，不清会一次一次累积到 64 MiB。次级命令缓冲里也发；调用方在
- * 它之前已经等过这条命令流上的上一次绘制，清零不会抹掉还在读的块。
- */
-VkResult
-panvk_per_arch(cmd_init_poly_heap)(struct panvk_cmd_buffer *cmdbuf, bool force)
-{
-   const bool secondary =
-      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
-   const struct panvk_poly_heap_init plan = panvk_poly_heap_init_plan(
-      cmdbuf->state.uses_poly_heap, force, secondary);
-
-   /* 已经用过 heap，也不必每次清 */
-   if (!plan.alloc_cell)
-      return VK_SUCCESS;
-
-   /* 次级命令缓冲记录期只推迟清零，单元照分：执行它的主命令缓冲要按这条单元清零与
-    * 补写 base，没有单元就无法执行（见 panvk_poly_heap.h） */
-   const uint64_t cell = panvk_per_arch(cmd_poly_heap_cell)(cmdbuf);
-   if (!cell)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   if (plan.reset_here)
-      cmd_reset_poly_heap_cell(cmdbuf, cell);
-
-   cmdbuf->state.uses_poly_heap = true;
-
-   return VK_SUCCESS;
 }
 
 static void
@@ -635,9 +522,12 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       finish_queries(cmdbuf);
 
    /* 注意：从未启用、也没有段的 VT/FRAG 上残留的 pending_wait/cache 到这里直接
-    * 丢弃是正确的——它们只是对空目标子队列的等待/缓存刷新，没有任何本命令缓冲
-    * 的工作会消费它们；有真实工作或事件命令时它们早已在 cmd_flush_pending_sync
-    * 里按顺序发出，不会静默丢失。 */
+    * 丢弃——它们只是对空目标子队列的等待/缓存刷新，没有任何本命令缓冲的工作会
+    * 消费它们；有真实工作或事件命令时它们早已在 cmd_flush_pending_sync 里按顺序
+    * 发出，不会静默丢失。这一条只在命令缓冲之后没有别的工作接在这条子队列的流
+    * 后面时成立：D3D12 的 Blt 呈现由内核在 VT 的环上接着跑 Blt，消费的正是 VT 上
+    * 的这些等待，那时命令缓冲置三流模式（state.force_all_streams），VT/FRAG 从
+    * 置上起不推迟，这里没有可丢的。 */
    emit_tls(cmdbuf);
    panvk_per_arch(cmd_flush_sync_points)(cmdbuf);
 
@@ -872,7 +762,7 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
     * TRANSFER 阶段同时被片元与计算子队列认领，收窄后片元那条边不再凭空造出空流；
     * 拷贝本身在计算子队列上执行，真正要等的那条边留着。含图形工作（或在渲染通道
     * 里、继承了渲染上下文）时一律不收窄：跨命令缓冲的图像与渲染通道 TRANSFER
-    * 同步照上游原样发。 */
+    * 同步照上游原样发。三流模式（state.force_all_streams）下也不收窄。 */
    const bool compute_only = !cmdbuf->state.has_gfx_work &&
                              !cmdbuf->state.gfx.render.tiler &&
                              !cmdbuf->state.gfx.render.in_render_pass &&
@@ -880,7 +770,8 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
    const uint32_t src_gate = is_event_wait
       ? BITFIELD_MASK(PANVK_SUBQUEUE_COUNT)
       : panvk_barrier_src_subqueue_gate(
-           compute_only, compute_only ? cmdbuf_live_subqueues(cmdbuf) : 0);
+           compute_only, compute_only ? cmdbuf_live_subqueues(cmdbuf) : 0,
+           cmdbuf->state.force_all_streams);
 
    add_execution_dependency(wait_masks, src.stages, dst.stages, src_gate,
                             is_event_wait);
@@ -1091,30 +982,6 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
-static void
-emit_cache_flush(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue,
-                 struct cs_builder *b,
-                 struct panvk_cache_flush_info cache_flush)
-{
-   struct cs_index flush_id = cs_scratch_reg32(b, 0);
-
-   panvk_per_arch(panvk_instr_begin_work)(
-      subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE);
-   cs_move32_to(b, flush_id, 0);
-   cs_flush_caches(b, cache_flush.l2, cache_flush.lsc, cache_flush.others,
-                   flush_id, cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
-   cs_wait_slot(b, SB_ID(IMM_FLUSH));
-   struct panvk_instr_end_args instr_info_flush = {
-      .flush_cache = {
-         .l2 = cache_flush.l2,
-         .lsc = cache_flush.lsc,
-         .other = cache_flush.others,
-      }};
-   panvk_per_arch(panvk_instr_end_work)(
-      subqueue, cmdbuf, PANVK_INSTR_WORK_TYPE_FLUSH_CACHE,
-      &instr_info_flush);
-}
-
 void
 panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_cs_deps deps)
@@ -1135,10 +1002,10 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
 
       /* 只推迟两条图形子队列：计算子队列在图形命令缓冲里仍是三条流之一，旧行为
        * 不动；纯计算时 VT/FRAG 空着，推迟才能单流提交。 */
-      if (i != PANVK_SUBQUEUE_COMPUTE &&
+      if (i != PANVK_SUBQUEUE_COMPUTE && !deps.keep_all_streams &&
           panvk_barrier_dst_can_defer(
              cs_is_empty(b), (seg_subqueues & BITFIELD_BIT(i)) != 0,
-             is_secondary))
+             is_secondary, cmdbuf->state.force_all_streams))
          dormant_subqueue_mask |= BITFIELD_BIT(i);
    }
 
@@ -1195,14 +1062,14 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
       struct panvk_cs_state *cs_state = &cmdbuf->state.cs[i];
 
       /* 先补这条流此前缺席的进度号增量，后面等待的目标点才对准。 */
-      emit_pending_progress_sync(cmdbuf, i);
+      panvk_per_arch(emit_pending_progress_sync)(cmdbuf, i);
 
       if (deps.src[i].wait_sb_mask)
          cs_wait_slots(b, deps.src[i].wait_sb_mask);
 
       struct panvk_cache_flush_info cache_flush = deps.src[i].cache_flush;
       if (!panvk_cache_flush_is_nop(&cache_flush))
-         emit_cache_flush(cmdbuf, i, b, cache_flush);
+         panvk_per_arch(emit_cache_flush)(cmdbuf, i, b, cache_flush);
 
       /* If no one waits on us, there's no point signaling the sync object. */
       if (wait_subqueue_mask & BITFIELD_BIT(i)) {
@@ -1249,52 +1116,6 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
       panvk_per_arch(panvk_instr_end_work)(
          i, cmdbuf, PANVK_INSTR_WORK_TYPE_BARRIER, &info);
    }
-}
-
-void
-panvk_per_arch(cmd_flush_pending_sync)(struct panvk_cmd_buffer *cmdbuf,
-                                       enum panvk_subqueue_id subqueue)
-{
-   struct panvk_cs_state *cs_state = &cmdbuf->state.cs[subqueue];
-   const uint32_t pending_wait = cs_state->pending_wait_subqueue_mask;
-   const struct panvk_cache_flush_info pending_flush =
-      cs_state->pending_cache_flush;
-   bool has_pending_progress = false;
-
-   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++)
-      has_pending_progress |= cs_state->pending_progress_sync[j] != 0;
-
-   if (!pending_wait && panvk_cache_flush_is_nop(&pending_flush) &&
-       !has_pending_progress)
-      return;
-
-   struct cs_builder *b = panvk_get_cs_builder(cmdbuf, subqueue);
-
-   emit_pending_progress_sync(cmdbuf, subqueue);
-
-   u_foreach_bit(j, pending_wait) {
-      if (j == subqueue)
-         continue;
-
-      struct cs_index sync_addr = cs_scratch_reg64(b, 0);
-      struct cs_index wait_val = cs_scratch_reg64(b, 2);
-
-      cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
-                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
-      cs_add64(b, sync_addr, sync_addr, sizeof(struct panvk_cs_sync64) * j);
-
-      cs_add64(b, wait_val, cs_progress_seqno_reg(b, j),
-               cmdbuf->state.cs[j].relative_sync_point);
-
-      panvk_instr_sync64_wait(cmdbuf, subqueue, false,
-                              MALI_CS_CONDITION_GREATER, wait_val, sync_addr);
-   }
-
-   if (!panvk_cache_flush_is_nop(&pending_flush))
-      emit_cache_flush(cmdbuf, subqueue, b, pending_flush);
-
-   cs_state->pending_wait_subqueue_mask = 0;
-   cs_state->pending_cache_flush = (struct panvk_cache_flush_info){0};
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1669,7 +1490,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->cs_pool, device, &pool->cs_bo_pool, NULL, &cs_pool_props);
+   panvk_pool_init(&cmdbuf->cs_pool, device, &pool->cs_bo_pool,
+                   &pool->cs_big_bo_pool, &cs_pool_props);
 
    /* 一致性判别实验 desc_uncached（kmod 的 PAN_WDDM_COHERENCY_DIAG，见
     * pan_wddm_kmod.h）：描述符池的块改为 GPU 侧不经缓存，区分"GPU L2 里的旧脏行
@@ -1691,8 +1513,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool, NULL,
-                   &desc_pool_props);
+   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool,
+                   &pool->desc_big_bo_pool, &desc_pool_props);
 
    struct panvk_pool_properties tls_pool_props = {
       .create_flags =
@@ -1836,7 +1658,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
          break;
 
       if (heap_exec != PANVK_POLY_HEAP_EXEC_SKIP)
-         cmd_reset_poly_heap_cell(primary, heap_cell);
+         panvk_per_arch(cmd_reset_poly_heap_cell)(primary, heap_cell);
 
       /* make sure the CS context is setup properly
        * to inherit the primary command buffer state

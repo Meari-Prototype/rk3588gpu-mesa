@@ -48,6 +48,7 @@
 #include <string.h>
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_pool.h"
@@ -153,6 +154,7 @@ static uint64_t r8_nouav_heap[64], r8_nouav_res[96];
 #define TEST_SFB_PASSES 32
 static const struct d3d12_device_backend *fake_backend_origin;
 static struct d3d12_device_backend capture_backend;
+static struct d3d12_cmd_backend capture_cmd;
 static unsigned capture_dispatch_count;
 static uint32_t capture_groups[TEST_SFB_PASSES][3];
 static unsigned capture_mip_barriers;
@@ -167,7 +169,7 @@ capture_cmd_dispatch(struct d3d12_device *dev, void *cmdbuf, uint32_t x,
       capture_groups[capture_dispatch_count][2] = z;
    }
    capture_dispatch_count++;
-   return fake_backend_origin->cmd_dispatch(dev, cmdbuf, x, y, z);
+   return fake_backend_origin->cmd->cmd_dispatch(dev, cmdbuf, x, y, z);
 }
 
 static HRESULT
@@ -180,7 +182,7 @@ capture_cmd_barrier(struct d3d12_device *dev, void *cmdbuf,
        (src_access & D3D12_CMD_ACCESS_SHADER_WRITE) != 0 &&
        (dst_access & D3D12_CMD_ACCESS_SHADER_WRITE) != 0)
       capture_mip_barriers++;
-   return fake_backend_origin->cmd_barrier(dev, cmdbuf, src_stages, src_access,
+   return fake_backend_origin->cmd->cmd_barrier(dev, cmdbuf, src_stages, src_access,
                                            dst_stages, dst_access);
 }
 
@@ -240,8 +242,10 @@ create_device(void)
    /* 假后端表的副本：只换派发与屏障两项做收集，其余照交回的表。 */
    fake_backend_origin = d3d12_fake_backend_table();
    capture_backend = *fake_backend_origin;
-   capture_backend.cmd_dispatch = capture_cmd_dispatch;
-   capture_backend.cmd_barrier = capture_cmd_barrier;
+   capture_cmd = *capture_backend.cmd;
+   capture_cmd.cmd_dispatch = capture_cmd_dispatch;
+   capture_cmd.cmd_barrier = capture_cmd_barrier;
+   capture_backend.cmd = &capture_cmd;
    dev_mem.backend = &capture_backend;
    d3d12_device_live_objects(&dev_mem, &live);
    baseline_allocations = live.allocations;

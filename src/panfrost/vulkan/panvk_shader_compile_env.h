@@ -95,7 +95,7 @@ struct panvk_compile_feature {
  * 编译路径读取的已启用特性，第 i 项。各项影响编译的位置：
  *   - multiViewport、shaderClipDistance、shaderCullDistance、fillModeNonSolid：
  *     决定 fixed_varying_mask（varying 的槽位布局），并决定片元着色器是否插入
- *     视口裁剪、距离判断与朝向开关（panvk_vX_shader.c 的 compile_shader_variants）。
+ *     视口裁剪、距离判断与朝向开关（panvk_vX_shader_variants.c 的 compile_shader_variants）。
  *   - vertexPipelineStoresAndAtomics：顶点与域着色器是否收集 writes_memory、
  *     是否为副作用多编软件变体。
  *   - geometryShader：顶点着色器是否多编软件变体（邻接拓扑走内部直通几何着色器）。

@@ -7,7 +7,7 @@
  * 文档：D12-PVK-DEV、D12-MEM-INTOP
  *
  * 后端表的内存一节：把 PanVK 一侧的内存入口交给 D3D12 前端。这些项在
- * d3d12_device.h 的 struct d3d12_device_backend 里，由 d3d12_device_panvk.c 填进
+ * d3d12_device_backend.h 的 struct d3d12_device_backend 里，由 d3d12_device_panvk.c 填进
  * d3d12_device_backend_panvk。本文件只做两件事：
  *
  * - 把前端传来的不透明句柄（内存对象与缓冲）经 D3D12_PANVK_TO_VK 与
@@ -32,23 +32,7 @@
  * 不一致时编译失败。 */
 #include "d3d12_panvk_backend.h"
 
-/* 按给定地址导入与打开两个入口的定义在下面。后端表各项的原型集中在
- * d3d12_panvk_backend.h 的内存一节；这两项尚未登记在那里，本文件先声明一次
- * （装表处 d3d12_device_panvk.c 另声明同一条原型），签名与本文件的定义由编译期
- * 核对。 */
-HRESULT
-d3d12_panvk_memory_import_at(struct d3d12_device *dev, uint32_t h_allocation,
-                             void *h_rt_resource, uint64_t size,
-                             uint64_t address, uint64_t va_alignment,
-                             uint32_t vk_memory_properties,
-                             bool runtime_residency, void **out_memory,
-                             uint64_t *out_address, bool *out_allocation_owned);
-
-HRESULT
-d3d12_panvk_memory_open(struct d3d12_device *dev, uint32_t h_allocation,
-                        uint64_t size, uint64_t va_alignment,
-                        uint32_t vk_memory_properties, bool no_mmap,
-                        void **out_memory, uint64_t *out_address);
+#include <string.h>
 
 HRESULT
 d3d12_panvk_memory_import(struct d3d12_device *dev, uint32_t h_allocation,
@@ -102,6 +86,111 @@ d3d12_panvk_memory_import_at(struct d3d12_device *dev, uint32_t h_allocation,
       return E_INVALIDARG;
 
    return d3d12_panvk_hr(result);
+}
+
+/* PanVK 一侧的地址统计逐项抄进前端的结构（两边字段相同，前端不含 PanVK 的头，
+ * 各写一份）。 */
+static void
+d3d12_panvk_address_stats_copy(struct d3d12_address_stats *out,
+                               const struct panvk_d3d12_address_stats *in)
+{
+   out->as_start = in->as_start;
+   out->as_size = in->as_size;
+   out->as_used = in->as_used;
+   out->as_peak = in->as_peak;
+   out->as_largest_free = in->as_largest_free;
+   out->data_windows = in->data_windows;
+   out->data_window_max = in->data_window_max;
+   out->data_size = in->data_size;
+   out->data_used = in->data_used;
+   out->data_peak = in->data_peak;
+   out->data_largest_free = in->data_largest_free;
+   out->data_window_size = in->data_window_size;
+}
+
+/* 两侧的原因与来源取值逐项对应（d3d12_device.h 与 panvk_d3d12_api_memory.h），
+ * 换算按数值直接抄；这里在编译期核对。 */
+_Static_assert((unsigned)D3D12_MEMORY_IMPORT_FAIL_VM_BIND ==
+                    (unsigned)PANVK_D3D12_IMPORT_FAIL_VM_BIND &&
+                 (unsigned)D3D12_MEMORY_IMPORT_FAIL_VA_HEAP ==
+                    (unsigned)PANVK_D3D12_IMPORT_FAIL_VA_HEAP &&
+                 (unsigned)D3D12_MEMORY_IMPORT_FAIL_VA_AT ==
+                    (unsigned)PANVK_D3D12_IMPORT_FAIL_VA_AT &&
+                 (unsigned)D3D12_MEMORY_IMPORT_FAIL_BO_SIZE ==
+                    (unsigned)PANVK_D3D12_IMPORT_FAIL_BO_SIZE,
+              "import failure codes match the PanVK side");
+_Static_assert((unsigned)D3D12_MEMORY_VA_HEAP_POOL ==
+                    (unsigned)PANVK_D3D12_VA_HEAP_POOL &&
+                 (unsigned)D3D12_MEMORY_VA_HEAP_DATA ==
+                    (unsigned)PANVK_D3D12_VA_HEAP_DATA &&
+                 (unsigned)D3D12_MEMORY_VA_HEAP_FIRST ==
+                    (unsigned)PANVK_D3D12_VA_HEAP_FIRST,
+              "address heap codes match the PanVK side");
+
+/* 导入：自选地址（address 为 0）与给定地址都经 panvk_d3d12_internal_memory_import_ex。
+ * app_data 为真时按 APP_DATA 从数据窗取地址，为假时按 INTERNAL 留在首窗。返回码
+ * 折算同上面两个入口：给定地址取不到（VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS）折成
+ * E_INVALIDARG。out_info 非空时把 PanVK 交回的结果说明换成前端的结构。 */
+HRESULT
+d3d12_panvk_memory_import_ex(struct d3d12_device *dev, uint32_t h_allocation,
+                             void *h_rt_resource, uint64_t size,
+                             uint64_t address, uint64_t va_alignment,
+                             uint32_t vk_memory_properties,
+                             bool runtime_residency, void **out_memory,
+                             uint64_t *out_address, bool *out_allocation_owned,
+                             bool app_data,
+                             struct d3d12_memory_import_info *out_info)
+{
+   VkDeviceMemory memory = VK_NULL_HANDLE;
+   struct panvk_d3d12_import_info info;
+   VkResult result;
+
+   if (out_info != NULL)
+      memset(out_info, 0, sizeof(*out_info));
+   if (!D3D12_PANVK_HAS_DEVICE(dev))
+      return E_FAIL;
+
+   memset(&info, 0, sizeof(info));
+   result = panvk_d3d12_internal_memory_import_ex(
+      dev->logical_device, h_allocation, h_rt_resource, size, address,
+      va_alignment, vk_memory_properties, runtime_residency,
+      app_data ? PANVK_D3D12_VA_APP_DATA : PANVK_D3D12_VA_INTERNAL, &memory,
+      out_address, out_allocation_owned, &info);
+   if (result == VK_SUCCESS && out_memory != NULL)
+      *out_memory = D3D12_PANVK_FROM_VK(memory);
+
+   if (out_info != NULL) {
+      out_info->fail = info.fail;
+      out_info->heap = info.heap;
+      out_info->bo_size = info.bo_size;
+      out_info->va_size = info.va_size;
+      d3d12_panvk_address_stats_copy(&out_info->stats, &info.stats);
+   }
+
+   if (result == VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS)
+      return E_INVALIDARG;
+
+   return d3d12_panvk_hr(result);
+}
+
+/* 两个地址堆的统计（address_stats，主表末尾）：经
+ * panvk_d3d12_internal_address_stats 取，逐项抄进前端的结构。逻辑设备为空时回假，
+ * 不写原因（前端按首窗口径处理）。 */
+bool
+d3d12_panvk_address_stats(struct d3d12_device *dev, bool with_largest_free,
+                          struct d3d12_address_stats *out)
+{
+   struct panvk_d3d12_address_stats stats;
+
+   if (dev == NULL || dev->logical_device == NULL || out == NULL)
+      return false;
+
+   memset(&stats, 0, sizeof(stats));
+   if (!panvk_d3d12_internal_address_stats(dev->logical_device,
+                                           with_largest_free, &stats))
+      return false;
+   d3d12_panvk_address_stats_copy(out, &stats);
+   return true;
 }
 
 void

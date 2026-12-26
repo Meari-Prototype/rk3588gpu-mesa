@@ -34,6 +34,11 @@
  * 再往后两项是工作线程 W 专用的节点 0 计算队列：交一批命令缓冲并交出完成时间线上
  * 的点、CPU 等一个点。只由工作线程调用，不加锁，不碰任何组栅栏。
  *
+ * 末尾六项是前端库按表调用的视频执行入口：编码一帧与解析编码元数据两行执行器，
+ * 以及视频处理器的 IEP2 去隔行会话（拆、取、取资源与开一段硬件段）。它们的实现
+ * 在 PanVK 一侧的库里（读 kmod 设备与 PanVK 命令缓冲），前端库的执行器表、拆视频
+ * 处理器与录制视频处理只经这六项调用，表项为空时按不带 PanVK 的档处理。
+ *
  * 后续的视频后端入口只在结构末尾追加，不改已有项的签名：前端的调用点与单测
  * 的假子表都按成员名取用，中间插入或改名会同时牵连两侧。
  *
@@ -121,6 +126,31 @@
  *   等待之后的点。成功返回 S_OK；组为空、role 没有上下文或 backend_queue 为空回
  *   E_INVALIDARG，完成时间线取不到返回 E_FAIL，设备丢失返回 DXGI_ERROR_DEVICE_REMOVED，
  *   其余失败返回 E_FAIL；原因行写出角色、上下文、队列、点与返回码。
+ * - enc_encode_frame：执行器表 ENCODE_FRAME 一行（d3d12_video_exec_table.c）。ex 是
+ *   本批的执行器对象，payload 是编码记录的载荷；把记录交给延后段，由工作线程在
+ *   影子上下文上编一帧。成功返回 S_OK；ex 为空、载荷不合或交延后段失败时返回
+ *   E_INVALIDARG 或 E_FAIL 并写一行原因（实现是 d3d12_video_enc_exec.c 的
+ *   d3d12_video_enc_exec_encode_frame）。表项为空时执行器表按未实现处理
+ *   （E_NOTIMPL，写一行种类名）。
+ * - enc_resolve_metadata：执行器表 RESOLVE_ENCODER_METADATA 一行。载荷是
+ *   struct d3d12_video_enc_resolve_cmd；交一段延后段，工作线程判定谓词后拷元数据。
+ *   返回码与表项为空时的处理同上一项（实现是 d3d12_video_enc_exec_resolve_metadata）。
+ * - iep2_proc_destroy：没有返回值。拆视频处理器时调用，销毁它下面全部 IEP2 流会话
+ *   （等在途作业）并置空槽位；proc 为空时什么都不做（实现是 d3d12_vp_iep2.c 的
+ *   d3d12_vp_iep2_proc_destroy）。表项为空时拆视频处理器不调。
+ * - iep2_session_get：取 proc 第 stream 路的 IEP2 会话，没有就按 width × height 新建，
+ *   尺寸变了先同步拆旧的再建；建不成时写一行原因、回空（实现是
+ *   d3d12_vp_iep2_session_get）。
+ * - iep2_session_get_resources：没有返回值。取会话持有的五个内部资源（两张 NV12
+ *   输出纹理与 MD、MV、ROI 三块缓冲），不要的输出传空（实现是
+ *   d3d12_vp_iep2_session_get_resources）。
+ * - iep2_seg_begin：录制视频处理时在 hCommandList 上开一段 IEP2 硬件段，经
+ *   out_cmdbuf 交出退回路径用的命令缓冲。成功返回 S_OK；处理器、参数或参考帧下标
+ *   不合法时返回 E_INVALIDARG；开段失败时返回失败码，已经
+ *   d3d12_cmd_list_backend_failed 上报（实现是 d3d12_video_vp.h 声明的
+ *   d3d12_video_vp_iep2_seg_begin，在 d3d12_vp_iep2.c）。
+ *   录制只在 iep2_session_get、iep2_session_get_resources 与 iep2_seg_begin 三项
+ *   都在时才走 IEP2，缺一项按不带 PanVK 的档退回 bob。
  *
  * 文档：D12-PVK-API
  */
@@ -139,6 +169,15 @@ extern "C" {
 #endif
 
 struct d3d12_device;
+
+/* 末尾六项（编码执行与 IEP2）的形参类型，本头只前置声明，不加包含：执行器对象
+ * （d3d12_video_exec.h）、视频处理器（d3d12_video_vp.h）、IEP2 会话
+ * （d3d12_vp_iep2.c）与资源对象（d3d12_resource.h）。本头也被 C++ 文件包含，
+ * 函数指针只用指针与 WDK 类型，两种语言都能编。 */
+struct d3d12_video_exec;
+struct d3d12_video_processor;
+struct d3d12_vp_iep2_session;
+struct d3d12_resource;
 
 /* 组的角色最多几个：六个视频上下文与两条 PanVK 队列（伴随队列与 W 专用队列）。 */
 #define D3D12_VIDEO_GROUP_MAX_ROLES 8u
@@ -320,6 +359,33 @@ struct d3d12_video_backend {
     * 初始化点）。调用条件与返回码见本文件开头。 */
    HRESULT (*group_gpu_wait_queue)(void *group, enum d3d12_video_role role,
                                    void *backend_queue, uint64_t point);
+   /* 编码执行两项：执行器表 ENCODE_FRAME 与 RESOLVE_ENCODER_METADATA 两行的入口。
+    * 签名与 d3d12_video_enc.h 的 d3d12_video_enc_exec_encode_frame /
+    * _resolve_metadata 相同。调用条件与返回码见本文件开头。 */
+   HRESULT (*enc_encode_frame)(struct d3d12_video_exec *ex,
+                               const void *payload);
+   HRESULT (*enc_resolve_metadata)(struct d3d12_video_exec *ex,
+                                   const void *payload);
+   /* IEP2 四项：视频处理器的去隔行会话。签名与 d3d12_vp_hw.h 的
+    * d3d12_vp_iep2_proc_destroy、d3d12_vp_iep2_session_get、
+    * d3d12_vp_iep2_session_get_resources 与 d3d12_video_vp.h 的
+    * d3d12_video_vp_iep2_seg_begin 相同（proc_destroy 与 get_resources 不带 dev）。
+    * 调用条件与返回码见本文件开头。 */
+   void (*iep2_proc_destroy)(struct d3d12_video_processor *proc);
+   struct d3d12_vp_iep2_session *(*iep2_session_get)(
+      struct d3d12_device *dev, struct d3d12_video_processor *proc,
+      uint32_t stream, uint32_t width, uint32_t height);
+   void (*iep2_session_get_resources)(
+      const struct d3d12_vp_iep2_session *session,
+      struct d3d12_resource **out_dst0, struct d3d12_resource **out_dst1,
+      struct d3d12_resource **out_md, struct d3d12_resource **out_mv,
+      struct d3d12_resource **out_roi);
+   HRESULT (*iep2_seg_begin)(
+      D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_video_processor *proc,
+      uint32_t stream, uint32_t width, uint32_t height,
+      const D3D12DDIARG_VIDEO_PROCESS_INPUT_STREAM_ARGUMENTS_0043 *arg,
+      uint32_t field_order, uint32_t past_index, uint32_t future_index,
+      void **out_cmdbuf);
 };
 
 /* CPU 等的 timeout_ms 取值：不设上限。 */

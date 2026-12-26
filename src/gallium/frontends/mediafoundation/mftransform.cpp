@@ -32,7 +32,7 @@
 #include "gallium/drivers/d3d12/d3d12_video_enc.h"
 // 按分辨率与帧率推缺省码率的纯函数（venc_rc_default_bps）。头里的 inline、不引入
 // 编码库的符号：本模块的动态库不链接 src/rockchip/venc。
-#include "rockchip/venc/venc_rc.h"
+#include "rockchip/venc/venc_rc_default.h"
 
 #include "mftransform.tmh"
 
@@ -535,7 +535,7 @@ CDX12EncHMFT::OnOutputTypeChanged()
       // 一侧被 VENC_RC_BPS_MIN 拒收，编码器建不起来。微软的文档写明 H.264 编码器的
       // 输出类型上 MF_MT_AVG_BITRATE 必须大于 0，缺了要自己补一个
       // [参考: ext-src/ms-win32-medfound/desktop-src/medfound/h-264-video-encoder.md:51]；
-      // 推法（每像素每帧 1/8 位）与系数出处见 venc_rc.h 的 venc_rc_default_bps 与
+      // 推法（每像素每帧 1/8 位）与系数出处见 venc_rc_default.h 的 venc_rc_default_bps 与
       // 文档 rk3588gpu-win/docs/video/encode/hmft/ 的码率一节。
       // 四种码率模式都用这个值（CBR、峰值受限 VBR、不受限 VBR 与质量档的 QVBR）；
       // CODECAPI_AVEncCommonMeanBitRate 设过时以它为准，见 encode_h264.cpp 的取法。

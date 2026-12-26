@@ -53,6 +53,12 @@
  *   12. 改状态的间接派发经假后端：两个缓冲与四个取值、条数与补丁表逐项核对
  *      （两项：递增常量与根常量），图元重启两项、空视图与取零格式照记，失败注入
  *      一次。
+ *   13. 池复位的复用检查（ISS-VK-CMD-GFX-T560 的一次性探针，panvk_d3d12_queue.c 的
+ *      "复用检查"）：一条队列、一个池、一张录了第 1 组命令（计算子队列有同步加）
+ *      的命令缓冲。提交后马上复位计一次 early（假 kmod 不执行命令流，同步对象不前进；
+ *      完成时间线由假 kmod 立即信号，early_tl 不加）；不提交再复位不计；同步对象写成
+ *      执行完的序号后复位只计 checks；拆队列后复位计 skipped；拆池删掉记录；计数写成
+ *      的一行与规定的字段次序一致。
  *
  * 返回失败数，0 表示全过。
  */
@@ -68,6 +74,7 @@
 
 #include "panvk_d3d12.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
 #include "d3d12_fake_backend.h"
@@ -299,39 +306,39 @@ backend_table_group(struct panvk_device *ldev, VkBuffer dst, VkBuffer src,
 
    /* 设备或内部逻辑设备为空：八个有返回值的入口各拒绝一次并返回 E_FAIL，拆池
     * 是空操作。输出不写值。 */
-   hr = backend->cmd_pool_create(NULL, &pool);
+   hr = backend->cmd->cmd_pool_create(NULL, &pool);
    CHECK(hr == E_FAIL && pool == NULL,
          "backend cmd_pool_create rejects a NULL device");
-   hr = backend->cmd_pool_create(&no_logical, &pool);
+   hr = backend->cmd->cmd_pool_create(&no_logical, &pool);
    CHECK(hr == E_FAIL && pool == NULL,
          "backend cmd_pool_create rejects a device without a logical device");
-   hr = backend->cmd_pool_reset(NULL, NULL);
+   hr = backend->cmd->cmd_pool_reset(NULL, NULL);
    CHECK(hr == E_FAIL, "backend cmd_pool_reset rejects a NULL device");
-   hr = backend->cmdbuf_acquire(NULL, NULL, NULL, &cmdbuf);
+   hr = backend->cmd->cmdbuf_acquire(NULL, NULL, NULL, &cmdbuf);
    CHECK(hr == E_FAIL && cmdbuf == NULL,
          "backend cmdbuf_acquire rejects a NULL device");
-   hr = backend->cmdbuf_end(&no_logical, NULL);
+   hr = backend->cmd->cmdbuf_end(&no_logical, NULL);
    CHECK(hr == E_FAIL, "backend cmdbuf_end rejects a device without a logical "
                        "device");
-   hr = backend->cmd_barrier(NULL, NULL, 0, 0, 0, 0);
+   hr = backend->cmd->cmd_barrier(NULL, NULL, 0, 0, 0, 0);
    CHECK(hr == E_FAIL, "backend cmd_barrier rejects a NULL device");
-   hr = backend->cmd_copy_buffer(NULL, NULL, NULL, 0, NULL, 0, 0);
+   hr = backend->cmd->cmd_copy_buffer(NULL, NULL, NULL, 0, NULL, 0, 0);
    CHECK(hr == E_FAIL, "backend cmd_copy_buffer rejects a NULL device");
-   hr = backend->cmd_update_buffer(NULL, NULL, NULL, 0, 0, NULL);
+   hr = backend->cmd->cmd_update_buffer(NULL, NULL, NULL, 0, 0, NULL);
    CHECK(hr == E_FAIL, "backend cmd_update_buffer rejects a NULL device");
-   hr = backend->cmd_fill_buffer(NULL, NULL, NULL, 0, 0, 0);
+   hr = backend->cmd->cmd_fill_buffer(NULL, NULL, NULL, 0, 0, 0);
    CHECK(hr == E_FAIL, "backend cmd_fill_buffer rejects a NULL device");
-   backend->cmd_pool_destroy(NULL, NULL);
-   backend->cmd_pool_destroy(&no_logical, NULL);
+   backend->cmd->cmd_pool_destroy(NULL, NULL);
+   backend->cmd->cmd_pool_destroy(&no_logical, NULL);
    CHECK(true, "backend cmd_pool_destroy without a device does nothing");
 
    /* 走一遍：建池、取用、录一组、结束、复用同一句柄再取、复位、拆池。 */
-   hr = backend->cmd_pool_create(&dev, &pool);
+   hr = backend->cmd->cmd_pool_create(&dev, &pool);
    CHECK(hr == S_OK && pool != NULL, "backend cmd_pool_create built a pool");
    if (hr != S_OK || pool == NULL)
       return;
 
-   hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+   hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
    CHECK(hr == S_OK && cmdbuf != NULL,
          "backend cmdbuf_acquire handed out a command buffer");
 
@@ -339,7 +346,7 @@ backend_table_group(struct panvk_device *ldev, VkBuffer dst, VkBuffer src,
       /* 掩码用 D3D12 前端的常量（d3d12_cmd_rules.h）：与 Vulkan 的位相等由
        * d3d12_cmd_panvk.c 的编译期断言核对，这里核对取值经后端表按原样到达
        * PanVK 一侧。取列表关闭时的全屏障那组值。 */
-      hr = backend->cmd_barrier(
+      hr = backend->cmd->cmd_barrier(
          &dev, cmdbuf,
          D3D12_CMD_STAGE_ALL_COMMANDS, D3D12_CMD_ACCESS_MEMORY_WRITE,
          D3D12_CMD_STAGE_ALL_COMMANDS | D3D12_CMD_STAGE_HOST,
@@ -348,29 +355,29 @@ backend_table_group(struct panvk_device *ldev, VkBuffer dst, VkBuffer src,
       CHECK(hr == S_OK, "backend cmd_barrier recorded a barrier");
 
       if (have_buffers) {
-         hr = backend->cmd_copy_buffer(&dev, cmdbuf, (void *)dst, 1,
+         hr = backend->cmd->cmd_copy_buffer(&dev, cmdbuf, (void *)dst, 1,
                                        (void *)src, 3, 1);
          CHECK(hr == S_OK,
                "backend cmd_copy_buffer recorded a 1-byte copy");
-         hr = backend->cmd_update_buffer(&dev, cmdbuf, (void *)dst, 256,
+         hr = backend->cmd->cmd_update_buffer(&dev, cmdbuf, (void *)dst, 256,
                                          sizeof(wbi_data), wbi_data);
          CHECK(hr == S_OK, "backend cmd_update_buffer recorded an update");
-         hr = backend->cmd_fill_buffer(&dev, cmdbuf, (void *)dst, 512, 4,
+         hr = backend->cmd->cmd_fill_buffer(&dev, cmdbuf, (void *)dst, 512, 4,
                                        0x12345678u);
          CHECK(hr == S_OK, "backend cmd_fill_buffer recorded a fill");
       }
    }
 
-   hr = backend->cmdbuf_end(&dev, cmdbuf);
+   hr = backend->cmd->cmdbuf_end(&dev, cmdbuf);
    CHECK(hr == S_OK, "backend cmdbuf_end ended the recording");
 
-   hr = backend->cmdbuf_acquire(&dev, pool, cmdbuf, &reuse);
+   hr = backend->cmd->cmdbuf_acquire(&dev, pool, cmdbuf, &reuse);
    CHECK(hr == S_OK && reuse == cmdbuf,
          "backend cmdbuf_acquire reused the same handle");
-   hr = backend->cmd_pool_reset(&dev, pool);
+   hr = backend->cmd->cmd_pool_reset(&dev, pool);
    CHECK(hr == S_OK, "backend cmd_pool_reset reset the pool");
 
-   backend->cmd_pool_destroy(&dev, pool);
+   backend->cmd->cmd_pool_destroy(&dev, pool);
    CHECK(true, "backend cmd_pool_destroy destroyed the pool");
 }
 
@@ -393,7 +400,7 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
    d3d12_fake_backend_reset();
 
    /* 建池：交回的池写进记录。 */
-   hr = backend->cmd_pool_create(&dev, &pool);
+   hr = backend->cmd->cmd_pool_create(&dev, &pool);
    CHECK(hr == S_OK && pool != NULL && d3d12_fake_backend_cmd_call(0) != NULL &&
             d3d12_fake_backend_cmd_call(0)->pool == pool,
          "fake cmd_pool_create handed out the recorded pool");
@@ -403,26 +410,26 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
    {
       void *failed_pool = (void *)&pool;
 
-      hr = backend->cmd_pool_create(&dev, &failed_pool);
+      hr = backend->cmd->cmd_pool_create(&dev, &failed_pool);
       CHECK(hr == E_OUTOFMEMORY && failed_pool == NULL,
             "fake cmd_pool_create honours the injected failure");
    }
    d3d12_fake_backend_fail_cmd_pool_create(S_OK);
 
    /* 取用：交回命令缓冲并记进记录；取用失败注入同建池。 */
-   hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+   hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
    CHECK(hr == S_OK && cmdbuf != NULL &&
             d3d12_fake_backend_cmd_call(2) != NULL &&
             d3d12_fake_backend_cmd_call(2)->cmdbuf == cmdbuf,
          "fake cmdbuf_acquire handed out the recorded command buffer");
    d3d12_fake_backend_fail_cmdbuf_acquire(E_FAIL);
-   hr = backend->cmdbuf_acquire(&dev, pool, NULL, &reuse);
+   hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &reuse);
    CHECK(hr == E_FAIL && reuse == NULL,
          "fake cmdbuf_acquire honours the injected failure");
    d3d12_fake_backend_fail_cmdbuf_acquire(S_OK);
 
    /* 录一组：掩码、偏移与长度、更新数据与填充图案按原样到达后端。 */
-   hr = backend->cmd_barrier(
+   hr = backend->cmd->cmd_barrier(
       &dev, cmdbuf,
       D3D12_CMD_STAGE_ALL_COMMANDS, D3D12_CMD_ACCESS_MEMORY_WRITE,
       D3D12_CMD_STAGE_ALL_COMMANDS | D3D12_CMD_STAGE_HOST,
@@ -441,7 +448,7 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
          "fake cmd_barrier received the masks unchanged");
 
    if (have_buffers && cmdbuf != NULL) {
-      hr = backend->cmd_copy_buffer(&dev, cmdbuf, (void *)dst, 1, (void *)src,
+      hr = backend->cmd->cmd_copy_buffer(&dev, cmdbuf, (void *)dst, 1, (void *)src,
                                     3, 1);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(5) != NULL &&
                d3d12_fake_backend_cmd_call(5)->dst_buffer == (void *)dst &&
@@ -451,7 +458,7 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
                d3d12_fake_backend_cmd_call(5)->size == 1,
             "fake cmd_copy_buffer received the buffers, offsets and size");
 
-      hr = backend->cmd_update_buffer(&dev, cmdbuf, (void *)dst, 256,
+      hr = backend->cmd->cmd_update_buffer(&dev, cmdbuf, (void *)dst, 256,
                                       sizeof(wbi_data), wbi_data);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(6) != NULL &&
                d3d12_fake_backend_cmd_call(6)->offset == 256 &&
@@ -459,7 +466,7 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
                d3d12_fake_backend_cmd_call(6)->data == wbi_data,
             "fake cmd_update_buffer received the offset, size and data");
 
-      hr = backend->cmd_fill_buffer(&dev, cmdbuf, (void *)dst, 512, 4,
+      hr = backend->cmd->cmd_fill_buffer(&dev, cmdbuf, (void *)dst, 512, 4,
                                     0x12345678u);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(7) != NULL &&
                d3d12_fake_backend_cmd_call(7)->offset == 512 &&
@@ -470,21 +477,21 @@ fake_backend_table_group(VkBuffer dst, VkBuffer src, bool have_buffers)
 
    /* 结束与复用：复用句柄原样返回。记录下标按记录时的条数取，与有没有测试缓冲
     * 无关。 */
-   hr = backend->cmdbuf_end(&dev, cmdbuf);
+   hr = backend->cmd->cmdbuf_end(&dev, cmdbuf);
    CHECK(hr == S_OK, "fake cmdbuf_end recorded the end");
    {
       const int reuse_index = d3d12_fake_backend_cmd_call_count();
 
-      hr = backend->cmdbuf_acquire(&dev, pool, cmdbuf, &reuse);
+      hr = backend->cmd->cmdbuf_acquire(&dev, pool, cmdbuf, &reuse);
       CHECK(hr == S_OK && reuse == cmdbuf &&
                d3d12_fake_backend_cmd_call(reuse_index) != NULL &&
                d3d12_fake_backend_cmd_call(reuse_index)->reuse == cmdbuf,
             "fake cmdbuf_acquire returned the reuse handle unchanged");
    }
 
-   hr = backend->cmd_pool_reset(&dev, pool);
+   hr = backend->cmd->cmd_pool_reset(&dev, pool);
    CHECK(hr == S_OK, "fake cmd_pool_reset recorded the reset");
-   backend->cmd_pool_destroy(&dev, pool);
+   backend->cmd->cmd_pool_destroy(&dev, pool);
    CHECK(true, "fake cmd_pool_destroy recorded the destroy");
 
    /* 调用次序：九项的记录名按建池、注入失败的建池、取用、注入失败的取用、
@@ -561,7 +568,7 @@ make_shader(struct panvk_device *ldev,
 
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, cmd_test_spirv,
-      sizeof(cmd_test_spirv), "main", layouts, 0, out_shader, &info);
+      sizeof(cmd_test_spirv), "main", layouts, 0, false, out_shader, &info);
    CHECK(result == VK_SUCCESS && *out_shader != NULL,
          "test compute shader compiled");
    if (result != VK_SUCCESS || *out_shader == NULL) {
@@ -1014,9 +1021,9 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
    CHECK(hr == E_FAIL && pool == NULL,
          "backend query_pool_create rejects a device without a logical "
          "device");
-   hr = backend->cmd_write_timestamp(NULL, NULL, NULL, 0);
+   hr = backend->cmd->cmd_write_timestamp(NULL, NULL, NULL, 0);
    CHECK(hr == E_FAIL, "backend cmd_write_timestamp rejects a NULL device");
-   hr = backend->cmd_copy_query_results(&no_logical, NULL, NULL, 0, 0, NULL,
+   hr = backend->cmd->cmd_copy_query_results(&no_logical, NULL, NULL, 0, 0, NULL,
                                         0, 8);
    CHECK(hr == E_FAIL,
          "backend cmd_copy_query_results rejects a device without a logical "
@@ -1026,17 +1033,17 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
    hr = backend->query_pool_reset(&no_logical, NULL, 0, 1);
    CHECK(hr == E_FAIL,
          "backend query_pool_reset rejects a device without a logical device");
-   hr = backend->cmd_begin_query(NULL, NULL, NULL, 0, false, false, 0);
+   hr = backend->cmd->cmd_begin_query(NULL, NULL, NULL, 0, false, false, 0);
    CHECK(hr == E_FAIL, "backend cmd_begin_query rejects a NULL device");
-   hr = backend->cmd_end_query(&no_logical, NULL, NULL, 0, 0);
+   hr = backend->cmd->cmd_end_query(&no_logical, NULL, NULL, 0, 0);
    CHECK(hr == E_FAIL,
          "backend cmd_end_query rejects a device without a logical device");
-   hr = backend->cmd_bind_compute_shader(NULL, NULL, NULL);
+   hr = backend->cmd->cmd_bind_compute_shader(NULL, NULL, NULL);
    CHECK(hr == E_FAIL,
          "backend cmd_bind_compute_shader rejects a NULL device");
-   hr = backend->cmd_dispatch(NULL, NULL, 0, 0, 0);
+   hr = backend->cmd->cmd_dispatch(NULL, NULL, 0, 0, 0);
    CHECK(hr == E_FAIL, "backend cmd_dispatch rejects a NULL device");
-   hr = backend->cmd_dispatch_indirect(&no_logical, NULL, NULL, 0);
+   hr = backend->cmd->cmd_dispatch_indirect(&no_logical, NULL, NULL, 0);
    CHECK(hr == E_FAIL,
          "backend cmd_dispatch_indirect rejects a device without a logical "
          "device");
@@ -1052,7 +1059,7 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
       return;
 
    /* 命令池另建一个：取用命令缓冲须有目标池。 */
-   hr = backend->cmd_pool_create(&dev, &pool);
+   hr = backend->cmd->cmd_pool_create(&dev, &pool);
    CHECK(hr == S_OK && pool != NULL, "backend cmd_pool_create built a pool");
 
    /* 遮挡池经表的新三项：建池（遮挡类型、统计位 0）、主机复位、开始（精确位真、
@@ -1066,16 +1073,16 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
       CHECK(hr == S_OK,
             "backend query_pool_reset reset the occlusion pool on the host");
       if (have_buffers && pool != NULL && hr == S_OK) {
-         hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+         hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
          if (hr == S_OK && cmdbuf != NULL) {
-            hr = backend->cmd_begin_query(&dev, cmdbuf, occlusion, 0, true,
+            hr = backend->cmd->cmd_begin_query(&dev, cmdbuf, occlusion, 0, true,
                                           false, 0);
             CHECK(hr == S_OK,
                   "backend cmd_begin_query began an occlusion query");
-            hr = backend->cmd_end_query(&dev, cmdbuf, occlusion, 0, 0);
+            hr = backend->cmd->cmd_end_query(&dev, cmdbuf, occlusion, 0, 0);
             CHECK(hr == S_OK,
                   "backend cmd_end_query ended the occlusion query");
-            hr = backend->cmdbuf_end(&dev, cmdbuf);
+            hr = backend->cmd->cmdbuf_end(&dev, cmdbuf);
             CHECK(hr == S_OK,
                   "backend cmdbuf_end ended the occlusion query recording");
          } else {
@@ -1086,15 +1093,15 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
 
    if (pool != NULL && have_buffers) {
       /* 一张录时间戳与结果复制。 */
-      hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+      hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
       if (hr == S_OK && cmdbuf != NULL) {
-         hr = backend->cmd_write_timestamp(&dev, cmdbuf, query_pool, 1);
+         hr = backend->cmd->cmd_write_timestamp(&dev, cmdbuf, query_pool, 1);
          CHECK(hr == S_OK, "backend cmd_write_timestamp recorded a timestamp");
-         hr = backend->cmd_copy_query_results(&dev, cmdbuf, query_pool, 0, 4,
+         hr = backend->cmd->cmd_copy_query_results(&dev, cmdbuf, query_pool, 0, 4,
                                               (void *)dst, 8, 8);
          CHECK(hr == S_OK,
                "backend cmd_copy_query_results recorded a copy of 4 results");
-         hr = backend->cmdbuf_end(&dev, cmdbuf);
+         hr = backend->cmd->cmdbuf_end(&dev, cmdbuf);
          CHECK(hr == S_OK, "backend cmdbuf_end ended the query recording");
       } else {
          CHECK(false, "backend cmdbuf_acquire for the query recording");
@@ -1102,26 +1109,26 @@ backend_second_group(struct panvk_device *ldev, VkBuffer dst, bool have_buffers,
 
       /* 一张绑编出的着色器并派发。 */
       if (shader != NULL) {
-         hr = backend->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
+         hr = backend->cmd->cmdbuf_acquire(&dev, pool, NULL, &cmdbuf);
          if (hr == S_OK && cmdbuf != NULL) {
-            hr = backend->cmd_bind_compute_shader(&dev, cmdbuf,
+            hr = backend->cmd->cmd_bind_compute_shader(&dev, cmdbuf,
                                                   (void *)shader);
             CHECK(hr == S_OK,
                   "backend cmd_bind_compute_shader bound the shader");
-            hr = backend->cmd_dispatch(&dev, cmdbuf, 1, 1, 1);
+            hr = backend->cmd->cmd_dispatch(&dev, cmdbuf, 1, 1, 1);
             CHECK(hr == S_OK, "backend cmd_dispatch recorded a dispatch");
-            hr = backend->cmd_dispatch_indirect(&dev, cmdbuf, (void *)dst, 64);
+            hr = backend->cmd->cmd_dispatch_indirect(&dev, cmdbuf, (void *)dst, 64);
             CHECK(hr == S_OK,
                   "backend cmd_dispatch_indirect recorded an indirect "
                   "dispatch");
-            hr = backend->cmdbuf_end(&dev, cmdbuf);
+            hr = backend->cmd->cmdbuf_end(&dev, cmdbuf);
             CHECK(hr == S_OK, "backend cmdbuf_end ended the dispatch recording");
          } else {
             CHECK(false, "backend cmdbuf_acquire for the dispatch recording");
          }
       }
 
-      backend->cmd_pool_destroy(&dev, pool);
+      backend->cmd->cmd_pool_destroy(&dev, pool);
    }
 
    /* 命令池已拆，它的命令缓冲一并释放；两个查询池排在后面拆。 */
@@ -1154,12 +1161,12 @@ fake_second_group(VkBuffer dst, struct panvk_shader *shader)
          "fake query_pool_reset honours the injected failure");
    d3d12_fake_backend_fail_query_pool_reset(S_OK);
    d3d12_fake_backend_fail_cmd_begin_query(E_OUTOFMEMORY);
-   CHECK(backend->cmd_begin_query(&dev, NULL, NULL, 0, false, false, 0) ==
+   CHECK(backend->cmd->cmd_begin_query(&dev, NULL, NULL, 0, false, false, 0) ==
             E_OUTOFMEMORY,
          "fake cmd_begin_query honours the injected failure");
    d3d12_fake_backend_fail_cmd_begin_query(S_OK);
    d3d12_fake_backend_fail_cmd_end_query(E_OUTOFMEMORY);
-   CHECK(backend->cmd_end_query(&dev, NULL, NULL, 0, 0) == E_OUTOFMEMORY,
+   CHECK(backend->cmd->cmd_end_query(&dev, NULL, NULL, 0, 0) == E_OUTOFMEMORY,
          "fake cmd_end_query honours the injected failure");
    d3d12_fake_backend_fail_cmd_end_query(S_OK);
    d3d12_fake_backend_reset();
@@ -1185,14 +1192,14 @@ fake_second_group(VkBuffer dst, struct panvk_shader *shader)
    d3d12_fake_backend_fail_query_pool_create(S_OK);
 
    /* 写时间戳、复制结果：池、下标、首查询、个数、缓冲、偏移与步长按原样到达。 */
-   hr = backend->cmd_write_timestamp(&dev, (void *)&dev, query_pool, 7);
+   hr = backend->cmd->cmd_write_timestamp(&dev, (void *)&dev, query_pool, 7);
    CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(2) != NULL &&
             d3d12_fake_backend_cmd_call(2)->cmdbuf == (void *)&dev &&
             d3d12_fake_backend_cmd_call(2)->query_pool == query_pool &&
             d3d12_fake_backend_cmd_call(2)->index == 7,
          "fake cmd_write_timestamp received the pool and index");
 
-   hr = backend->cmd_copy_query_results(&dev, (void *)&dev, query_pool, 2, 5,
+   hr = backend->cmd->cmd_copy_query_results(&dev, (void *)&dev, query_pool, 2, 5,
                                         (void *)dst, 16, 8);
    CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(3) != NULL &&
             d3d12_fake_backend_cmd_call(3)->cmdbuf == (void *)&dev &&
@@ -1224,7 +1231,7 @@ fake_second_group(VkBuffer dst, struct panvk_shader *shader)
                d3d12_fake_backend_cmd_call(5)->first == 1 &&
                d3d12_fake_backend_cmd_call(5)->count == 3,
             "fake query_pool_reset received the pool and range");
-      hr = backend->cmd_begin_query(&dev, (void *)&dev, occlusion, 2, true,
+      hr = backend->cmd->cmd_begin_query(&dev, (void *)&dev, occlusion, 2, true,
                                     false, 0);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(6) != NULL &&
                d3d12_fake_backend_cmd_call(6)->cmdbuf == (void *)&dev &&
@@ -1233,7 +1240,7 @@ fake_second_group(VkBuffer dst, struct panvk_shader *shader)
                d3d12_fake_backend_cmd_call(6)->precise &&
                !d3d12_fake_backend_cmd_call(6)->reset,
             "fake cmd_begin_query received the pool, index, precise and reset");
-      hr = backend->cmd_end_query(&dev, (void *)&dev, occlusion, 2, 0);
+      hr = backend->cmd->cmd_end_query(&dev, (void *)&dev, occlusion, 2, 0);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(7) != NULL &&
                d3d12_fake_backend_cmd_call(7)->cmdbuf == (void *)&dev &&
                d3d12_fake_backend_cmd_call(7)->query_pool == occlusion &&
@@ -1244,18 +1251,18 @@ fake_second_group(VkBuffer dst, struct panvk_shader *shader)
 
    /* 绑着色器与两次派发：句柄与组数按原样到达。 */
    if (shader != NULL) {
-      hr = backend->cmd_bind_compute_shader(&dev, (void *)&dev,
+      hr = backend->cmd->cmd_bind_compute_shader(&dev, (void *)&dev,
                                             (void *)shader);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(9) != NULL &&
                d3d12_fake_backend_cmd_call(9)->data == (void *)shader,
             "fake cmd_bind_compute_shader received the shader handle");
-      hr = backend->cmd_dispatch(&dev, (void *)&dev, 8, 1, 2);
+      hr = backend->cmd->cmd_dispatch(&dev, (void *)&dev, 8, 1, 2);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(10) != NULL &&
                d3d12_fake_backend_cmd_call(10)->group[0] == 8 &&
                d3d12_fake_backend_cmd_call(10)->group[1] == 1 &&
                d3d12_fake_backend_cmd_call(10)->group[2] == 2,
             "fake cmd_dispatch received the group counts");
-      hr = backend->cmd_dispatch_indirect(&dev, (void *)&dev, (void *)dst, 32);
+      hr = backend->cmd->cmd_dispatch_indirect(&dev, (void *)&dev, (void *)dst, 32);
       CHECK(hr == S_OK && d3d12_fake_backend_cmd_call(11) != NULL &&
                d3d12_fake_backend_cmd_call(11)->dst_buffer == (void *)dst &&
                d3d12_fake_backend_cmd_call(11)->offset == 32,
@@ -1655,11 +1662,11 @@ istat_group(struct panvk_device *ldev, VkBuffer args, struct panvk_shader *shade
 
    /* 同一组经真的后端表再走一遍：前端结构由转接处逐字段换成 PanVK 一侧的一份。
     * 步长 18 由 PanVK 一侧按对齐拒绝，折算成 E_FAIL。 */
-   hr = backend->cmd_dispatch_indirect_state(
+   hr = backend->cmd->cmd_dispatch_indirect_state(
       &dev, cmdbuf, args_ptr, 20, 32, args_ptr, 0, 32, 3, &table_desc);
    CHECK(hr == S_OK,
          "backend cmd_dispatch_indirect_state recorded three dispatches");
-   hr = backend->cmd_dispatch_indirect_state(
+   hr = backend->cmd->cmd_dispatch_indirect_state(
       &dev, cmdbuf, args_ptr, 20, 32, args_ptr, 0, 18, 3, &table_desc);
    CHECK(hr == E_FAIL,
          "backend cmd_dispatch_indirect_state rejects the stride 18");
@@ -1718,7 +1725,7 @@ fake_istat_state_group(void)
    for (unsigned i = 0; i < D3D12_ISTAT_ZERO_FORMAT_COUNT; i++)
       desc.zero_formats[i] = 0x30u + i;
 
-   hr = backend->cmd_dispatch_indirect_state(&dev, cmdbuf, args, 20, 32, buffer,
+   hr = backend->cmd->cmd_dispatch_indirect_state(&dev, cmdbuf, args, 20, 32, buffer,
                                              4, 24, 3, &desc);
    rec = d3d12_fake_backend_cmd_call(0);
    CHECK(hr == S_OK && rec != NULL &&
@@ -1748,7 +1755,7 @@ fake_istat_state_group(void)
    CHECK(same, "fake cmd_dispatch_indirect_state copied the zero formats");
 
    d3d12_fake_backend_fail_cmd_dispatch_indirect_state(E_OUTOFMEMORY);
-   hr = backend->cmd_dispatch_indirect_state(&dev, cmdbuf, args, 20, 32, buffer,
+   hr = backend->cmd->cmd_dispatch_indirect_state(&dev, cmdbuf, args, 20, 32, buffer,
                                              4, 24, 1, &desc);
    CHECK(hr == E_OUTOFMEMORY &&
             d3d12_fake_backend_cmd_call_count() == 2 &&
@@ -1756,6 +1763,143 @@ fake_istat_state_group(void)
          "fake cmd_dispatch_indirect_state records and honours the injected "
          "failure");
    d3d12_fake_backend_fail_cmd_dispatch_indirect_state(S_OK);
+}
+
+/* 第 13 组：池复位的复用检查。做法见文件头第 13 条；计数是进程级的，按前后差核对。 */
+static void
+reuse_group(struct panvk_device *ldev, VkBuffer dst, VkBuffer src)
+{
+   struct panvk_d3d12_reuse_stats s0, s1;
+   struct panvk_d3d12_queue *queue = NULL;
+   void *pool = NULL, *cmdbuf = NULL, *reuse = NULL;
+   uint64_t point = 0, adds[3] = { 0, 0, 0 };
+   uint64_t lag = 0;
+   char line[256];
+   VkResult result;
+
+   result = panvk_d3d12_internal_queue_create(
+      ldev, VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR, &queue);
+   CHECK(result == VK_SUCCESS && queue != NULL &&
+            panvk_d3d12_internal_queue_serial_for_test(queue) != 0,
+         "reuse: a queue with a nonzero serial created");
+   if (queue == NULL)
+      return;
+   result = panvk_d3d12_internal_cmd_pool_create(ldev, &pool);
+   CHECK(result == VK_SUCCESS && pool != NULL, "reuse: command pool created");
+   if (pool == NULL)
+      goto out_queue;
+   result = panvk_d3d12_internal_cmdbuf_acquire(ldev, pool, NULL, &cmdbuf);
+   CHECK(result == VK_SUCCESS && cmdbuf != NULL,
+         "reuse: command buffer acquired");
+   if (cmdbuf == NULL)
+      goto out_pool;
+   record_group(ldev, cmdbuf, dst, src);
+   CHECK(panvk_d3d12_internal_cmdbuf_sync_adds((VkCommandBuffer)cmdbuf, adds) &&
+            adds[2] > 0,
+         "reuse: the recorded copies add to the compute subqueue sync object");
+   for (uint32_t j = 0; j < 3; j++)
+      lag = MAX2(lag, adds[j]);
+
+   /* a. 提交后马上复位 */
+   panvk_d3d12_internal_queue_reuse_stats_for_test(&s0);
+   result = panvk_d3d12_internal_queue_submit(
+      queue, NULL, 0, (const VkCommandBuffer *)&cmdbuf, 1, &point);
+   CHECK(result == VK_SUCCESS && point == 1,
+         "reuse: one command buffer submitted at point 1");
+   result = panvk_d3d12_internal_cmd_pool_reset(ldev, pool);
+   panvk_d3d12_internal_queue_reuse_stats_for_test(&s1);
+   CHECK(result == VK_SUCCESS && s1.checks == s0.checks + 1 &&
+            s1.early == s0.early + 1 && s1.skipped == s0.skipped &&
+            s1.early_tl == s0.early_tl && s1.mode == 's',
+         "reuse: a reset right after the submit counts one early check by "
+         "subqueue, the completion timeline has passed");
+   CHECK(s1.max_lag_kind == 's' && s1.max_lag >= lag &&
+            (s0.max_lag >= lag ||
+             (s1.max_lag == lag && adds[s1.max_lag_subqueue] == lag)),
+         "reuse: max_lag is the largest per-subqueue shortfall");
+
+   /* b. 不再提交、再复位一次：记录已删 */
+   s0 = s1;
+   result = panvk_d3d12_internal_cmd_pool_reset(ldev, pool);
+   panvk_d3d12_internal_queue_reuse_stats_for_test(&s1);
+   CHECK(result == VK_SUCCESS && s1.checks == s0.checks &&
+            s1.early == s0.early && s1.skipped == s0.skipped,
+         "reuse: a second reset without a submit counts nothing");
+
+   /* c. 复用句柄再录、提交，同步对象写成执行完的序号再复位 */
+   result = panvk_d3d12_internal_cmdbuf_acquire(ldev, pool, cmdbuf, &reuse);
+   CHECK(result == VK_SUCCESS && reuse == cmdbuf,
+         "reuse: the same handle is acquired again");
+   if (reuse != NULL) {
+      record_group(ldev, reuse, dst, src);
+      result = panvk_d3d12_internal_queue_submit(
+         queue, NULL, 0, (const VkCommandBuffer *)&reuse, 1, &point);
+      CHECK(result == VK_SUCCESS && point == 2,
+            "reuse: the re-recorded command buffer submitted at point 2");
+      panvk_d3d12_internal_queue_complete_for_test(queue);
+      result = panvk_d3d12_internal_cmd_pool_reset(ldev, pool);
+      panvk_d3d12_internal_queue_reuse_stats_for_test(&s1);
+      CHECK(result == VK_SUCCESS && s1.checks == s0.checks + 1 &&
+               s1.early == s0.early && s1.skipped == s0.skipped,
+            "reuse: a reset after the sync objects reach the targets counts a "
+            "check and no early");
+      s0 = s1;
+   }
+
+   /* d. 再录、提交，拆队列后复位 */
+   reuse = NULL;
+   result = panvk_d3d12_internal_cmdbuf_acquire(ldev, pool, cmdbuf, &reuse);
+   if (result == VK_SUCCESS && reuse != NULL) {
+      record_group(ldev, reuse, dst, src);
+      result = panvk_d3d12_internal_queue_submit(
+         queue, NULL, 0, (const VkCommandBuffer *)&reuse, 1, &point);
+      CHECK(result == VK_SUCCESS, "reuse: submitted once more");
+   }
+   panvk_d3d12_internal_queue_destroy(queue, false);
+   queue = NULL;
+   result = panvk_d3d12_internal_cmd_pool_reset(ldev, pool);
+   panvk_d3d12_internal_queue_reuse_stats_for_test(&s1);
+   CHECK(result == VK_SUCCESS && s1.checks == s0.checks &&
+            s1.skipped == s0.skipped + 1 && s1.early == s0.early,
+         "reuse: a reset after the queue is destroyed counts one skipped");
+
+   /* e. 计数写成的一行 */
+   {
+      const struct panvk_d3d12_reuse_stats f = {
+         .checks = 3,
+         .early = 1,
+         .skipped = 2,
+         .early_tl = 0,
+         .max_lag = 7,
+         .max_lag_kind = 's',
+         .mode = 's',
+         .max_lag_subqueue = 2,
+      };
+      struct panvk_d3d12_reuse_stats t = f;
+      int n = panvk_d3d12_internal_queue_reuse_format(line, sizeof(line), &f, 5);
+
+      CHECK(n > 0 &&
+               strcmp(line, "X-ISS-VK-CMD-GFX-T560 umd reuse checks=3 early=1 "
+                            "skipped=2 max_lag=sq:7 queue=5 early_tl=0 "
+                            "lag_subqueue=2") == 0,
+            "reuse: the umd reuse line by subqueue");
+      t.max_lag_kind = 0;
+      t.mode = 't';
+      t.max_lag = 0;
+      n = panvk_d3d12_internal_queue_reuse_format(line, sizeof(line), &t, 9);
+      CHECK(n > 0 && strstr(line, " max_lag=tl:0 queue=9 ") != NULL,
+            "reuse: the umd reuse line by the completion timeline");
+      CHECK(panvk_d3d12_internal_queue_reuse_format(NULL, 0, &f, 1) == -1 &&
+               panvk_d3d12_internal_queue_reuse_format(line, sizeof(line),
+                                                       NULL, 1) == -1,
+            "reuse: format rejects NULL arguments");
+   }
+
+out_pool:
+   panvk_d3d12_internal_cmd_pool_destroy(ldev, pool);
+out_queue:
+   if (queue != NULL)
+      panvk_d3d12_internal_queue_destroy(queue, false);
 }
 
 int
@@ -1933,6 +2077,39 @@ d3d12_cmd_panvk_cases(struct panvk_device *ldev)
 
    /* 12. 改状态的间接派发经假后端：参数、补丁表与失败注入。 */
    fake_istat_state_group();
+
+   /* 12b. 池复位的复用检查（文件头第 13 条）。要提交，而队列用例的提交失败一条已把
+    * 内部逻辑设备记为丢失（d3d12_queue_panvk_cases.c 的"提交失败"），所以在同一台
+    * 物理设备上另建一台逻辑设备与两个测试缓冲。 */
+   {
+      struct panvk_physical_device *phys =
+         to_panvk_physical_device(ldev->vk.physical);
+      struct panvk_device *rdev = NULL;
+      VkBuffer rsrc = VK_NULL_HANDLE, rdst = VK_NULL_HANDLE;
+      VkDeviceMemory rsrc_mem = VK_NULL_HANDLE, rdst_mem = VK_NULL_HANDLE;
+
+      result = panvk_d3d12_internal_logical_device_create(phys, &rdev);
+      CHECK(result == VK_SUCCESS && rdev != NULL,
+            "reuse: a second logical device built for the reuse group");
+      if (rdev != NULL) {
+         const VkDevice rd = panvk_device_to_handle(rdev);
+
+         if (make_buffer(rdev, 4096, &rsrc, &rsrc_mem) &&
+             make_buffer(rdev, 4096, &rdst, &rdst_mem))
+            reuse_group(rdev, rdst, rsrc);
+         else
+            CHECK(false, "reuse: two test buffers on the second device");
+         if (rsrc_mem != VK_NULL_HANDLE)
+            rdev->vk.dispatch_table.FreeMemory(rd, rsrc_mem, NULL);
+         if (rdst_mem != VK_NULL_HANDLE)
+            rdev->vk.dispatch_table.FreeMemory(rd, rdst_mem, NULL);
+         if (rsrc != VK_NULL_HANDLE)
+            rdev->vk.dispatch_table.DestroyBuffer(rd, rsrc, NULL);
+         if (rdst != VK_NULL_HANDLE)
+            rdev->vk.dispatch_table.DestroyBuffer(rd, rdst, NULL);
+         panvk_d3d12_internal_logical_device_destroy(rdev);
+      }
+   }
 
    /* 13. 测试缓冲收尾。 */
    if (have_buffers) {

@@ -45,6 +45,7 @@
 #include "UavPolicy.h"   /* D11-UAV-BUF：SRV 原始 / 结构化视图的字下标折算 */
 #include "VbRobustPolicy.h"   /* 顶点缓冲零尾巴对 D3D 不可见：ResourceD3dBytes / SO 逻辑长度 */
 #include "TessShaderPolicy.h"   /* 外壳与域建入口的纯逻辑判定 */
+#include "VideoInternal.h"   /* 视频格式资源的平面视图分流 VideoViewResolve */
 
 #include "tgsi/tgsi_scan.h"
 #include "tgsi/tgsi_ureg.h"
@@ -52,28 +53,19 @@
 #include "util/u_inlines.h"
 #include "util/u_sampler.h"
 #include "util/format/u_format.h"
+#include "nir/tgsi_to_nir.h"   /* tgsi_to_nir_last_error：翻译出口拒收时的原因 */
+#include "gallium/drivers/panfrost/pan_wddm_frontend.h"
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
-/* 11.x 的 RasterizedStream 记到 panfrost 的着色器 CSO 上。
- * gallium 的 pipe_shader_state 没有这个字段，建完 GS 状态后调 panfrost 的
- * 入口补记（见文件尾 CreateGeometryShaderWithStreamOutput11_1）。声明照
- * DxgiFns.cpp 的做法写在调用方：panfrost 的 C 头没有 extern "C"，不引它；
- * 该宏的实义是"DLL 链了 panfrost"（d3d10umd/meson.build），软件档（只有
- * softpipe）没有这个符号，也不走这段。链了 panfrost 的 DLL 也可以建在软件屏
- * 上，这时 CSO 不是 panfrost 的结构，panfrost 的入口一律不调（ShaderOnPanfrost）。
- * 软件屏上多流 GS 的 RasterizedStream 没有人读：几何着色器走 softpipe 自己的
- * 执行，Rast 流的选择随 softpipe，D3D10 没有这个声明，行为不变。 */
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
-struct panfrost_uncompiled_shader;
-extern "C" void panfrost_gs_set_rasterized_stream(
-   struct panfrost_uncompiled_shader *gs_state, unsigned stream);
-extern "C" void *panfrost_create_shader_state_mirrored(
-   struct pipe_context *pctx, mesa_shader_stage stage,
-   const struct pipe_shader_state *cso, uint32_t register_mirrors);
-#endif
+/* 11.x 的 RasterizedStream 与寄存器另写份掩码记到 panfrost 的着色器 CSO 上（入口声明
+ * 在 pan_wddm_frontend.h，只在 D3D10UMD_HAVE_PANFROST 档调）。
+ * 链了 panfrost 的 DLL 也可以建在软件屏上，这时 CSO 不是 panfrost 的
+ * 结构，panfrost 的入口一律不调（ShaderOnPanfrost）。软件屏上多流 GS 的
+ * RasterizedStream 没有人读：几何着色器走 softpipe 自己的执行，Rast 流的选择随
+ * softpipe，D3D10 没有这个声明，行为不变。 */
 
 /* 按阶段建一份 pipe 着色器状态。图形阶段建 CSO 的两处（ShaderCreateFinish 与流
  * 输出对象的 CreateStreamOutVariant）都经这里，判据只有一个：
@@ -87,17 +79,15 @@ extern "C" void *panfrost_create_shader_state_mirrored(
  * 不交掩码时驱动全部留下，结果相同，只多写几个 varying。stage 是建出的 CSO 的阶段
  *（域来源的流输出对象建的是几何状态，stage 为几何）。 */
 /* 设备建在 panfrost 屏上（screen_cookie 非空）时为真：只有这时 pipe 着色器状态
- * 是 panfrost_uncompiled_shader，可以交给 panfrost 的私有入口。 */
+ * 是 panfrost_uncompiled_shader，可以交给 panfrost 的私有入口。调用点都在
+ * D3D10UMD_HAVE_PANFROST 段里，软件档不编它（否则报 -Wunused-function）。 */
+#if defined(D3D10UMD_HAVE_PANFROST)
 static bool
 ShaderOnPanfrost(const Device *pDevice)
 {
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
    return pDevice->screen_cookie != NULL;
-#else
-   (void)pDevice;
-   return false;
-#endif
 }
+#endif
 
 static void *
 ShaderCreatePipeState(Device *pDevice, mesa_shader_stage stage,
@@ -106,7 +96,7 @@ ShaderCreatePipeState(Device *pDevice, mesa_shader_stage stage,
 {
    struct pipe_context *pipe = pDevice->pipe;
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    if (register_mirrors && ShaderOnPanfrost(pDevice) &&
        (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_GEOMETRY ||
         stage == MESA_SHADER_TESS_EVAL))
@@ -300,7 +290,7 @@ CreateStreamOutVariant(Device *pDevice, Shader *src, Shader *so,
                "declaration";
    }
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    if (handle && ShaderOnPanfrost(pDevice)) {
       panfrost_gs_set_rasterized_stream(
          reinterpret_cast<struct panfrost_uncompiled_shader *>(handle),
@@ -1069,8 +1059,6 @@ DestroySampler(D3D10DDI_HDEVICE hDevice,     // IN
  * ----------------------------------------------------------------------
  */
 
-extern "C" const char *tgsi_to_nir_last_error(void);
-
 /*
  * 建着色器失败的统一出口（各阶段含计算着色器都经这里）：翻译、tgsi_to_nir、
  * 建 pipe 状态任一步失败，或建入口在翻译前拒绝输入。
@@ -1738,7 +1726,7 @@ ShaderCreateGeometryShaderWithStreamOutputCommon(
    ShaderGsCreated("geometry-so", pShaderCode,
                    pShader->state.stream_output.num_outputs);
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    /* RasterizedStream 记到 panfrost 的 CSO 上（多流的 rast
     * 程序按它只留这条流的顶点，~0u 全不光栅化）。10.x 没有这个声明（全流 0，
     * 缺省值就是 0），只有 11.x 的入口记。panfrost 的 CSO 是建 GS 状态的返回值，
@@ -2555,15 +2543,11 @@ CreateShaderResourceView(
  * ----------------------------------------------------------------------
  */
 
-/* 视频格式资源的平面视图分流（VideoResource.cpp 定义）。
- * 返回 0 非视频、1 视频视图成立（出参给目标平面别名）、2 视频视图拒绝（内部按
- * "video:" 前缀已写一行原因）。11.0 / 11.1 / 2.0 三版 SRV 入口都下沉到
- * CreateShaderResourceView1，这里一处分流即覆盖三版；DeviceFuncsWddm.cpp 的 2.0
- * 入口另加一处分流（视频资源绕过 PlaneSlice 拒绝）。非视频资源路径逐位不变。 */
-extern "C" int
-VideoViewResolve(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDrvResource,
-                 unsigned view_dxgi_format, unsigned resource_dimension,
-                 int view_kind, struct pipe_resource **out_alias);
+/* 视频格式资源的平面视图分流 VideoViewResolve（VideoResource.cpp 定义，原型在
+ * VideoInternal.h）。返回 0 非视频、1 视频视图成立（出参给目标平面别名）、2 视频
+ * 视图拒绝（内部按 "video:" 前缀已写一行原因）。11.0 / 11.1 / 2.0 三版 SRV 入口都
+ * 下沉到 CreateShaderResourceView1，这里一处分流即覆盖三版；DeviceFuncsWddm.cpp 的
+ * 2.0 入口另加一处分流（视频资源绕过 PlaneSlice 拒绝）。非视频资源路径逐位不变。 */
 void APIENTRY
 CreateShaderResourceView1(
    D3D10DDI_HDEVICE hDevice,                                                     // IN
@@ -3730,7 +3714,7 @@ CalcPrivateGeometryShaderWithStreamOutput11_1(
  *     GsStreamPolicy.h 的步长上限。
  * so_only（没有字节码或字节码是顶点、域着色器的：不带几何着色器的流输出）只收
  * 流 0 的声明——几何阶段之前那一级只有一条流，非 0 流按越界拒。
- * 软件档（只有 softpipe，没有 D3D10UMD_HAVE_PANFROST_OFFER）：声明照收、
+ * 软件档（只有 softpipe，没有 D3D10UMD_HAVE_PANFROST）：声明照收、
  * 步长照填，RasterizedStream 没有人读（软件屏的几何着色器执行里没有这一步，
  * D3D10 没有这个声明，行为不变）。 */
 void APIENTRY

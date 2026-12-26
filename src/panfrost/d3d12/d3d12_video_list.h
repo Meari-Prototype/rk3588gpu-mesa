@@ -201,6 +201,60 @@ void
 d3d12_video_list_predicate(const struct d3d12_video_list *list,
                            struct d3d12_video_predicate_snapshot *out);
 
+/* ---- 三张视频命令列表表的公共项与永久桩 ------------------------------------ */
+
+/* 解码与编码两张表的公共项，以及受保护会话与列表一级的永久桩（三张视频命令列表表
+ * 共用），实现在 d3d12_video_list_cmds.c，由视频区（d3d12_video_area.c）装表。三张
+ * 表的成员原型各不相同，声明照 WDK 头的成员类型逐项写；实现文件也包含本头，签名
+ * 与 WDK 成员类型都由编译期核对（装表处的赋值核成员类型）。 */
+void APIENTRY
+d3d12_video_list_cmd_close(D3D12DDI_HCOMMANDLIST hCommandList);
+void APIENTRY
+d3d12_video_list_cmd_reset(D3D12DDI_HCOMMANDLIST hCommandList,
+                           const D3D12DDIARG_RESETCOMMANDLIST_0040 *pArgs);
+void APIENTRY
+d3d12_video_list_cmd_discard_resource(
+   D3D12DDI_HCOMMANDLIST hCommandList, D3D12DDI_HRESOURCE hDrvResource,
+   const D3D12DDIARG_DISCARD_RESOURCE_0003 *pArgs);
+void APIENTRY
+d3d12_video_list_cmd_set_marker(D3D12DDI_HCOMMANDLIST hCommandList,
+                                UINT64 marker);
+void APIENTRY
+d3d12_video_list_cmd_resource_barrier(
+   D3D12DDI_HCOMMANDLIST hCommandList, UINT Count,
+   const D3D12DDIARG_RESOURCE_BARRIER_0022 *pBarriers);
+void APIENTRY
+d3d12_video_list_cmd_barrier(D3D12DDI_HCOMMANDLIST hCommandList,
+                             UINT32 NumBarriers,
+                             const D3D12DDIARG_BARRIER_0094 *pBarriers);
+void APIENTRY
+d3d12_video_list_cmd_set_protected_resource_session(
+   D3D12DDI_HCOMMANDLIST hCommandList,
+   D3D12DDI_HPROTECTEDRESOURCESESSION_0030 hProtectedResourceSession);
+HRESULT APIENTRY
+d3d12_video_list_cmd_initialize_video_extension_command(
+   D3D12DDI_HCOMMANDLIST hCommandList,
+   D3D12DDI_HVIDEOEXTENSIONCOMMAND_0063 hDrvVideoExtensionCommand,
+   const void *pInitializationParameters,
+   SIZE_T InitializationParametersSizeInBytes);
+HRESULT APIENTRY
+d3d12_video_list_cmd_execute_video_extension_command(
+   D3D12DDI_HCOMMANDLIST hCommandList,
+   D3D12DDI_HVIDEOEXTENSIONCOMMAND_0063 hDrvVideoExtensionCommand,
+   const void *pExecutionParameters,
+   SIZE_T ExecutionParametersSizeInBytes);
+void APIENTRY
+d3d12_video_list_cmd_estimate_motion(
+   D3D12DDI_HCOMMANDLIST hCommandList,
+   D3D12DDI_HVIDEOMOTIONESTIMATOR_0053 hDrvMotionEstimator,
+   const D3D12DDI_VIDEO_MOTION_ESTIMATOR_OUTPUT_0053 *pOutputArguments,
+   const D3D12DDI_VIDEO_MOTION_ESTIMATOR_INPUT_0053 *pInputArguments);
+void APIENTRY
+d3d12_video_list_cmd_resolve_video_motion_vector_heap(
+   D3D12DDI_HCOMMANDLIST hCommandList,
+   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_OUTPUT_0060 *pOutputArguments,
+   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_INPUT_0053 *pInputArguments);
+
 #ifdef __cplusplus
 }
 #endif

@@ -27,6 +27,7 @@
 #include "zink_compiler.h"
 #include "zink_context.h"
 #include "zink_descriptors.h"
+#include "zink_driver_rules.h"
 #include "zink_fence.h"
 #include "vk_format.h"
 #include "zink_format.h"
@@ -3010,6 +3011,10 @@ init_driver_workarounds(struct zink_screen *screen)
    default:
       break;
    }
+   /* rk3588gpu-win：PanVK 的 MSRTSS 让每张可渲染图像按每种采样数多占内存（见
+    * zink_driver_rules.h），改走 zink 自带的按需临时多采样图像 */
+   if (!zink_driver_uses_msrtss(zink_driverid(screen)))
+      screen->info.have_EXT_multisampled_render_to_single_sampled = false;
    /* TODO: maybe compile multiple variants for different set counts for compact mode? */
    if (screen->info.props.limits.maxBoundDescriptorSets < ZINK_DESCRIPTOR_ALL_TYPES ||
        zink_debug & (ZINK_DEBUG_COMPACT | ZINK_DEBUG_NOSHOBJ))

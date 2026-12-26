@@ -22,7 +22,7 @@
  *      语义保留：那是 Linux panthor 与本驱动硬件调度路径共有的行为。
  *
  * 设备是否丢失取 pan_kmod_dev_query_removed 的返回值。wddm 后端在设备尚未被
- * 记成移除或置错时会为此发一次 Escape 查询（pan_wddm_kmod.c 的
+ * 记成移除或置错时会为此发一次 Escape 查询（pan_wddm_kmod_util.c 的
  * pan_wddm_kmod_dev_probe_removed）；设备已被记成移除或置错时只读粘滞位，不发
  * 调用。这个查询发生在组故障之后的检查点，不在提交的热路径上。
  *

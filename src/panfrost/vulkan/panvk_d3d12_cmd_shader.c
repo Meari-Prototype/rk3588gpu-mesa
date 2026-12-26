@@ -5,14 +5,14 @@
 
 /* 文档：D12-CMD-HOOK
  *
- * "命令"一节里要读命令缓冲布局的两个入口：绑定计算着色器，与记下 D3D12 图形
- * 管线状态的强制采样数。两者与本节其余入口分开编：往命令缓冲的计算状态记着色器
- * 要读 struct panvk_shader 的布局（取 vk 成员交给设备的 shader_ops），强制采样数
- * 要写 struct panvk_cmd_buffer 的字段，而这两个头不定义 PAN_ARCH 就报错，因此
- * 本文件与 panvk_d3d12_shader.c 同一份静态库（-DPAN_ARCH=10 的
- * d3d12_panvk_dev_shader）编译；取 10 不影响读到的字段，理由见
- * d3d12/meson.build 里那一份库的注释。两个入口另核运行中的架构，不是 v10 时写
- * 一行原因并拒绝。
+ * "命令"一节里要读命令缓冲布局的入口：绑定计算着色器、记下 D3D12 图形管线
+ * 状态的强制采样数，与 Blt 呈现的三流模式。它们与本节其余入口分开编：往命令
+ * 缓冲的计算状态记着色器要读 struct panvk_shader 的布局（取 vk 成员交给设备的
+ * shader_ops），强制采样数与三流模式要写 struct panvk_cmd_buffer 的字段，而这
+ * 两个头不定义 PAN_ARCH 就报错，因此本文件与 panvk_d3d12_shader.c 同一份静态库
+ * （-DPAN_ARCH=10 的 d3d12_panvk_dev_shader）编译；取 10 不影响读到的字段，理由
+ * 见 d3d12/meson.build 里那一份库的注释。读写命令缓冲的入口另核运行中的架构，
+ * 不是 v10 时写一行原因并拒绝。
  *
  * 绑定经设备的 shader_ops（panvk_cmd_bind_shaders）把着色器记进命令缓冲的
  * 计算状态，随后的派发入口用它执行；这条路是 PanVK 自己的着色器对象路径，与
@@ -56,9 +56,10 @@
 enum panvk_d3d12_cmd_shader_log_reason {
    PANVK_D3D12_CMD_SHADER_LOG_BIND_PARAMS = 0,
    PANVK_D3D12_CMD_SHADER_LOG_FORCED_SAMPLES_PARAMS,
-   PANVK_D3D12_CMD_SHADER_LOG_FORCED_SAMPLES_ARCH,
+   PANVK_D3D12_CMD_SHADER_LOG_ARCH,
    PANVK_D3D12_CMD_SHADER_LOG_FORCED_SAMPLES_VALUE,
    PANVK_D3D12_CMD_SHADER_LOG_FORCED_SAMPLES_IN_PASS,
+   PANVK_D3D12_CMD_SHADER_LOG_PRESENT_ORDER_PARAMS,
    PANVK_D3D12_CMD_SHADER_LOG_COUNT,
 };
 
@@ -73,9 +74,9 @@ panvk_d3d12_cmd_shader_log_once(enum panvk_d3d12_cmd_shader_log_reason reason)
 
 /* 取命令缓冲并按运行中的架构核对。本文件按 v10 编译：struct panvk_cmd_buffer 的
  * 状态布局随架构变化，v10 以外读到的偏移不对。命令缓冲为空时什么也不写（调用方
- * 在参数那一行已经写出），架构不对时写一行原因。 */
+ * 在参数那一行已经写出），架构不对时写一行原因（what 是入口的说法）。 */
 static struct panvk_cmd_buffer *
-forced_sample_count_cmdbuf(VkCommandBuffer cmdbuf)
+v10_cmdbuf(VkCommandBuffer cmdbuf, const char *what)
 {
    struct panvk_cmd_buffer *cmd;
    struct panvk_physical_device *pdev;
@@ -92,9 +93,11 @@ forced_sample_count_cmdbuf(VkCommandBuffer cmdbuf)
 
    if (arch != 10) {
       if (panvk_d3d12_cmd_shader_log_once(
-             PANVK_D3D12_CMD_SHADER_LOG_FORCED_SAMPLES_ARCH)) {
-         mesa_loge("panvk_d3d12: set forced sample count rejected: gpu_id 0x%x "
-                   "is arch %u; this file reads the v10 command buffer",
+             PANVK_D3D12_CMD_SHADER_LOG_ARCH)) {
+         mesa_loge("panvk_d3d12: %s rejected: gpu_id 0x%x is arch %u; this "
+                   "file reads the v10 command buffer (logged once per process "
+                   "for all entries of this file)",
+                   what,
                    pdev->kmod.dev == NULL ? 0 : pdev->kmod.dev->props.gpu_id,
                    arch);
       }
@@ -146,7 +149,7 @@ panvk_d3d12_internal_cmd_set_forced_sample_count(struct panvk_device *device,
    }
 
    struct panvk_cmd_buffer *cmd =
-      forced_sample_count_cmdbuf((VkCommandBuffer)cmdbuf);
+      v10_cmdbuf((VkCommandBuffer)cmdbuf, "set forced sample count");
 
    if (cmd == NULL)
       return VK_ERROR_INITIALIZATION_FAILED;
@@ -186,6 +189,39 @@ panvk_d3d12_internal_cmd_set_forced_sample_count(struct panvk_device *device,
     * 的第一个绘制之前按它填，早于任何 DCD。 */
    gfx_state_set_dirty(cmd, RENDER_STATE);
 
+   return VK_SUCCESS;
+}
+
+VkResult
+panvk_d3d12_internal_cmd_present_order(struct panvk_device *device,
+                                       void *cmdbuf)
+{
+   if (device == NULL || cmdbuf == NULL) {
+      if (panvk_d3d12_cmd_shader_log_once(
+             PANVK_D3D12_CMD_SHADER_LOG_PRESENT_ORDER_PARAMS)) {
+         mesa_loge("panvk_d3d12: present order rejected: logical device is %s, "
+                   "command buffer is %s",
+                   device == NULL ? "NULL" : "valid",
+                   cmdbuf == NULL ? "NULL" : "valid");
+      }
+      return VK_ERROR_INITIALIZATION_FAILED;
+   }
+
+   struct panvk_cmd_buffer *cmd =
+      v10_cmdbuf((VkCommandBuffer)cmdbuf, "present order");
+
+   if (cmd == NULL)
+      return VK_ERROR_INITIALIZATION_FAILED;
+   if (cmd->state.force_all_streams)
+      return VK_SUCCESS;
+
+   cmd->state.force_all_streams = true;
+
+   /* 置上之前录的屏障可能把对空 VT/片元的等待与缓存刷新推迟进了 pending（三流
+    * 模式之外的单流优化）。当场写进各自的流：此后这两条子队列不再推迟，结尾也
+    * 不丢 pending，这一刻之前的也要落地。计算子队列从不推迟，不用冲刷。 */
+   panvk_per_arch(cmd_flush_pending_sync)(cmd, PANVK_SUBQUEUE_VERTEX_TILER);
+   panvk_per_arch(cmd_flush_pending_sync)(cmd, PANVK_SUBQUEUE_FRAGMENT);
    return VK_SUCCESS;
 }
 

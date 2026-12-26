@@ -6,7 +6,7 @@
 /*
  * WDDM 共享分配在两个前端共用的布局函数（pan_wddm_shared_layout.h）的主机单测。
  *
- * 对照方式：gallium 的两个现有实现（pan_resource.c 的
+ * 对照方式：gallium 的两个现有实现（pan_resource_wddm.c 的
  * panfrost_wddm_shared_linear_layout、panfrost_afbc_primary_layout）都要
  * struct pipe_screen——即一个活的 panfrost 设备（kmod 设备、后端架构、能力），
  * 主机上没有这种设备，单测无法创建；也只有 gallium 的 panfrost 档才编它们，本单测
@@ -88,7 +88,7 @@ static int g_failures;
 
 /* ---- 复刻 gallium 的两个实现 ---------------------------------------------- */
 
-/* pan_resource.c 的 panfrost_wddm_shared_linear_layout：单级单层给显式行距（行距由
+/* pan_resource_wddm.c 的 panfrost_wddm_shared_linear_layout：单级单层给显式行距（行距由
  * 一行块的字节数按 row_pitch_align 取整得到），多级或多层走隐式布局。返回第 0 级
  * 行距与总大小。 */
 static bool
@@ -136,7 +136,7 @@ replica_linear_layout(unsigned arch, enum pipe_format format, unsigned width,
    return true;
 }
 
-/* pan_resource.c 的 panfrost_afbc_primary_layout：修饰符只认 0x51 那一种，单级单
+/* pan_resource_wddm.c 的 panfrost_afbc_primary_layout：修饰符只认 0x51 那一种，单级单
  * 层、二维、单采样，不给显式布局。返回行距（pan_image_get_wsi_row_pitch）、头长与
  * 总长。 */
 static bool

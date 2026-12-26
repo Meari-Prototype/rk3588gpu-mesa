@@ -641,6 +641,11 @@ main(void)
       memset(&hwq, 0, sizeof(hwq));
       hwq_progress_mem = 0;
       memcpy(&xp_hwq, &pan_wddm_xport_d3dddi, sizeof(xp_hwq));
+      /* 拷贝出的表不算回调传输（改前按表的地址判，拷贝与原表地址不同）：清掉表尾四项，用例原意不变 */
+      xp_hwq.kind = 0;
+      xp_hwq.caps = 0;
+      xp_hwq.dev_destroyed = NULL;
+      xp_hwq.ctx_lookup = NULL;
       xp_hwq.create_hw_queue = fake_create_hw_queue;
       xp_hwq.destroy_hw_queue = fake_destroy_hw_queue;
       xp_hwq.submit_command_to_hw_queue = fake_submit_hwq;

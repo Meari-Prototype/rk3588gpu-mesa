@@ -155,6 +155,39 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
     suite : ['rkvcodec'],
   )
 
+  test('rkvcodec_av1_state',
+    executable(
+      'vcodec_av1_state_test',
+      files('vcodec_av1_state_test.c'),
+      include_directories : [rkvcodec_inc],
+      c_args : rkvcodec_extra_args,
+      link_with : [lib_rkvcodec],
+    ),
+    suite : ['rkvcodec'],
+  )
+
+  test('rkvcodec_av1_frame',
+    executable(
+      'vcodec_av1_frame_test',
+      files('vcodec_av1_frame_test.c'),
+      include_directories : [rkvcodec_inc],
+      c_args : rkvcodec_extra_args,
+      link_with : [lib_rkvcodec],
+    ),
+    suite : ['rkvcodec'],
+  )
+
+  test('rkvcodec_av1_gm',
+    executable(
+      'vcodec_av1_gm_test',
+      files('vcodec_av1_gm_test.c'),
+      include_directories : [rkvcodec_inc],
+      c_args : rkvcodec_extra_args,
+      link_with : [lib_rkvcodec],
+    ),
+    suite : ['rkvcodec'],
+  )
+
   test('rkvcodec_av1_cdf',
     executable(
       'vcodec_av1_cdf_test',
@@ -203,6 +236,28 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
     executable(
       'vcodec_vp9_test',
       files('vcodec_vp9_test.c'),
+      include_directories : [rkvcodec_inc],
+      c_args : rkvcodec_extra_args,
+      link_with : [lib_rkvcodec],
+    ),
+    suite : ['rkvcodec'],
+  )
+
+  test('rkvcodec_vp9_state',
+    executable(
+      'vcodec_vp9_state_test',
+      files('vcodec_vp9_state_test.c'),
+      include_directories : [rkvcodec_inc],
+      c_args : rkvcodec_extra_args,
+      link_with : [lib_rkvcodec],
+    ),
+    suite : ['rkvcodec'],
+  )
+
+  test('rkvcodec_vp9_build',
+    executable(
+      'vcodec_vp9_build_test',
+      files('vcodec_vp9_build_test.c'),
       include_directories : [rkvcodec_inc],
       c_args : rkvcodec_extra_args,
       link_with : [lib_rkvcodec],

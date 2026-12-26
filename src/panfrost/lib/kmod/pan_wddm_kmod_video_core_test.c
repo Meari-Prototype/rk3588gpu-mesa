@@ -14,7 +14,7 @@
  * （每段把栅栏页推一步），再回到点或失败。
  *
  * 日志不在一层里直接写出：调用方给的回调收到已格式化的文字，本文件把它存进缓冲，
- * 与期望串逐字比较。期望串按起点 src/gallium/frontends/d3d10umd/VideoCore.cpp 里
+ * 与期望串逐字比较。期望串按起点 src/gallium/frontends/d3d10umd/video/VideoCore.cpp 里
  * 同一调用的格式串与取值拼出，不从新代码抄。限频口照 d3d10umd_log_slot 的缺省档
  * （同一个计数器前 3 次写），并记下每次收到的计数器指针：调用点各失败一次时，前 32
  * 个各拿到一个计数器，第 33 个起共用最后一组（限频表 32 格，满了共用最后一组，
@@ -1270,7 +1270,7 @@ case_cpu_wait_segments(void)
 int
 main(void)
 {
-   /* 结构布局：前端的镜像（VideoKmod.h 的 vd_node_ctx）按同一份字段序读写本层的
+   /* 结构布局：前端的 VideoNodeCtx（VideoCore.h，对本结构有 static_assert）按同一份字段序读写本层的
     * 上下文，两处任一字段挪位都要在这里看出来。 */
    check_bool("ctx: dev at offset 0",
               offsetof(struct pan_wddm_kmod_video_core_ctx, dev) == 0, true);
@@ -1284,7 +1284,7 @@ main(void)
               offsetof(struct pan_wddm_kmod_video_core_ctx, fence_value) ==
                  offsetof(struct pan_wddm_kmod_video_core_ctx, fence) +
                     sizeof(struct pan_wddm_fence), true);
-   /* 回调表：前端镜像（VideoKmod.h 的 vd_core_log）按位置写初始化，详细档排在
+   /* 回调表：前端（VideoCore.cpp）按位置写 pan_wddm_kmod_video_core_log 的初始化，详细档排在
     * 两个对象之后。 */
    check_bool("log: verbose follows lost_ctx",
               offsetof(struct pan_wddm_kmod_video_core_log, verbose) ==

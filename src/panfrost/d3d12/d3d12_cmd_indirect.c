@@ -74,6 +74,8 @@
 #include "d3d12_cmd_rays.h"
 #include "d3d12_cmd_root.h"
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
+#include "d3d12_rt_backend.h"
 #include "d3d12_draw_rules.h"
 #include "d3d12_internal_shader.h"
 #include "d3d12_log.h"
@@ -507,8 +509,8 @@ indirect_draw_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    if (mesh) {
       if (dev->backend == NULL ||
           (count_buffer != NULL
-              ? dev->backend->cmd_draw_mesh_indirect_count == NULL
-              : dev->backend->cmd_draw_mesh_indirect == NULL)) {
+              ? dev->backend->cmd->cmd_draw_mesh_indirect_count == NULL
+              : dev->backend->cmd->cmd_draw_mesh_indirect == NULL)) {
          D3D12_LOG_ONCE("indirect no mesh draw backend",
                         "%s: command list %p: this build has no indirect mesh "
                         "draw backend, the indirect execution is not recorded",
@@ -517,11 +519,11 @@ indirect_draw_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          return false;
       }
       if (count_buffer != NULL)
-         hr = dev->backend->cmd_draw_mesh_indirect_count(
+         hr = dev->backend->cmd->cmd_draw_mesh_indirect_count(
             dev, cmdbuf, arg_buffer, arg_offset, count_buffer, count_offset,
             MaxCommandCount, (uint32_t)stride);
       else
-         hr = dev->backend->cmd_draw_mesh_indirect(
+         hr = dev->backend->cmd->cmd_draw_mesh_indirect(
             dev, cmdbuf, arg_buffer, arg_offset, MaxCommandCount,
             (uint32_t)stride);
       if (FAILED(hr)) {
@@ -548,7 +550,7 @@ indirect_draw_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return true;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_draw_indirect == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_draw_indirect == NULL) {
       D3D12_LOG_ONCE("indirect no draw indirect backend",
                      "%s: command list %p: this build has no indirect draw "
                      "backend, the indirect execution is not recorded",
@@ -556,7 +558,7 @@ indirect_draw_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_draw_indirect(
+   hr = dev->backend->cmd->cmd_draw_indirect(
       dev, cmdbuf, indexed, arg_buffer, arg_offset, count_buffer, count_offset,
       MaxCommandCount, (uint32_t)stride);
    if (FAILED(hr)) {
@@ -694,7 +696,7 @@ indirect_rays_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
 
       /* 改写写进临时缓冲，展开的间接派发与光追着色器都从它读：屏障把着色器写接到
        * 间接读与着色器读。 */
-      if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
          D3D12_LOG_ONCE("indirect rays no barrier backend",
                         "%s: command list %p: this build has no barrier backend, "
                         "the indirect execution is not recorded",
@@ -702,7 +704,7 @@ indirect_rays_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_barrier(dev, cmdbuf,
+      hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf,
                                      D3D12_CMD_STAGE_COMPUTE_SHADER,
                                      D3D12_CMD_ACCESS_SHADER_WRITE,
                                      D3D12_CMD_STAGE_DRAW_INDIRECT |
@@ -743,7 +745,7 @@ indirect_rays_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_trace_rays_indirect2 == NULL) {
+   if (dev->backend == NULL || dev->backend->rt->cmd_trace_rays_indirect2 == NULL) {
       D3D12_LOG_ONCE("indirect rays no backend",
                      "%s: command list %p: this build has no indirect ray "
                      "dispatch backend, the indirect execution is not recorded",
@@ -753,7 +755,7 @@ indirect_rays_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    }
 
    for (i = 0; i < MaxCommandCount; i++) {
-      hr = dev->backend->cmd_trace_rays_indirect2(
+      hr = dev->backend->rt->cmd_trace_rays_indirect2(
          dev, cmdbuf, args_buffer, args_offset + (uint64_t)i * args_stride);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("indirect ray dispatch failed",
@@ -876,7 +878,7 @@ indirect_dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       }
 
       /* 改写写进临时缓冲，展开的间接派发从它读：屏障把着色器写接到间接读。 */
-      if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+      if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
          D3D12_LOG_ONCE("indirect no barrier backend",
                         "%s: command list %p: this build has no barrier backend, "
                         "the indirect execution is not recorded",
@@ -884,7 +886,7 @@ indirect_dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
          return;
       }
-      hr = dev->backend->cmd_barrier(dev, cmdbuf,
+      hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf,
                                      D3D12_CMD_STAGE_COMPUTE_SHADER,
                                      D3D12_CMD_ACCESS_SHADER_WRITE,
                                      D3D12_CMD_STAGE_DRAW_INDIRECT,
@@ -923,7 +925,7 @@ indirect_dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
       return;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_dispatch_indirect == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_dispatch_indirect == NULL) {
       D3D12_LOG_ONCE("indirect no dispatch backend",
                      "%s: command list %p: this build has no indirect dispatch "
                      "backend, the indirect execution is not recorded",
@@ -933,7 +935,7 @@ indirect_dispatch_record(D3D12DDI_HCOMMANDLIST hCommandList, const char *entry,
    }
 
    for (i = 0; i < MaxCommandCount; i++) {
-      hr = dev->backend->cmd_dispatch_indirect(
+      hr = dev->backend->cmd->cmd_dispatch_indirect(
          dev, cmdbuf, args_buffer, args_offset + (uint64_t)i * args_stride);
       if (FAILED(hr)) {
          D3D12_LOG_ONCE("indirect dispatch failed",

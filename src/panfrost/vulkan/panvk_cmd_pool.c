@@ -71,6 +71,21 @@ panvk_CreateCommandPool(VkDevice _device,
    panvk_bo_pool_init(&pool->varying_bo_pool);
    panvk_bo_pool_init(&pool->tls_bo_pool);
    panvk_bo_pool_init(&pool->tls_big_bo_pool);
+   panvk_bo_pool_init(&pool->cs_big_bo_pool);
+   panvk_bo_pool_init(&pool->desc_big_bo_pool);
+#ifdef PAN_WDDM
+   /* rk3588gpu-win：带栅栏判定的缓存在高水位就逐出（unref 经延迟释放表，不会
+    * 早于 GPU），免得复位快于 GPU 完成时缓存无限涨。64 块 / 64 MiB 每池。 */
+   struct panvk_bo_pool *slab_pools[] = {
+      &pool->cs_bo_pool,    &pool->desc_bo_pool,    &pool->varying_bo_pool,
+      &pool->tls_bo_pool,   &pool->tls_big_bo_pool, &pool->cs_big_bo_pool,
+      &pool->desc_big_bo_pool,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(slab_pools); i++) {
+      slab_pools[i]->max_bos = 64;
+      slab_pools[i]->max_bytes = 64ull * 1024 * 1024;
+   }
+#endif
    list_inithead(&pool->push_sets);
    pool->shared_tls = NULL;
    *pCmdPool = panvk_cmd_pool_to_handle(pool);
@@ -97,6 +112,8 @@ panvk_DestroyCommandPool(VkDevice _device, VkCommandPool commandPool,
    panvk_bo_pool_cleanup(&pool->varying_bo_pool);
    panvk_bo_pool_cleanup(&pool->tls_bo_pool);
    panvk_bo_pool_cleanup(&pool->tls_big_bo_pool);
+   panvk_bo_pool_cleanup(&pool->cs_big_bo_pool);
+   panvk_bo_pool_cleanup(&pool->desc_big_bo_pool);
 
    list_for_each_entry_safe(struct panvk_cmd_pool_obj, obj, &pool->push_sets,
                             node) {

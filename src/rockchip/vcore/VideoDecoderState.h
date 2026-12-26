@@ -6,8 +6,8 @@
 /*
  * VideoDecoderState.h --
  *    H.264 解码器状态的纯逻辑（D3D11 与 D3D9 两侧的解码器公共层
- *    vcore_decode.cpp 共用；表面号表、缓冲集合规则与恢复点等待另给 HEVC、VP9、
- *    AV1 的状态头用）。本头做这几件事：
+ *    vcore_decode.cpp 与 vcore_decode_h264.cpp 共用；表面号表、缓冲集合规则与
+ *    恢复点等待另给 HEVC、VP9、AV1 的状态头用）。本头做这几件事：
  *      1. 表面号表：DXVA_PicEntry_H264.Index7Bits 是应用给表面的号，驱动不假定
  *         它等于纹理层号。每帧把输出目标（资源、层折算成亮度与 colmv 的 GPU 地址）
  *         记到 CurrPic.Index7Bits 一项；参考帧按号查表；同号换表面按新表面覆盖；
@@ -85,7 +85,7 @@
 /* 提交路径的取数结构里只出现这两个不透明指针：码流块（CPU 写它用）与视频
  * 监视栅栏（读当前值、等待用）。二者的定义都不需要拉进本头。 */
 struct pipe_resource;
-struct vd_fence;          /* kmod 栅栏的镜像（VideoKmod.h） */
+struct pan_wddm_fence;    /* kmod 的视频监视栅栏（pan_wddm_fence.h） */
 struct pan_kmod_dev;      /* kmod 设备，只当不透明句柄 */
 
 namespace d3d10umd_viddec {
@@ -1062,10 +1062,10 @@ struct SubmitBindings {
    uint64_t colmv_size;
    uint32_t slot_count;
    uint64_t cmd_buf_va;             /* 视频上下文的命令缓冲（kmod 建）的 GPU 地址 */
-   uint32_t cmd_buf_bytes;          /* 同一块命令缓冲的字节数（vd_cmdbuf::size） */
+   uint32_t cmd_buf_bytes;          /* 同一块命令缓冲的字节数（pan_wddm_kmod_video_cmdbuf::size） */
    struct pan_kmod_dev *kmod_dev;   /* kmod 设备（kmod 入口第一参） */
    uint64_t hcontext;               /* 视频上下文句柄 */
-   struct vd_fence *video_fence;
+   struct pan_wddm_fence *video_fence;
    /* 视频上下文上已提交作业的最高栅栏值（0 = 还没提交过）。同一设备的各个
     * 解码器共用一个视频上下文与一个栅栏，这个值因此记在上下文里；提交路径
     * 读它定下一个值，提交成功后写回。 */

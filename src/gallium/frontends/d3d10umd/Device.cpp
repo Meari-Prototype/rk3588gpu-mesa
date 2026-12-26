@@ -44,6 +44,7 @@
 #include "State.h"
 #include "Format.h"
 #include "FormatCaps.h"
+#include "PanFormatBridge.h"
 #include "TileLayout.h"
 #include "UavFormatCaps.h"
 
@@ -52,15 +53,16 @@
 #include <stdarg.h>
 #include "MpoPresent.h"
 #include "UmdPolicy.h"
-#include "Video.h"
+#include "video/Video.h"
 #include "X3Smoke.h"
 #include "FlLimitCheck.h"
 
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
 #include "PresentKit.h"
 #include "PresentKitScreen.h"
 #endif
 
+#include "gallium/drivers/panfrost/pan_wddm_frontend.h"   /* 运行时上下文、映射等待行的去处 */
 #include "util/u_sampler.h"
 #include "util/u_framebuffer.h"
 
@@ -68,15 +70,6 @@
 /* 本 DLL 自己的 HMODULE：线程开关的 DLL 同目录关闭文件按它取路径（DxgiFns.cpp
  * 的多平面叠加开关同用法）。 */
 extern "C" IMAGE_DOS_HEADER __ImageBase;
-
-/* target 层按设备建屏与拆屏：C 接口，由 d3d10_gdi.c 分派；cookie 非空表示
- * panfrost 屏。open_disk_cache 见 d3d10_gdi.c，D3D10/11 传 false。 */
-EXTERN_C struct pipe_screen *
-d3d10_create_device_screen(void *h_rt_adapter, const void *p_adapter_callbacks,
-                           void *h_rt_device, const void *p_kt_callbacks,
-                           bool open_disk_cache, void **cookie);
-EXTERN_C void
-d3d10_destroy_device_screen(struct pipe_screen *screen, void *cookie);
 
 /* 各开关的读取、预核与整套核对的进程缓存的声明在 X3Smoke.h。 */
 void FillDeviceFuncsWddm2_0(D3D10DDIARG_CREATEDEVICE *pCreateData);
@@ -824,7 +817,7 @@ void APIENTRY CheckMultisampleQualityLevels(D3D10DDI_HDEVICE hDevice,
 static void APIENTRY SetTextFilterSize(D3D10DDI_HDEVICE hDevice, UINT Width, UINT Height);
 
 
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
 /* 呈现拷贝程序（PresentKit.cpp）的每设备一条记录。一张小表按 Device* 查，个数上限
  * 8（一个进程通常只有一台设备，d3d11probe / dwm 都是如此）；表满时记一行并当作
  * "没有拷贝程序"，交帧走 GDI 读回。表的读写与拷贝程序的建、登记都在
@@ -851,21 +844,9 @@ static PresentKitSlot s_present_kits[PRESENT_KIT_SLOTS];
 static volatile LONG s_present_kit_off;
 static SRWLOCK s_present_kit_lock = SRWLOCK_INIT;
 
-/* 渲染所用的运行时上下文（pan_context.c；纯软件构建由 DxgiFns.cpp 的
- * /alternatename 落到空实现）。 */
-extern "C" void *panfrost_wddm_context_runtime_hcontext(struct pipe_context *pctx);
-
-/* panfrost 阻塞读映射分段等待行的去处（pan_resource.c）：
- * panfrost 档给真实现，纯软件构建落到空实现（软件档没有这种等待）。行不含换行，
+/* panfrost 阻塞读映射分段等待行的去处（panfrost_set_map_wait_sink，pan_resource.c）：
+ * 本段只在 D3D10UMD_HAVE_PANFROST 档编，用真实现（软件档没有这种等待）。行不含换行，
  * 这里按关键行写进进程日志：只在等满 2、4、8… s 与之后到点时各一行，不限频。 */
-extern "C" void panfrost_set_map_wait_sink(void (*sink)(const char *line));
-extern "C" void
-d3d10umd_no_set_map_wait_sink(void (*sink)(const char *line))
-{
-   (void)sink;
-}
-#pragma comment(linker, "/alternatename:panfrost_set_map_wait_sink=d3d10umd_no_set_map_wait_sink")
-
 static void
 DeviceMapWaitSink(const char *line)
 {
@@ -1002,7 +983,7 @@ d3d10umd_present_kit_destroy(Device *pDevice)
    }
    ReleaseSRWLockExclusive(&s_present_kit_lock);
 }
-#endif /* D3D10UMD_HAVE_PRESENT_KIT */
+#endif /* D3D10UMD_HAVE_PANFROST */
 
 
 /*
@@ -1777,7 +1758,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
    /* panfrost 阻塞读映射的分段等待行（"read-back map CPU wait still pending /
     * reached"）写进本进程的用户态驱动日志（关键行）。进程级，每建一个硬件设备
     * 交一次同一个函数，没有副作用。声明与接收函数只在呈现套件档编入，软件档没有这种等待 */
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
    if (screen_cookie)
       panfrost_set_map_wait_sink(DeviceMapWaitSink);
 #endif
@@ -2150,7 +2131,7 @@ CreateDevice(D3D10DDI_HADAPTER hAdapter,                 // IN
     * PC 的软屏无法创建拷贝程序，于是 PC 也能复现"整进程退返回 GDI 读回"这一支
     * （原因行由 PresentKit_Create 写）。开发板由交帧选路触发，不设这个变量。 */
    {
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
       d3d10umd_present_kit_note_device(pDevice, pAdapter->hRTAdapter);
 
       if (pDevice->screen_kind == d3d10umd_policy::SCREEN_KIND_PAN10_EMULATION) {
@@ -2288,7 +2269,7 @@ DestroyDevice(D3D10DDI_HDEVICE hDevice)   // IN
 
    /* 拷贝程序的分配与那一页 VA 在这里收回（这一帧的作业已经冲过，此后没人再
     * 引用它）；内核里的登记随上下文销毁释放。 */
-#if defined(D3D10UMD_HAVE_PRESENT_KIT)
+#if defined(D3D10UMD_HAVE_PANFROST)
    d3d10umd_present_kit_destroy(pDevice);
 #endif
 
@@ -2583,27 +2564,20 @@ SampleLogSlot(UINT SampleCount)
  * 与 GPU 选件有关，PC 上不知道，仍按不支持答。只给 PC 的 -swdll 复现与回归用，开发板
  * 没人设它；进程内读一次。
  * 判定本身在 FormatCaps.h 的 PanFormatRowSupported（纯逻辑，PC 单测用它传入 panfrost
- * 真表与两个特性位掩码，各问一遍格式位）。下面两个结构与 src/panfrost/lib/pan_format.h
- * 同布局（只读表，不改公共代码）。
+ * 真表与两个特性位掩码，各问一遍格式位）。表的一行经 PanFormatBridge.h 的 C 桥
+ * （PanFormatBridge.c，直接包含 pan_format.h）取，这里不抄 pan_format.h 的布局。
  */
-#if defined(HAVE_PANFROST)
-struct sim_pan_format {
-   uint32_t hw          : 21;
-   uint32_t texfeat_bit : 5;
-   uint32_t bind        : 6;
-};
-struct sim_pan_blendable_format {
-   uint16_t internal;
-   uint16_t writeback;
-   uint32_t bifrost[2];
-};
-extern "C" const struct sim_pan_format pan_pipe_format_v10[PIPE_FORMAT_COUNT];
-extern "C" const struct sim_pan_blendable_format pan_blendable_formats_v10[PIPE_FORMAT_COUNT];
-
+#if defined(D3D10UMD_HAVE_PANFROST)
 static bool
 SimPan10Supported(enum pipe_format format, unsigned samples, unsigned bind)
 {
-   /* pan_format.h 的 PAN_BIND_*：DS = 1、RT = 2、SV = 4、VB = 8 */
+   struct d3d10umd_pan_format_row pan;
+   if (!d3d10umd_pan10_format_row(format, &pan)) {
+      return false;
+   }
+
+   /* PanFormatBridge.h 的 D3D10UMD_PAN_BIND_*（= pan_format.h 的 PAN_BIND_*）：
+    * DS = 1、RT = 2、SV = 4、VB = 8 */
    unsigned want = 0;
    if (bind & PIPE_BIND_DEPTH_STENCIL) want |= d3d10umd_fmt::PAN_BIND_DEPTH_STENCIL;
    if (bind & PIPE_BIND_RENDER_TARGET) want |= d3d10umd_fmt::PAN_BIND_RENDER_TARGET;
@@ -2611,16 +2585,16 @@ SimPan10Supported(enum pipe_format format, unsigned samples, unsigned bind)
    if (bind & PIPE_BIND_VERTEX_BUFFER) want |= d3d10umd_fmt::PAN_BIND_VERTEX_BUFFER;
 
    unsigned tib;
-   if (pan_blendable_formats_v10[format].internal && !util_format_is_float(format)) {
+   if (pan.blend_internal && !util_format_is_float(format)) {
       tib = 4;
    } else {
       tib = util_next_power_of_two(util_format_get_blocksize(format));
    }
 
    d3d10umd_fmt::PanFormatRow row;
-   row.hw = pan_pipe_format_v10[format].hw;
-   row.texfeat_bit = pan_pipe_format_v10[format].texfeat_bit;
-   row.bind = pan_pipe_format_v10[format].bind;
+   row.hw = pan.hw;
+   row.texfeat_bit = pan.texfeat_bit;
+   row.bind = pan.bind;
 
    /* D11-FL-FMT：压缩格式只看电脑上确认过的纹理特性位。BC6H、BC7 的三位为 1，
     * 其余压缩格式仍按不支持答（与改动前逐位相同）。 */
@@ -2630,12 +2604,12 @@ SimPan10Supported(enum pipe_format format, unsigned samples, unsigned bind)
                                               samples, want,
                                               format == PIPE_FORMAT_S8_UINT);
 }
-#endif
 
+/* 调用方 CapsFormatSupported 只在 D3D10UMD_HAVE_PANFROST 档问它，所以与
+ * SimPan10Supported 同在这一块，软件档两个都不编。 */
 static bool
 SimPan10Enabled(void)
 {
-#if defined(HAVE_PANFROST)
    /* 屏种类在进程内不变（两个环境变量），第一次问时取一次 */
    static LONG mode = -1;
    LONG m = mode;
@@ -2649,10 +2623,8 @@ SimPan10Enabled(void)
       }
    }
    return m != 0;
-#else
-   return false;
-#endif
 }
+#endif
 
 /* 格式能力问答一律从这里问（samples 0 = 单采样）。
  * 11.1 的 VERTEX_BUFFER / BUFFER 两位问的是缓冲（PIPE_BUFFER），不是
@@ -2665,7 +2637,7 @@ CapsFormatSupported(struct pipe_screen *screen, enum pipe_texture_target target,
    if (format == PIPE_FORMAT_NONE) {
       return false;
    }
-#if defined(HAVE_PANFROST)
+#if defined(D3D10UMD_HAVE_PANFROST)
    if (SimPan10Enabled()) {
       return SimPan10Supported(format, samples, bind);
    }

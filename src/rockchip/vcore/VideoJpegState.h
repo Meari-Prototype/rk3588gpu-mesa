@@ -6,7 +6,7 @@
 /*
  * VideoJpegState.h --
  *    rkjpegd 的六个 JPEG 类 profile（MJPEG 与 JPEG 的 4:2:0、4:2:2、4:4:4）的
- *    纯逻辑。入口（解码器公共层 vcore_decode.cpp 的结束帧，D3D11 一侧接线）用
+ *    纯逻辑。入口（解码器公共层 vcore_decode_jpeg.cpp 的结束帧，D3D11 一侧接线）用
  *    本头做四件事：
  *      1. 一帧的缓冲集合规则（JpegBufferSetRule）：图像参数 DXVA_PicParams_MJPEG
  *         64 字节、量化矩阵 DXVA_QMatrix_MJPEG 512 字节（可缺）、霍夫曼表

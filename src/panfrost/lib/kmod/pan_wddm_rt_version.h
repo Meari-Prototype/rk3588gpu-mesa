@@ -6,7 +6,9 @@
 
 /*
  * D3D12 运行时（D3D12Core.dll）的文件版本。运行时私有数据的格式没有公开文档，
- * 只对核实过的版本按 pan_wddm_rt_priv.h 的版本表写与读；本文件负责取版本。
+ * 按 pan_wddm_rt_priv.h 的版本表分三档写与读；本文件负责取版本。本模块另存本
+ * 进程的比对结论（pan_wddm_rt_family_*，见文件末）：同族未核实修订号的系统运行时
+ * 能不能导出运行时私有数据，看它。
  *
  * 三种取法：
  *
@@ -77,6 +79,44 @@ pan_wddm_rt_version_get(enum pan_wddm_rt_version_source source);
  * 文件；v 为空时恢复按文件读。驱动代码不调用。 */
 void pan_wddm_rt_version_set_for_test(enum pan_wddm_rt_version_source source,
                                       const struct pan_wddm_rt_version *v);
+
+/*
+ * 本进程的比对结论。kmod 按 NT 句柄导入 D3D12 自建的共享对象时，拿描述块打包，
+ * 与内核交回的运行时私有数据逐双字比（pan_wddm_rt_priv_compare）；第一次可比的
+ * 比对定下结论，之后不变（先到先得、不翻转：一次"不同"即本进程不放行）。系统
+ * 运行时是同族未核实的修订号时，导出只在结论为 EQUAL、且记下的 ms/ls 就是现在
+ * 这一份系统运行时的版本时才写运行时私有数据；核实过的版本同样记结论，只写一行、
+ * 不改变行为。
+ *
+ * 已知局限：被比对的 280 字节是创建那个对象的进程装载的运行时写的，导入方不知道
+ * 是哪一份（可能是另一种位数的系统运行时，或应用带的 Agility 运行时）；结论里的
+ * ms/ls 是本进程核的系统运行时，只用来防"本进程核的版本变了"。跨进程互通时创建
+ * 方往往就是打开导出的那一方，这份证据对它反而更直接；同进程时创建方就是本进程
+ * 装载的运行时。不要求本进程装载同一份 D3D12Core.dll：那会让只做 Vulkan、从
+ * D3D12 进程拿 NT 句柄的进程永远拿不到结论。
+ */
+enum pan_wddm_rt_family_verdict {
+   PAN_WDDM_RT_FAMILY_PENDING = 0, /* 还没有可比的 D3D12 自建对象 */
+   PAN_WDDM_RT_FAMILY_EQUAL = 1,
+   PAN_WDDM_RT_FAMILY_DIFFERENT = 2,
+};
+
+struct pan_wddm_rt_family_note {
+   enum pan_wddm_rt_family_verdict verdict;
+   uint32_t ms, ls;                /* 定结论时系统运行时的版本 */
+   uint32_t compared;              /* 比了的双字个数 */
+   uint32_t bad_off, mine, theirs; /* DIFFERENT 时第一个不同的双字 */
+   char object[16];                /* "buffer" / "texture" */
+};
+
+/* 记下结论：note 为空或 PENDING、或已有结论时不改，回假（先到先得）。线程安全 */
+bool pan_wddm_rt_family_record(const struct pan_wddm_rt_family_note *note);
+
+/* 取结论的副本；PENDING 时其余字段为 0。线程安全 */
+struct pan_wddm_rt_family_note pan_wddm_rt_family_get(void);
+
+/* 单测用：清回 PENDING。驱动代码不调用 */
+void pan_wddm_rt_family_reset_for_test(void);
 
 #if defined(__cplusplus)
 } /* extern "C" */

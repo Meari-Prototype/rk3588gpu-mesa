@@ -36,7 +36,7 @@
 
 #include "util/format/u_format.h"
 
-#include "../lib/kmod/pan_wddm_display.h"
+#include "../win32_umd_common/pan_wddm_display.h"
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -133,7 +133,7 @@ struct panfrost_device {
    /* 只有 GPU 地址的资源（平铺资源）的 GPU 访问记录，与 BO 的访问记录同一种记法
     * （pan_bo_sync.h，每个提交上下文一项）。这类资源与它们映射到的平铺池分配不在
     * 批次的 BO 表里，无从判断哪个批次用过它们，于是有这类资源活着时，每个上下文
-    * 的每次成功提交都按写记进这一份（pan_csf.c 的 csf_attach_sync_points 调
+    * 的每次成功提交都按写记进这一份（pan_csf_wddm.c 的 csf_attach_sync_points 调
     * panfrost_device_note_gpu_va_access）。panfrost_wddm_tile_wait_idle 按它逐个
     * 上下文等。gpu_va_sync_lock 与 BO 的 sync_lock 同级，是最内层的锁。 */
    simple_mtx_t gpu_va_sync_lock;

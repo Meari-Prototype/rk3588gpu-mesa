@@ -32,8 +32,7 @@
 
 #include <stdint.h>
 
-#include "venc_h264.h"
-#include "venc_h265.h"
+#include "venc_tables_data.h"
 
 /* 缩放与量化：576 个 32 位字，覆盖缩放段的 0x2200～0x2AFF。
  * 前 192 个字（0x2200～0x24FF）是六个 64 项的 16 位列表，在 MPP 的结构

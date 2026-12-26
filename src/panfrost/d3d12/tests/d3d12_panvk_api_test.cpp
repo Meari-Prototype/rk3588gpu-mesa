@@ -96,7 +96,7 @@ const struct {
                               VkShaderStageFlagBits stage, const void *spirv,
                               size_t spirv_size, const char *entry_point,
                               const struct panvk_d3d12_binding_layouts *layouts,
-                              uint32_t push_constant_size,
+                              uint32_t push_constant_size, bool capture_ir,
                               struct panvk_shader **out_shader,
                               struct panvk_d3d12_shader_info *out_info);
    void (*shader_destroy)(struct panvk_device *device,
@@ -203,6 +203,7 @@ const struct {
                                   uint64_t *out_addr, bool *out_cover_meta);
    VkResult (*cmd_set_forced_sample_count)(struct panvk_device *device,
                                            void *cmdbuf, uint32_t count);
+   VkResult (*cmd_present_order)(struct panvk_device *device, void *cmdbuf);
    VkResult (*cmd_begin_rendering)(struct panvk_device *device, void *cmdbuf,
                                    const VkRenderingInfo *info);
    VkResult (*cmd_end_rendering)(struct panvk_device *device, void *cmdbuf);
@@ -371,7 +372,7 @@ const struct {
       const struct panvk_d3d12_xfb_plan *xfb, uint32_t view_mask,
       const struct panvk_d3d12_gfx_primitive_input *primitive_inputs,
       uint32_t primitive_input_count,
-      const VkSpecializationInfo *spec_info,
+      const VkSpecializationInfo *spec_info, bool capture_ir,
       struct panvk_shader **out_vertex_shader,
       struct panvk_shader **out_task_shader,
       struct panvk_shader **out_mesh_shader,
@@ -417,8 +418,8 @@ const struct {
       bool *out_allocation_owned);
    VkResult (*pipeline_describe)(
       struct panvk_device *device,
-      const struct d3d12_shader_comment_pipeline *pipeline,
-      struct d3d12_shader_comment_sink *sink);
+      const struct panvk_d3d12_comment_pipeline *pipeline,
+      struct panvk_d3d12_comment_sink *sink);
    /* 稀疏一节：保留资源的稀疏对象、布局与格式属性、特性，以及排在队列完成点
     * 之后的绑定；末两项是队列完成时间线与下一个信号点的取法。 */
    VkResult (*sparse_buffer_create)(
@@ -505,6 +506,30 @@ const struct {
                                     VkCommandBuffer cmdbuf,
                                     VkDescriptorSet out_sets[4],
                                     void *out_push, uint32_t push_bytes);
+   /* 设备一节的 kmod 两项、启用特性一项与内部 BO 两项，着色器一节的摘要：
+    * D3D12 前端不再包含 panvk_device.h、panvk_priv_bo.h 与 panvk_shader.h。 */
+   void (*device_kmod)(struct panvk_device *device,
+                       struct pan_kmod_dev **out_dev,
+                       struct pan_kmod_vm **out_vm);
+   bool (*vertex_stores_and_atomics)(struct panvk_device *device);
+   VkResult (*priv_bo_create)(struct panvk_device *device, uint64_t size,
+                              uint32_t flags, VkSystemAllocationScope scope,
+                              const char *label, void **out_bo,
+                              void **out_host, uint64_t *out_gpu_va);
+   void (*priv_bo_unref)(void *bo);
+   void (*shader_summary)(const struct panvk_shader *shader,
+                          struct panvk_d3d12_shader_summary *out);
+   /* 内存一节的导入（交回取址来源与失败原因、水位）与设备一节的地址统计
+    * （模块文档 memory/gpu-va/）。 */
+   VkResult (*memory_import_ex)(
+      struct panvk_device *device, uint32_t h_allocation, void *h_rt_resource,
+      uint64_t size, uint64_t address, uint64_t va_alignment,
+      uint32_t vk_memory_properties, bool runtime_residency,
+      enum panvk_d3d12_va_kind kind, VkDeviceMemory *out_memory,
+      uint64_t *out_address, bool *out_allocation_owned,
+      struct panvk_d3d12_import_info *out_info);
+   bool (*address_stats)(struct panvk_device *device, bool with_largest_free,
+                         struct panvk_d3d12_address_stats *out);
 } api = {
    /* 按声明次序写，C++17 没有指定初始化式。 */
    panvk_d3d12_internal_instance_create,
@@ -570,6 +595,7 @@ const struct {
    panvk_d3d12_internal_cmd_set_predicate,
    panvk_d3d12_internal_cmd_predicate_for_test,
    panvk_d3d12_internal_cmd_set_forced_sample_count,
+   panvk_d3d12_internal_cmd_present_order,
    panvk_d3d12_internal_cmd_begin_rendering,
    panvk_d3d12_internal_cmd_end_rendering,
    panvk_d3d12_internal_cmd_clear_attachments,
@@ -658,6 +684,13 @@ const struct {
    panvk_d3d12_internal_cmd_trace_rays_indirect2,
    panvk_d3d12_internal_cmd_trace_rays_indirect_state,
    panvk_d3d12_internal_cmd_rt_bindings_for_test,
+   panvk_d3d12_internal_device_kmod,
+   panvk_d3d12_internal_vertex_stores_and_atomics,
+   panvk_d3d12_internal_priv_bo_create,
+   panvk_d3d12_internal_priv_bo_unref,
+   panvk_d3d12_internal_shader_summary,
+   panvk_d3d12_internal_memory_import_ex,
+   panvk_d3d12_internal_address_stats,
 };
 
 } /* namespace */
@@ -793,6 +826,8 @@ main()
          "panvk_d3d12_internal_cmd_predicate_for_test is resolved");
    check(api.cmd_set_forced_sample_count != nullptr,
          "panvk_d3d12_internal_cmd_set_forced_sample_count is resolved");
+   check(api.cmd_present_order != nullptr,
+         "panvk_d3d12_internal_cmd_present_order is resolved");
    check(api.cmd_begin_rendering != nullptr,
          "panvk_d3d12_internal_cmd_begin_rendering is resolved");
    check(api.cmd_end_rendering != nullptr,
@@ -963,6 +998,20 @@ main()
          "panvk_d3d12_internal_cmd_trace_rays_indirect_state is resolved");
    check(api.cmd_rt_bindings_for_test != nullptr,
          "panvk_d3d12_internal_cmd_rt_bindings_for_test is resolved");
+   check(api.device_kmod != nullptr,
+         "panvk_d3d12_internal_device_kmod is resolved");
+   check(api.vertex_stores_and_atomics != nullptr,
+         "panvk_d3d12_internal_vertex_stores_and_atomics is resolved");
+   check(api.priv_bo_create != nullptr,
+         "panvk_d3d12_internal_priv_bo_create is resolved");
+   check(api.priv_bo_unref != nullptr,
+         "panvk_d3d12_internal_priv_bo_unref is resolved");
+   check(api.shader_summary != nullptr,
+         "panvk_d3d12_internal_shader_summary is resolved");
+   check(api.memory_import_ex != nullptr,
+         "panvk_d3d12_internal_memory_import_ex is resolved");
+   check(api.address_stats != nullptr,
+         "panvk_d3d12_internal_address_stats is resolved");
 
    /* 空设备：回假并写一行原因（原因只写第一次，之后的调用只计数）。 */
    {
@@ -986,6 +1035,15 @@ main()
          "address_bits is at offset 20");
    check(sizeof(struct panvk_d3d12_shader_info) == 20,
          "struct panvk_d3d12_shader_info is 20 bytes");
+   /* 着色器摘要：与 C 一份用例核对同一布局。 */
+   check(offsetof(struct panvk_d3d12_shader_summary, writes_global) == 36,
+         "summary writes_global is at offset 36");
+   check(offsetof(struct panvk_d3d12_shader_summary, varyings_input) == 44,
+         "summary varyings_input is at offset 44");
+   check(offsetof(struct panvk_d3d12_shader_summary, varyings_output) == 340,
+         "summary varyings_output is at offset 340");
+   check(sizeof(struct panvk_d3d12_shader_summary) == 636,
+         "struct panvk_d3d12_shader_summary is 636 bytes");
 
    /* 图形编译描述的强制采样数：四个字节，偏移 56。编译入口按它大于 1 与颜色
     * 附件个数大于 0 决定片元段加宽覆盖掩码。其后是深度范围测试的三项（偏移 60

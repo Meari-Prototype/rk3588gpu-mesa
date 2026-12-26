@@ -43,6 +43,9 @@
 /* 共享资源两级私有数据（RKG_SURF_PRIV / RKG_ALLOC_PRIV2，
  * 主仓库 driver/rk3588gpu_wddm.h，meson 已把 driver/ 加进 include 路径）。 */
 #include "rk3588gpu_wddm.h"
+/* panfrost 与 kmod 的前端入口（与定义方共用的原型头，带 extern "C" 守卫） */
+#include "gallium/drivers/panfrost/pan_wddm_frontend.h"
+#include "panfrost/lib/kmod/pan_wddm_kmod_frontend.h"
 #include "OpenAllocPriv.h"
 #include "frontend/winsys_handle.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -64,13 +67,11 @@
 #include <string.h>   /* strcmp/strncmp：afbc primary 一行的原因比较 */
 
 /* 视频格式资源（建、毁、打开三处分流调 VideoResource.cpp）。*/
-#include "Video.h"
+#include "video/Video.h"
 
-/* 视频格式资源在 CPU 访问前等最后一次写它的视频作业（实现与日志在
- * VideoResource.cpp）。返回 false 只在 DONOTWAIT 的映射遇到未满足的视频栅栏点，
- * 调用方按"还在画"处理。 */
-extern "C" bool VideoSyncBeforeCpuAccess(Device *pDevice, const Resource *pRes,
-                                         const char *where, bool nowait = false);
+/* 视频格式资源在 CPU 访问前的等待（VideoSyncBeforeCpuAccess）与映射口径、拷贝、
+ * 上传（VideoResource*），实现与日志在 VideoResource.cpp，原型在 VideoInternal.h。 */
+#include "VideoInternal.h"
 
 /* UmdPolicy.h 写死的 INDIRECT 位值与 WDK 头对齐 */
 static_assert(d3d10umd_policy::DDI_PRIMARY_INDIRECT == (unsigned)DXGI_DDI_PRIMARY_INDIRECT,
@@ -210,189 +211,19 @@ static_assert(d3d10umd_stereo_primary::STEREO_ARRAY_SIZE == 2u, "stereo array si
 static_assert(RKG_SURF_PRIV_F_STEREO == 0x1u, "RKG_SURF_PRIV_F_STEREO");
 
 
-/* 设资源属主——分配日志（ETW，provider
- * Microsoft-Windows-D3DUmdLogging）负载里的 hD3DAllocation，取值是 D3D 资源句柄
- * hResource.pDrvPrivate。panfrost 侧的口是 panfrost_resource_set_owner
- * （pan_resource.c），只在 panfrost 构建里有；纯软件构建（panfrost 没编入，本
- * 前端静态库照样链进 DLL）靠 /alternatename 落到下面的空实现，写法同
- * SharedSync.cpp 的 panfrost_wddm_context_sync。
+/* panfrost 与 kmod 的入口（属主、销毁句柄、可显示标记、最小 LOD、映射报忙说明、
+ * 共享线性布局与私有数据核对、AFBC 主表面布局）声明在 pan_wddm_frontend.h 与
+ * pan_wddm_kmod_frontend.h（见文件头的 include），与定义方共用一份。panfrost 档链
+ * 真实现；纯软件档（panfrost 没编入，本前端静态库照样链进 DLL）落到 PanfrostStubs.c
+ * 的空实现：软件屏的 screen_cookie 恒空，共享与 AFBC 主表面的路径由分流判据先挡住，
+ * 到不了这些调用，空实现只为链接通过（AFBC 回"没有 panfrost 屏"，调用方按线性建；
+ * 共享的两项回 false）。
  *
- * 句柄是 64 位：三个架构共用一份代码，32 位下也按 u64 传（指针经 uintptr_t
- * 转，零扩展，不截断）。不能用 resource_get_handle 取分配句柄：panfrost 的
- * panfrost_resource_get_handle（pan_resource.c）会把资源的 modifier 定死。
- * 属主 0 = 这条分配不再属于哪个 D3D 资源，用途回到 BO 标签定的内部用途。 */
-struct panfrost_resource;
-extern "C" void panfrost_resource_set_owner(struct panfrost_resource *rsrc,
-                                            uint64_t h_d3d);
-extern "C" void
-d3d10umd_no_resource_set_owner(struct panfrost_resource *rsrc, uint64_t h_d3d)
-{
-   (void)rsrc;
-   (void)h_d3d;
-}
-#pragma comment(linker, "/alternatename:panfrost_resource_set_owner=d3d10umd_no_resource_set_owner")
-
-/* 运行时回收运行时资源句柄之前，把仍以它为销毁句柄的自有 BO 改为按句柄表销毁
- * （pan_resource.c 的 panfrost_wddm_forget_rt_resource）。写法同上；软件档没有
- * 共享路径，到不了调用点。 */
-extern "C" unsigned panfrost_wddm_forget_rt_resource(struct pipe_screen *pscreen,
-                                                     void *h_rt_resource);
-extern "C" unsigned
-d3d10umd_no_wddm_forget_rt_resource(struct pipe_screen *pscreen, void *h_rt_resource)
-{
-   (void)pscreen;
-   (void)h_rt_resource;
-   return 0;
-}
-#pragma comment(linker, "/alternatename:panfrost_wddm_forget_rt_resource=d3d10umd_no_wddm_forget_rt_resource")
-
-/* 可显示分配（翻页模型交换链的后备缓冲与主表面）的标记口，写法同上：panfrost
- * 档给真实现（pan_resource.c，标在资源的 BO 上，写它的批提交时把分配句柄填进
- * WrittenPrimaries），软件档落到空实现（软件屏不经内核提交）。 */
-extern "C" void panfrost_wddm_mark_displayable(struct pipe_resource *pres);
-extern "C" void
-d3d10umd_no_wddm_mark_displayable(struct pipe_resource *pres)
-{
-   (void)pres;
-}
-#pragma comment(linker, "/alternatename:panfrost_wddm_mark_displayable=d3d10umd_no_wddm_mark_displayable")
-
-/* SetResourceMinLOD 的 panfrost 口，写法同上面的
- * panfrost_resource_set_owner——声明照 DxgiFns.cpp 的做法写在调用方
- *（panfrost 的 C 头没有 extern "C"，不引它），panfrost 构建里有真实现
- *（pan_resource.c，值记在资源上），纯软件构建靠 /alternatename 落到空
- * 实现。管线上生效的位置：纹理描述符的 Minimum LOD（建描述符时从资源
- * 取值，变了重建——pan_cmdstream.c / pan_texture.c）。 */
-extern "C" void panfrost_resource_set_min_lod(struct pipe_resource *pres,
-                                              float min_lod);
-extern "C" void
-d3d10umd_no_resource_set_min_lod(struct pipe_resource *pres, float min_lod)
-{
-   (void)pres;
-   (void)min_lod;
-}
-#pragma comment(linker, "/alternatename:panfrost_resource_set_min_lod=d3d10umd_no_resource_set_min_lod")
-
-/* DONOTWAIT 映射报忙说明的 panfrost 口，写法同上：panfrost
- * 档给真实现（pan_resource.c：最近一次 PIPE_MAP_DONTBLOCK 映射为什么返回 NULL——写它
- * 的批还没交出、当场交出，还是已交出的访问没到点；访问记录里第一项等的点与读数、
- * 这个点交没交给 GPU、本上下文已交出的点与栅栏读数、还用着这块 BO 的未交出批数），
- * 纯软件构建落到空实现（返回 0、空串）。 */
-extern "C" unsigned panfrost_map_busy_describe(struct pipe_context *pctx,
-                                               char *buf, unsigned size);
-extern "C" unsigned
-d3d10umd_no_map_busy_describe(struct pipe_context *pctx, char *buf, unsigned size)
-{
-   (void)pctx;
-   if (buf && size)
-      buf[0] = '\0';
-   return 0;
-}
-#pragma comment(linker, "/alternatename:panfrost_map_busy_describe=d3d10umd_no_map_busy_describe")
-
-/* 共享资源的两个 panfrost 入口，写法同上面的
- * panfrost_resource_set_owner——panfrost 档给真实现（pan_resource.c /
- * pan_wddm_kmod.c），纯软件构建靠 /alternatename 落到空实现。软件档没有共享
- * 路径（screen_cookie 恒空，分流判据先挡住），到不了这两个调用；空实现只为
- * 链接通过，一个返回 false（建资源失败）、一个返回 false（打开拒绝）。
- *
- * panfrost_wddm_shared_linear_layout：线性布局的总大小与第 0 级行距，创建方按它定
- * 分配大小。单 mip、单层按"一行块的字节数向上取整到对齐值、行数按块行"给显式
- * 行距；多 mip、多层取隐式布局，打开方的 panfrost_resource_from_handle 按同一模板
- * 重算。
- * pan_wddm_kmod_shared_priv_check_d3d_open：资源级私有数据 RKG_SURF_PRIV 的字段
- * 核对（kmod 的"D3D 打开"档，与按 NT 句柄导入同一份规则；多 mip、多层在这里
- * 放行）。声明不进 kmod 的头，调用方自写，同 DxgiFns.cpp
- * 对 panfrost 入口的写法。 */
-extern "C" bool panfrost_wddm_shared_linear_layout(
-   struct pipe_screen *screen, enum pipe_format format, unsigned width,
-   unsigned height, unsigned last_level, unsigned array_size,
-   uint32_t row_pitch_align, uint32_t *out_row_stride0, uint64_t *out_size);
-extern "C" bool
-d3d10umd_no_shared_linear_layout(struct pipe_screen *screen,
-                                 enum pipe_format format, unsigned width,
-                                 unsigned height, unsigned last_level,
-                                 unsigned array_size, uint32_t row_pitch_align,
-                                 uint32_t *out_row_stride0, uint64_t *out_size)
-{
-   (void)screen; (void)format; (void)width; (void)height;
-   (void)last_level; (void)array_size; (void)row_pitch_align;
-   (void)out_row_stride0; (void)out_size;
-   return false;
-}
-
-#pragma comment(linker, "/alternatename:panfrost_wddm_shared_linear_layout=d3d10umd_no_shared_linear_layout")
-
-extern "C" bool pan_wddm_kmod_shared_priv_check_d3d_open(
-   const RKG_SURF_PRIV *surf, uint32_t surf_size);
-extern "C" bool
-d3d10umd_no_shared_priv_check_d3d_open(const RKG_SURF_PRIV *surf,
-                                       uint32_t surf_size)
-{
-   (void)surf; (void)surf_size;
-   return false;
-}
-#pragma comment(linker, "/alternatename:pan_wddm_kmod_shared_priv_check_d3d_open=d3d10umd_no_shared_priv_check_d3d_open")
-
-/* AFBC 主表面的布局量（pan_resource.c 的 panfrost_afbc_primary_layout，
- * panfrost 导出）。声明、结构与枚举照那个头逐字段写，不引 panfrost 的 C 头
- * （写法同上面的 panfrost_wddm_shared_linear_layout）：panfrost 构建里有真实现，
- * 纯软件构建靠 /alternatename 落到下面的空实现。空实现回"没有 panfrost 屏"，
- * 调用方按线性建；软件档的屏是 softpipe，本来也不走共享路径，空实现的行为是
- * [推断]——只为链接通过，一个资源都到不了这里。 */
-struct panfrost_afbc_primary_layout {
-   uint32_t wsi_row_pitch_B;
-   uint32_t header_size_B;
-   uint32_t body_offset_B;
-   uint64_t total_size_B;
-};
-
-enum panfrost_afbc_primary_status {
-   PANFROST_AFBC_PRIMARY_OK = 0,
-   PANFROST_AFBC_PRIMARY_REJECT_SCREEN,
-   PANFROST_AFBC_PRIMARY_REJECT_SIZE,
-   PANFROST_AFBC_PRIMARY_REJECT_MODIFIER,
-   PANFROST_AFBC_PRIMARY_REJECT_FORMAT,
-   PANFROST_AFBC_PRIMARY_REJECT_LAYOUT,
-};
-
-extern "C" enum panfrost_afbc_primary_status
-panfrost_afbc_primary_layout(struct pipe_screen *screen, enum pipe_format format,
-                             unsigned width, unsigned height, uint64_t modifier,
-                             struct panfrost_afbc_primary_layout *out);
-extern "C" enum panfrost_afbc_primary_status
-d3d10umd_no_afbc_primary_layout(struct pipe_screen *screen,
-                                enum pipe_format format, unsigned width,
-                                unsigned height, uint64_t modifier,
-                                struct panfrost_afbc_primary_layout *out)
-{
-   (void)screen; (void)format; (void)width; (void)height; (void)modifier;
-   (void)out;
-   return PANFROST_AFBC_PRIMARY_REJECT_SCREEN;
-}
-#pragma comment(linker, "/alternatename:panfrost_afbc_primary_layout=d3d10umd_no_afbc_primary_layout")
-
-/* 视频格式资源的映射口径与拷贝 / 上传实现在
- * VideoResource.cpp（归属内）。Video.h 未引入，故这里只 extern 声明
- * （同 VideoViewResolve 的写法）。分流只认 Resource::video 非空且非解码缓冲。 */
-extern "C" void
-VideoResourceMapFillRowDepth(const Resource *pResource, UINT SubResource,
-                             D3D10DDI_MAPPED_SUBRESOURCE *pMapped);
-extern "C" void
-VideoResourceCopy(D3D10DDI_HDEVICE hDevice,
-                  D3D10DDI_HRESOURCE hDst, D3D10DDI_HRESOURCE hSrc);
-extern "C" void
-VideoResourceCopyRegion(D3D10DDI_HDEVICE hDevice,
-                        D3D10DDI_HRESOURCE hDst, UINT DstSubResource,
-                        UINT DstX, UINT DstY, UINT DstZ,
-                        D3D10DDI_HRESOURCE hSrc, UINT SrcSubResource,
-                        const D3D10_DDI_BOX *pSrcBox);
-extern "C" void
-VideoResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,
-                                 D3D10DDI_HRESOURCE hDst, UINT DstSubResource,
-                                 const D3D10_DDI_BOX *pDstBox,
-                                 const void *pSysMemUP, UINT RowPitch,
-                                 UINT DepthPitch);
+ * 属主取值是 D3D 资源句柄 hResource.pDrvPrivate。句柄是 64 位：三个架构共用一份
+ * 代码，32 位下也按 u64 传（指针经 uintptr_t 转，零扩展，不截断）。不能用
+ * resource_get_handle 取分配句柄：panfrost 的 panfrost_resource_get_handle
+ * （pan_resource.c）会把资源的 modifier 定死。属主 0 = 这条分配不再属于哪个 D3D
+ * 资源，用途回到 BO 标签定的内部用途。 */
 
 /* 属主只认 pipe_resource：BO 跟着它走，属主记在 BO 的登记记录里。
  * 资源还没有 BO（资源创建失败、软件后端的资源）时 panfrost 侧直接返回。
@@ -651,7 +482,7 @@ SharedLogSlot(unsigned *counter)
 /* ---- 本进程共享分配句柄的引用与归属（判据与单测见 SharedDesc.h） -----------
  *
  * 同一进程打开自己建的共享资源时，运行时可能回同一个 KMT 分配句柄：
- * pan_kmod.c 的按句柄去重以首次的归属为准，这块 BO 于是仍是"自有"、销毁句柄仍是
+ * kmod 的按句柄去重（pan_wddm_bo.c 的 pan_kmod_bo_import_wddm）以首次的归属为准，这块 BO 于是仍是"自有"、销毁句柄仍是
  * 创建方的 hRTResource。创建方先销毁时最后一次放落在打开来的那份手上，不能再用
  * 那个（运行时随即回收的）句柄发 Deallocate2。
  *

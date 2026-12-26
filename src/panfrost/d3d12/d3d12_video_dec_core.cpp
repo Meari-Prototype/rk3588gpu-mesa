@@ -78,17 +78,20 @@
 
 #include "d3d12_video_dec.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
 #include "d3d12_internal_shader.h"
 #include "d3d12_log.h"
 #include "d3d12_queue.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_queue_rules.h"
 #include "d3d12_video_backend.h"
 #include "d3d12_video_deferred.h"
 #include "d3d12_video_res.h"
 
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 #include "rockchip/vcore/VideoHevcState.h"
 #include "rockchip/vcore/VideoVp9State.h"
 #include "rockchip/vcore/vcore_c.h"
@@ -141,12 +144,7 @@ static_assert(offsetof(struct d3d12_video_v121_counts, last) ==
                  offsetof(struct VideoCoreV121Counts, last),
               "last follows reject");
 
-/* 执行器一侧的只读查询（d3d12_queue.c 实现，声明写在用它的文件里，与
- * d3d12_video_exec.c 同一做法）：队列的设备。 */
 extern "C" {
-struct d3d12_device *
-d3d12_queue_device(const struct d3d12_queue *queue);
-
 /* 资源建出时收下的描述副本（d3d12_resource.c 实现；d3d12_resource.h 带进来的
  * d3d12_tcopy_rules.h 里有 C++ 的关键字作字段名，本文件只声明要用的这几个）。 */
 const D3D12DDIARG_CREATERESOURCE_0109 *
@@ -568,7 +566,8 @@ dec_compact_release(struct d3d12_video_decoder_heap *heap,
    }
 }
 
-/* 拆堆时放掉全部紧凑参考面（d3d12_video_dec.c 在公共层的拆除之后调）。 */
+/* 拆堆时放掉全部紧凑参考面（d3d12_video_dec.c 在公共层的拆除之后调；声明在
+ * d3d12_video_dec.h）。 */
 extern "C" void
 d3d12_video_dec_heap_surfaces_release(struct d3d12_video_decoder_heap *heap)
 {
@@ -1340,7 +1339,7 @@ dec_queue_has_role(struct d3d12_queue *queue, enum d3d12_video_role role)
 }
 
 /* 给工作线程问一条队列有没有某个角色（d3d12_video_dec_exec.c 按格式的两个角色各问
- * 一次；声明写在那个文件里，这里按 C 的链接名导出）。返回 1 有、0 没有。 */
+ * 一次；声明在 d3d12_video_dec.h，这里按 C 的链接名导出）。返回 1 有、0 没有。 */
 extern "C" int
 d3d12_video_dec_core_queue_has_role(struct d3d12_queue *queue, uint32_t role)
 {
@@ -1994,9 +1993,9 @@ dec_sink_convert(void *ctx, uint32_t src_bits)
       why = compact_why != NULL ? compact_why : "compact-surface";
       value = index;
    } else if (dev == NULL || dev->backend == NULL ||
-              dev->backend->cmd_dispatch == NULL ||
-              dev->backend->cmd_push_root == NULL ||
-              dev->backend->cmd_bind_compute_shader == NULL)
+              dev->backend->cmd->cmd_dispatch == NULL ||
+              dev->backend->cmd->cmd_push_root == NULL ||
+              dev->backend->cmd->cmd_bind_compute_shader == NULL)
       why = "backend";
    else if (!d3d12_video_dec_native_output(heap, cmd, &dst, &dst_why))
       /* 目的是解码原生输出（输出纹理、参考纹理或堆内原生面），与直方图、转换
@@ -2152,9 +2151,9 @@ dec_sink_native_copy(void *ctx, const struct VideoCoreNativeSrc *src)
       }
    }
    if (why == NULL && (dev == NULL || dev->backend == NULL ||
-                       dev->backend->cmd_dispatch == NULL ||
-                       dev->backend->cmd_push_root == NULL ||
-                       dev->backend->cmd_bind_compute_shader == NULL))
+                       dev->backend->cmd->cmd_dispatch == NULL ||
+                       dev->backend->cmd->cmd_push_root == NULL ||
+                       dev->backend->cmd->cmd_bind_compute_shader == NULL))
       why = "backend";
    if (why != NULL)
       goto fail;
@@ -2280,7 +2279,7 @@ dec_sink_block_copy(void *ctx, const struct VideoCoreBlock *dst,
             bytes > dst_block->size || bytes > src_block->size)
       why = "size";
    else if (dev == NULL || dev->backend == NULL ||
-            dev->backend->cmd_copy_buffer == NULL)
+            dev->backend->cmd->cmd_copy_buffer == NULL)
       why = "backend";
    if (why != NULL)
       goto fail;
@@ -2291,7 +2290,7 @@ dec_sink_block_copy(void *ctx, const struct VideoCoreBlock *dst,
       value = (uint32_t)hr;
       goto fail;
    }
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, dst_block->buffer, 0u,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, dst_block->buffer, 0u,
                                       src_block->buffer, 0u, bytes);
    if (FAILED(hr)) {
       why = "copy";
@@ -2394,9 +2393,9 @@ dec_sink_chroma_fill(void *ctx)
       }
    }
    if (why == NULL && (dev == NULL || dev->backend == NULL ||
-                       dev->backend->cmd_dispatch == NULL ||
-                       dev->backend->cmd_push_root == NULL ||
-                       dev->backend->cmd_bind_compute_shader == NULL))
+                       dev->backend->cmd->cmd_dispatch == NULL ||
+                       dev->backend->cmd->cmd_push_root == NULL ||
+                       dev->backend->cmd->cmd_bind_compute_shader == NULL))
       why = "backend";
    if (why != NULL)
       goto fail;

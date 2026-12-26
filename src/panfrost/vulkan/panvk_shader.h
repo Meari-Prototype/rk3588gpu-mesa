@@ -504,7 +504,7 @@ struct panvk_compute_sysvals {
    /* rk3588gpu-win：光追管线计算着色器读的命令结构的 64 位地址
     * （VkTraceRaysIndirectCommand2KHR：四份着色器表的地址、大小、步长与三个维度）。
     * 由 vkCmdTraceRays* 的准备写入，着色器经推常量区按本字段的偏移读取
-    * （panvk_nir_rt_pipeline.c 的 panvk_nir_rt_load_table）。本字段的偏移由调用方
+    * （panvk_nir_rt_load.c 的 panvk_nir_rt_load_table）。本字段的偏移由调用方
     * 经 panvk_rt_compile_options::table_addr_offset 交入，不受 PAN_ARCH 影响。
     *
     * 放在结构的末尾，不改动前面任何字段的偏移：已有的计算着色器按旧偏移读系统值，
@@ -869,7 +869,7 @@ struct panvk_shader {
    uint8_t clip_distance_array_size;
    uint8_t cull_distance_array_size;
    /* 各缓冲的 dword 步长，16 位：D3D12 的合法步长到 2048 字节（512 个 dword），
-    * 8 位只能表示到 1020 字节，1024 起的步长会被截成 0（见 panvk_vX_shader.c 的
+    * 8 位只能表示到 1020 字节，1024 起的步长会被截成 0（见 panvk_vX_shader_variants.c 的
     * panvk_shader_save_xfb_info）。 */
    uint16_t xfb_stride[MAX_XFB_BUFFERS];
    nir_xfb_info *xfb_info;
@@ -1245,7 +1245,7 @@ VkResult panvk_per_arch(create_internal_shader)(
    struct pan_compile_inputs *compiler_inputs,
    struct panvk_internal_shader **shader_out);
 
-/* 降低并编译一个阶段的各变体，不上传；说明见 panvk_vX_shader.c */
+/* 降低并编译一个阶段的各变体，不上传；说明见 panvk_vX_shader_variants.c */
 VkResult panvk_per_arch(compile_shader_variants)(
    struct panvk_device *dev, struct vk_shader_compile_info *info,
    const struct vk_graphics_pipeline_state *state,

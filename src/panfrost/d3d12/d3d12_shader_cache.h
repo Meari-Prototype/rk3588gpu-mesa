@@ -8,13 +8,15 @@
  *
  * 运行时的缓存接口在设备对象的末尾：shader_cache_enabled 与
  * shader_cache_callbacks（d3d12_device.h，由扩展特性表的 pfnEnableExtendedFeature
- * 与 pfnSetExtendedFeatureCallbacks 写）。本模块只读这两项、hRTDevice 与
- * logical_device 四个字段：未启用或没交来取值回调时不调回调、按未命中处理。
+ * 与 pfnSetExtendedFeatureCallbacks 写）。本模块只读这两项、hRTDevice、
+ * logical_device 与 backend 五个字段：未启用或没交来取值回调时不调回调、按未命中
+ * 处理。
  *
  * 缓存值 = 条目头 + PanVK 着色器的序列化字节。条目头由 d3d12_cache_rules.h 写与
- * 校验（魔数 D2K1、格式版本、键长、键的完整副本与配对记录，1904 字节）；序列化字节由
- * PanVK 一侧的 panvk_d3d12_shader_serialize 写出（与应用的 vkGetShaderBinaryDataEXT
- * 同一路径），读回时由 panvk_d3d12_shader_deserialize 建出着色器对象。
+ * 校验（魔数 D2K1、格式版本、键长、键的完整副本与配对记录，1904 字节）；序列化字节
+ * 经后端表的 shader_serialize 写出（PanVK 一侧的 panvk_d3d12_shader_serialize，与
+ * 应用的 vkGetShaderBinaryDataEXT 同一路径），读回时经 shader_deserialize 建出
+ * 着色器对象（d3d12_device.h）。
  *
  * 启用 0118 版（扩展特性 4 的版本 3）时一个键存两份值：目标代码就是序列化字节
  * （不带条目头），编译器元数据是条目头加编译器版本 8 字节（d3d12_cache_rules.h
@@ -28,7 +30,7 @@
  * 排队到后台的存入项带着它。0021 版的回调也收一个管线状态句柄，本模块按空值交，
  * 与接入 0118 之前相同。
  *
- * 取值的两步照 D3D11 前端（src/gallium/frontends/d3d10umd/ShaderCache.cpp）与 DDI
+ * 取值的两步照 D3D11 前端（src/gallium/frontends/d3d10umd/d3d11/ShaderCache.cpp）与 DDI
  * 的 SAL 标注：第一次传空指针只问长度（*pValueLen 是出参），第二次传缓冲（*pValueLen
  * 入参是容量、出参是实际长度）。运行时返回 DXGI_ERROR_NOT_FOUND（没有这个键）是普通
  * 的未命中：计进 misses，不写原因行；其余失败码、两次之间长度变了、头校验不过、

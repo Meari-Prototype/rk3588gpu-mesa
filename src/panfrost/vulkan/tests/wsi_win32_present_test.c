@@ -6,8 +6,9 @@
 /*
  * WSI 硬件呈现每帧路径的两条纯判定的主机单测。
  *
- * 每条判定都是 static inline 的纯函数（声明在 wsi_common.h），主机上不需要
- * D3D11 设备、不需要窗口就能传入各种输入。这里逐个覆盖：
+ * 每条判定都是 static inline 的纯函数（声明在 wsi_common_win32_rules.h，经
+ * wsi_common.h 包含），主机上不需要 D3D11 设备、不需要窗口就能传入各种输入。
+ * 这里逐个覆盖：
  *
  *   wsi_win32_present_sync_for_mode：呈现模式 → 同步间隔、撕裂标志与是否在
  *     交帧前等拷贝。SDK 里 VkPresentModeKHR 的每个值都传入一遍（IMMEDIATE、

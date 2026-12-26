@@ -15,7 +15,7 @@
  *
  * 两个入口都没有返回值：参数不合法写一行原因、忽略这一次调用（同一原因只写
  * 第一次），不进出错态；后端缺失与失败按录制中的失败处理（列表进入出错态并经
- * pfnSetCommandListErrorCb 报一次）。公共的录制态核对在 d3d12_cmd_list.c 的
+ * pfnSetCommandListErrorCb 报一次）。公共的录制态核对在 d3d12_cmd_list_state.c 的
  * d3d12_cmd_list_recording_target，它在回真之前结束开着的渲染通道。
  *
  * 显式渲染通道结束时的解析（pfnEndRenderPass 按通道计划的清单逐项解析，

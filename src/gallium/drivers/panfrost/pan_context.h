@@ -200,6 +200,8 @@ struct pan_tess_factor_diag {
    unsigned stride;
 };
 
+struct panfrost_sw_geom_ops;
+
 struct panfrost_context {
    /* Gallium context */
    struct pipe_context base;
@@ -297,6 +299,9 @@ struct panfrost_context {
    struct pipe_resource *gs_stats;
    struct panfrost_query *pipeline_stats_query;
 
+   /* 几何着色器模拟给 pan_shader.c 的三个入口（panfrost_gs_context_init 装上） */
+   const struct panfrost_sw_geom_ops *sw_geom_ops;
+
    /* 几何链的 rast 段这一笔不光栅化：RasterizedStream 不在程序写到的流中
     *（pan_gs.c 的 panfrost_gs_rasterized_stream_off）。只在派发 rast 的那一次 IDVS 时
     * 为真，命令流按丢弃光栅化处理（pan_csf.c 的 csf_emit_draw_state） */
@@ -333,7 +338,7 @@ struct panfrost_context {
    /* 这一笔经多边形模式几何着色器（pan_polygon_mode_gs.c）把三角形展开成线或点：
     * 片段着色器读的正反面取自原三角形（片元键的 polygon_facing）。深度偏移已在着色器
     * 里加过，光栅化的是线或点，硬件偏移按图元关掉（pan_depth_bias.h）。只在
-    * pan_cmdstream.c 的 panfrost_gs_bound_draw 与 panfrost_tess_draw_pass 的光栅遍
+    * pan_cmdstream_gs.c 的 panfrost_gs_bound_draw 与 pan_cmdstream_tess.c 的 panfrost_tess_draw_pass 的光栅遍
     * 期间为真。 */
    bool polygon_mode_gs;
 
@@ -471,9 +476,9 @@ struct panfrost_context {
    uint8_t patch_vertices;
 
    /* 细分 heap。heap 是上下文一块只给 GPU 用的缓冲，细分内核在 GPU 上从它分域点与
-    * u32 索引；各批共用，先后由批次的写访问记录串起来（pan_tess.c 的
-    * panfrost_tess_batch_heap）。debug 是排障开关 RK_TESS_DEBUG 的位，diag 是开关
-    * 打开时登记、flush 交出批次后要读回的各批描述符。 */
+    * u32 索引；各批共用，先后由批次的写访问记录串起来（panfrost_tess_batch_heap，
+    * 定义在 pan_gs.c：细分链与动态几何绘制共用的每批 heap）。debug 是排障开关
+    * RK_TESS_DEBUG 的位，diag 是开关打开时登记、flush 交出批次后要读回的各批描述符。 */
    struct {
       struct pipe_resource *heap;
       unsigned debug;
@@ -516,9 +521,16 @@ pan_scissor_state(struct panfrost_context *ctx, unsigned slot)
  * 理由见 rk3588gpu-win/docs/d3d11/tessellation/dispatch-chain/reference.md */
 #define PANFROST_TESS_DEBUG_OVERFLOW (1u << 0)
 
-/* 细分 heap 的四个入口（pan_tess.c）。声明放在这里而不引 pan_tess.h：后者带进 nir
- * 的头文件，上下文的建、flush 与销毁用不到那些类型。 */
+/* 细分 heap 与细分钩子的入口。声明放在这里而不引 pan_tess.h：后者带进 nir 的头
+ * 文件，上下文的建、flush 与销毁用不到那些类型。panfrost_tess_batch_heap 定义在
+ * pan_gs.c（细分链与动态几何绘制共用的每批 heap，说明见定义处），其余在 pan_tess.c。
+ *
+ * panfrost_tess_context_init 挂六个钩子与 set_patch_vertices；开关关时一个都不挂
+ * （与 panfrost_gs_context_init 同一做法，前端判空后对两个阶段的建入口返回
+ * E_OUTOFMEMORY 并写原因）。由 panfrost_create_context（pan_context.c）在
+ * panfrost_shader_context_init 之后调。 */
 bool panfrost_tess_enabled(struct pipe_screen *pscreen);
+void panfrost_tess_context_init(struct pipe_context *pctx);
 bool panfrost_tess_batch_heap(struct panfrost_batch *batch, uint64_t *desc,
                               uint64_t *base);
 void panfrost_tess_context_cleanup(struct panfrost_context *ctx);
@@ -1124,24 +1136,15 @@ panfrost_vs_key_mirror_strip(const struct panfrost_uncompiled_shader *producer,
    return producer->register_mirrors & ~(fs ? fs->generic_inputs_read : 0u);
 }
 
+#include "pan_wddm_frontend.h"   /* d3d10umd 前端直接调用的入口 */
+
 /* 寄存器另写份的掩码：位 r 表示这个着色器把寄存器 r 的系统值分量另写到了
  * VARYING_SLOT_VAR0 + r（d3d10umd 的翻译，panfrost_uncompiled_shader::register_mirrors）。
- *  - panfrost_create_shader_state_mirrored：前端（d3d10umd 的 Shader.cpp）建顶点、几何或
- *    域着色器的 CSO 用的私有入口，掩码在预编之前记上，预编的变体（顶点着色器与几何
- *    着色器的 rast 程序）按它取另写份的去留，与绘制时的键相同（pan_shader.c）。其余
- *    阶段返回 NULL 并写原因；几何着色器模拟关着时几何着色器返回 NULL。
  *  - panfrost_shader_set_register_mirrors：给已经建好的 CSO 补记（前端的流输出对象
- *    一路）；预编的变体不变。 */
-void *panfrost_create_shader_state_mirrored(struct pipe_context *pctx,
-                                            mesa_shader_stage stage,
-                                            const struct pipe_shader_state *cso,
-                                            uint32_t register_mirrors);
+ *    一路）；预编的变体不变。
+ *  - 建 CSO 时就记上掩码的 panfrost_create_shader_state_mirrored 在 pan_wddm_frontend.h。 */
 void panfrost_shader_set_register_mirrors(struct panfrost_uncompiled_shader *so,
                                           uint32_t mask);
-/* 几何着色器一侧的实现（pan_gs.c）：同 create_gs_state，rast 程序预编前记上掩码 */
-void *panfrost_gs_create_state_mirrored(struct pipe_context *pctx,
-                                        const struct pipe_shader_state *cso,
-                                        uint32_t register_mirrors);
 
 /* 这次绘制按多视口还是单视口的着色器变体编（pan_viewport_array.h 的
  * pan_viewport_multi_variant）：视口与裁剪框两套状态里设过的槽多于一个，或者光栅化
@@ -1190,13 +1193,6 @@ void panfrost_disk_cache_init(struct panfrost_screen *screen);
 
 /* 运行时着色器缓存（WDDM 2.2）的钩子与纯逻辑在 pan_shader_cache.h。这里只放
  * 与屏、编译结果有关的入口。 */
-
-void panfrost_screen_set_shader_cache_hooks(
-   struct pipe_screen *pscreen, void *context,
-   bool (*get)(void *context, const uint8_t *key, size_t key_len, void **data,
-               size_t *size),
-   bool (*put)(void *context, const uint8_t *key, size_t key_len,
-               const void *data, size_t size));
 
 bool panfrost_screen_get_shader_cache_hooks(
    struct pipe_screen *pscreen, struct panfrost_shader_cache_hooks *out);
@@ -1387,6 +1383,18 @@ void panfrost_build_vs_key(struct panfrost_context *ctx,
                            struct panfrost_vs_key *key,
                            struct panfrost_uncompiled_shader *uncompiled);
 
+/* 几何着色器模拟给 pan_shader.c 的三个入口（pan_gs.c 实现，panfrost_gs_context_init 装上）。
+ * pan_shader.c 经它调，不直接依赖 pan_gs.c。create_state_mirrored 是几何着色器一侧的
+ * panfrost_create_shader_state_mirrored：同 create_gs_state，rast 程序预编前记上掩码。 */
+struct panfrost_sw_geom_ops {
+   nir_shader *(*vs_sw_nir)(const nir_shader *vs, void *mem_ctx);
+   struct panfrost_compiled_shader *(*compile_vs_sw)(struct panfrost_context *ctx,
+                                                     struct panfrost_uncompiled_shader *so,
+                                                     mesa_shader_stage next_stage);
+   void *(*create_state_mirrored)(struct pipe_context *pctx, const struct pipe_shader_state *cso,
+                                  uint32_t register_mirrors);
+};
+
 /* 几何着色器（pan_gs.c）。GS 默认打开（v10+），RK_GS=0 时不挂 create / bind / delete。
  * 不带 GS 的邻接图元绑内部直通几何着色器，经几何链丢掉邻接顶点后仍然画（选路见
  * pan_sidefx.h 的 pan_draw_gs_route）；RK_GS=0 时没有几何链，这类绘制不画并写原因
@@ -1404,7 +1412,7 @@ panfrost_gs_compile_vs_sw(struct panfrost_context *ctx,
                           struct panfrost_uncompiled_shader *so,
                           mesa_shader_stage next_stage);
 
-/* 带几何着色器的一次绘制怎么派发（pan_gs.c 算并上传参数，pan_cmdstream.c 的
+/* 带几何着色器的一次绘制怎么派发（pan_gs.c 算并上传参数，pan_cmdstream_gs.c 的
  * panfrost_gs_dispatch_chain 照着发命令）。程序为 NULL 的那一级不派发。数量是 CPU 上的
  * 上界：带图元重启时实际数量由 GPU 上的展开与 setup 内核写进参数缓冲。 */
 struct panfrost_gs_plan {
@@ -1649,16 +1657,6 @@ void panfrost_context_reinit(struct panfrost_context *ctx);
 void panfrost_context_note_failed_submit(struct panfrost_context *ctx,
                                          const char *what);
 
-/* 把 D3D11.1 的 ForcedSampleCount 写进光栅 CSO（struct panfrost_rasterizer_head）。
- * 入口给 d3d10umd 用（前端 Rasterizer.cpp 在 D3D10UMD_HAVE_PANFROST_OFFER 下按
- * extern "C" 声明）：建完 CSO 后对每个变体调一次，之后绑定该状态时
- * panfrost_bind_rasterizer_state 取值，绘制时进批次。只收功能规范 3.5.6.1 节的
- * 合法值 0、1、4、8、16，其余值（含 2）按 0 写并写一行原因；前端在建状态时已拒绝
- * 这些值。 */
-void panfrost_rasterizer_set_force_samples(struct pipe_context *pctx,
-                                           struct panfrost_rasterizer *rast,
-                                           unsigned force_samples);
-
 #ifdef _WIN32
 /* 组级失败（规则见 pan_sync_account.h 文件头注）：先销毁组（组号清零），再由 CPU 把
  * 上下文栅栏推到 ctx->point、extra 不为空时把它推到 extra_point，记上下文失败并置未知
@@ -1679,52 +1677,6 @@ int panfrost_wait_context_fence(struct panfrost_context *ctx,
  * （pan_fence_wait.h 的 pan_context_fence_waiter）。标记照旧由下一份快照带走 */
 int panfrost_wait_context_submitted(struct panfrost_context *ctx,
                                     uint64_t abs_timeout_ns);
-
-/* 该 pipe 上下文提交所用的 D3D 运行时上下文 HANDLE（前端 d3d10umd
- * 填 DXGIDDICB_PRESENT.hContext 用）。没有就返回 NULL：非 CSF 架构、组未建 / 已
- * 丢失（group_handle 0）、dev 不是回调传输建的。 */
-void *panfrost_wddm_context_runtime_hcontext(struct pipe_context *pctx);
-
-/* 该 pipe 上下文最近一次复位状态的来源（英文短串，例如 "read-back-refused"、
- * "kernel-device-removed"），前端在 get_device_reset_status 回非零之后调，用来
- * 写清设备移除的真实来源。*last_submit_failure 写最近一次提交失败的原因（没有
- * 时为 NULL）。非 CSF 架构或从没置过复位状态时返回 NULL。 */
-const char *
-panfrost_wddm_context_reset_source(struct pipe_context *pctx,
-                                   const char **last_submit_failure);
-
-/* D11-OPT-TGVA：平铺资源的一次块级页表更新。前端（Tiled.cpp）把每个块的
- * 地址段换算好，这里按 128 项分块、排在渲染上下文之后执行。
- *
- * `va` 是绝对 GPU 地址，`size` 是段长（4 KiB 对齐），`alloc_size` 为 0 表示与
- * `size` 相同、否则是重复映射的分配范围；`alloc_offset` 是分配内偏移。
- * `mapped` 为假时映到本上下文的 64 KiB 占位分配。
- *
- * `no_overwrite` 对应 D3D 的 NO_OVERWRITE：为真时不先提交待执行批次。
- * 返回 0 时 `*out_done` 是已经处理到的栅栏点，下一批的信号值从它加一。 */
-struct panfrost_tile_va_op {
-   uint64_t va;
-   uint64_t size;
-   uint64_t alloc_size;
-   uint64_t alloc_offset;
-   uint32_t mapped;
-};
-
-int panfrost_wddm_tile_update_va(struct pipe_context *pctx,
-                                 struct pipe_resource *tiled_res,
-                                 struct pipe_resource *pool_res,
-                                 const struct panfrost_tile_va_op *ops,
-                                 uint32_t op_count, bool no_overwrite,
-                                 uint64_t *out_done);
-
-/* 销毁平铺资源前的空闲等待：提交待执行批次，等本上下文栅栏、VM 时间线与
- * 分页队列都到点。之后调用方才可以放掉预留段。 */
-int panfrost_wddm_tile_wait_idle(struct pipe_context *pctx);
-
-/* 平铺资源身份分配的预留段长（panfrost 布局字节数向上取整到 64 KiB）。预留
- * 长度只由 panfrost_resource_create_gpu_va 定，前端建立占位覆盖与核对布局都取
- * 这个值。 */
-uint64_t panfrost_wddm_tile_reservation_size(struct pipe_resource *tiled_res);
 #endif
 
 #endif

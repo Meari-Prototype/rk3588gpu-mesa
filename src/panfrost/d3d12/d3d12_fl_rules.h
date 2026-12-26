@@ -17,7 +17,7 @@
  * 可读写资源、强制采样数路径、1082 的无输出采样数；12_0 依次是绑定层级 2、平铺资源
  * 层级 2、类型化 UAV 读、着色器模型。每档只记第一条不满足的项，更高档不再判定
  * （skipped），与 D3D11 一侧的自查相同（src/gallium/frontends/d3d10umd/
- * FlLimitCheck.h 的 LevelCheck）。与 vkd3d-proton 的判定相比多出"运行时一致性"一类
+ * common/FlLimitCheck.h 的 LevelCheck）。与 vkd3d-proton 的判定相比多出"运行时一致性"一类
  * 项（1082 的堆上限与无输出采样数、只计算开关）：本驱动的回答要经过 D3D12Core.dll
  * 的核对，vkd3d-proton 不经过。
  *

@@ -105,6 +105,8 @@
 #include "d3d12_caps.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_format.h"
 #include "d3d12_heap.h"
 #include "d3d12_layout_rules.h"
@@ -262,8 +264,8 @@ reserved_judge_tier(struct d3d12_device *dev)
 
    memset(&features, 0, sizeof(features));
    in.features_known = dev->backend != NULL &&
-                       dev->backend->sparse_features != NULL &&
-                       dev->backend->sparse_features(dev, &features);
+                       dev->backend->sparse->sparse_features != NULL &&
+                       dev->backend->sparse->sparse_features(dev, &features);
    in.sparse_binding = features.sparse_binding;
    in.sparse_residency_buffer = features.sparse_residency_buffer;
    in.sparse_residency_image_2d = features.sparse_residency_image_2d;
@@ -326,11 +328,11 @@ reserved_sparse_format(struct d3d12_device *dev, enum pipe_format format,
    struct d3d12_sparse_format_props props;
 
    *out_reason = NULL;
-   if (dev->backend == NULL || dev->backend->sparse_format_props == NULL) {
+   if (dev->backend == NULL || dev->backend->sparse->sparse_format_props == NULL) {
       *out_reason = "the backend has no sparse format query";
       return false;
    }
-   if (dev->backend->sparse_format_props(dev, (uint32_t)format, sample_count,
+   if (dev->backend->sparse->sparse_format_props(dev, (uint32_t)format, sample_count,
                                          usage, &props) != S_OK) {
       *out_reason = "the sparse format query failed";
       return false;
@@ -442,8 +444,8 @@ d3d12_reserved_tiled_quality_levels(struct d3d12_device *dev,
       return 0u;
    }
 
-   if (dev->backend == NULL || dev->backend->sparse_features == NULL ||
-       !dev->backend->sparse_features(dev, &features)) {
+   if (dev->backend == NULL || dev->backend->sparse->sparse_features == NULL ||
+       !dev->backend->sparse->sparse_features(dev, &features)) {
       d3d12_log_once("pfnCheckMultisampleQualityLevels", "tiled features",
                      "pfnCheckMultisampleQualityLevels: format %u samples %u "
                      "flags 0x%x -> 0: the sparse feature report is not available",
@@ -710,7 +712,7 @@ reserved_bind(struct d3d12_reserved *r, bool image_only, void *queue,
    };
 
    *out_called = true;
-   hr = r->dev->backend->sparse_bind(r->dev, queue, after, &batch, out_done);
+   hr = r->dev->backend->sparse->sparse_bind(r->dev, queue, after, &batch, out_done);
    if (FAILED(hr)) {
       d3d12_log_error("%s: reserved resource %p: binding %u image region(s) and "
                       "%u opaque range(s) to %p (zero page) and the mapped "
@@ -1093,7 +1095,7 @@ d3d12_reserved_run_pending(struct d3d12_device *dev, void *backend_queue,
    if (InterlockedCompareExchange(&dev->reserved_init_busy, 0, 0) == 0)
       return S_OK;
    if (backend_queue == NULL || dev->backend == NULL ||
-       dev->backend->sparse_bind == NULL ||
+       dev->backend->sparse->sparse_bind == NULL ||
        dev->backend->queue_point_done == NULL ||
        dev->backend->queue_gpu_wait_queue == NULL) {
       d3d12_log_once(entry, "reserved run pending backend",
@@ -1102,7 +1104,7 @@ d3d12_reserved_run_pending(struct d3d12_device *dev, void *backend_queue,
                      "%s, point query is %s, GPU wait on another queue is %s, "
                      "return E_FAIL (0x80004005)", entry, (void *)dev,
                      backend_queue == NULL ? "NULL" : "valid",
-                     dev->backend == NULL || dev->backend->sparse_bind == NULL
+                     dev->backend == NULL || dev->backend->sparse->sparse_bind == NULL
                         ? "NULL"
                         : "valid",
                      dev->backend == NULL ||
@@ -1521,10 +1523,10 @@ reserved_release_object(struct d3d12_reserved *r)
 
    if (r->object != NULL && dev->backend != NULL) {
       if (r->is_buffer) {
-         if (dev->backend->sparse_buffer_destroy != NULL)
-            dev->backend->sparse_buffer_destroy(dev, r->object);
-      } else if (dev->backend->sparse_image_destroy != NULL) {
-         dev->backend->sparse_image_destroy(dev, r->object);
+         if (dev->backend->sparse->sparse_buffer_destroy != NULL)
+            dev->backend->sparse->sparse_buffer_destroy(dev, r->object);
+      } else if (dev->backend->sparse->sparse_image_destroy != NULL) {
+         dev->backend->sparse->sparse_image_destroy(dev, r->object);
       }
    }
    r->object = NULL;
@@ -1615,14 +1617,14 @@ d3d12_reserved_create(struct d3d12_device *dev,
                      (unsigned)desc->Layout, flags);
       return E_INVALIDARG;
    }
-   if (dev->backend == NULL || dev->backend->sparse_buffer_create == NULL ||
-       dev->backend->sparse_buffer_destroy == NULL ||
-       dev->backend->sparse_image_create == NULL ||
-       dev->backend->sparse_image_destroy == NULL ||
-       dev->backend->sparse_image_layout == NULL ||
-       dev->backend->sparse_bind == NULL ||
-       dev->backend->sparse_format_props == NULL ||
-       dev->backend->sparse_features == NULL) {
+   if (dev->backend == NULL || dev->backend->sparse->sparse_buffer_create == NULL ||
+       dev->backend->sparse->sparse_buffer_destroy == NULL ||
+       dev->backend->sparse->sparse_image_create == NULL ||
+       dev->backend->sparse->sparse_image_destroy == NULL ||
+       dev->backend->sparse->sparse_image_layout == NULL ||
+       dev->backend->sparse->sparse_bind == NULL ||
+       dev->backend->sparse->sparse_format_props == NULL ||
+       dev->backend->sparse->sparse_features == NULL) {
       D3D12_LOG_ONCE("reserved backend",
                      "pfnCreateHeapAndResource: reserved resource %p rejected: "
                      "ResourceType=%u Layout=%u: the backend table has no sparse "
@@ -1717,7 +1719,7 @@ d3d12_reserved_create(struct d3d12_device *dev,
 
    if (r->is_buffer) {
       /* 缓冲的块是 64 KiB 字节区间，任何视图都从块里切；用途取传输与存储三项。 */
-      hr = dev->backend->sparse_buffer_create(dev, D3D12_RESERVED_BUFFER_USAGE,
+      hr = dev->backend->sparse->sparse_buffer_create(dev, D3D12_RESERVED_BUFFER_USAGE,
                                               desc->Width, &r->object,
                                               &buffer_info);
       if (FAILED(hr)) {
@@ -1815,7 +1817,7 @@ d3d12_reserved_create(struct d3d12_device *dev,
             goto fail;
          }
       }
-      hr = dev->backend->sparse_image_create(dev, &params, &r->object,
+      hr = dev->backend->sparse->sparse_image_create(dev, &params, &r->object,
                                              &r->address);
       if (FAILED(hr)) {
          d3d12_log_error("pfnCreateHeapAndResource: reserved texture %p rejected: "
@@ -1826,7 +1828,7 @@ d3d12_reserved_create(struct d3d12_device *dev,
                          flags, (unsigned long)hr);
          goto fail;
       }
-      hr = dev->backend->sparse_image_layout(dev, r->object, &layout);
+      hr = dev->backend->sparse->sparse_image_layout(dev, r->object, &layout);
       if (FAILED(hr)) {
          d3d12_log_error("pfnCreateHeapAndResource: reserved texture %p rejected: "
                          "Width=%llu Height=%u MipLevels=%u: sparse image layout "
@@ -2148,7 +2150,7 @@ enum reserved_pass {
 static HRESULT
 reserved_pass_barrier(struct d3d12_device *dev, void *cmdbuf)
 {
-   return dev->backend->cmd_barrier(
+   return dev->backend->cmd->cmd_barrier(
       dev, cmdbuf, D3D12_CMD_STAGE_ALL_COMMANDS,
       D3D12_CMD_ACCESS_MEMORY_READ | D3D12_CMD_ACCESS_MEMORY_WRITE,
       D3D12_CMD_STAGE_ALL_COMMANDS,
@@ -2185,8 +2187,8 @@ reserved_pass_record(struct d3d12_reserved *r, enum reserved_pass pass,
    {
       void *buffer = d3d12_heap_whole_buffer(dev, r->zero_heap);
 
-      if (buffer == NULL || dev->backend->cmd_fill_buffer == NULL) {
-         const bool no_entry = dev->backend->cmd_fill_buffer == NULL;
+      if (buffer == NULL || dev->backend->cmd->cmd_fill_buffer == NULL) {
+         const bool no_entry = dev->backend->cmd->cmd_fill_buffer == NULL;
          /* 缓冲为空、后端缺入口与两者都有各用一个去重键。 */
          const char *key =
             buffer == NULL && no_entry
@@ -2203,7 +2205,7 @@ reserved_pass_record(struct d3d12_reserved *r, enum reserved_pass pass,
                         no_entry ? "NULL" : "valid");
          return E_FAIL;
       }
-      hr = dev->backend->cmd_fill_buffer(dev, *inout_cmdbuf, buffer, 0u,
+      hr = dev->backend->cmd->cmd_fill_buffer(dev, *inout_cmdbuf, buffer, 0u,
                                          D3D12_TILE_SIZE_BYTES, 0u);
       if (FAILED(hr))
          d3d12_log_once(entry, "zero page fill failed",
@@ -2428,15 +2430,15 @@ d3d12_reserved_record_zero_page_clear(struct d3d12_device *dev, void *cmdbuf,
    }
    if (d3d12_reserved_tiled_tier(dev) < D3D12DDI_TILED_RESOURCES_TIER_2)
       return S_OK;
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL ||
-       dev->backend->cmd_fill_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL ||
+       dev->backend->cmd->cmd_fill_buffer == NULL) {
       d3d12_log_once(entry, "record zero page clear backend",
                      "%s: the zero pages are not cleared: cmd_barrier is %s, "
                      "cmd_fill_buffer is %s, return E_FAIL (0x80004005)", entry,
-                     dev->backend == NULL || dev->backend->cmd_barrier == NULL
+                     dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL
                         ? "NULL"
                         : "valid",
-                     dev->backend == NULL || dev->backend->cmd_fill_buffer == NULL
+                     dev->backend == NULL || dev->backend->cmd->cmd_fill_buffer == NULL
                         ? "NULL"
                         : "valid");
       return E_FAIL;
@@ -2459,7 +2461,7 @@ d3d12_reserved_record_zero_page_clear(struct d3d12_device *dev, void *cmdbuf,
                         (void *)r->zero_heap);
          return E_FAIL;
       }
-      hr = dev->backend->cmd_fill_buffer(dev, cmdbuf, buffer, 0u,
+      hr = dev->backend->cmd->cmd_fill_buffer(dev, cmdbuf, buffer, 0u,
                                          D3D12_TILE_SIZE_BYTES, 0u);
       if (FAILED(hr))
          d3d12_log_once(entry, "record zero page clear fill",

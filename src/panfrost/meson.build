@@ -17,6 +17,7 @@ subdir('compiler')
 if with_gallium_panfrost or with_panfrost_vk or with_tools.contains('panfrost')
    subdir('genxml')
    subdir('lib')
+   subdir('present_kit')  # rk3588gpu-win：两个前端共用的 Blt 呈现拷贝程序（见该目录 meson.build）
    subdir('clc')
 endif
 

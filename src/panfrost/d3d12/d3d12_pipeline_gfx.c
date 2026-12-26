@@ -19,7 +19,8 @@
  *      （d3d12_shader_link_gfx_stages，链接次序顶点→外壳→域→几何→像素），顶点
  *      的输入表由元素表加输入签名填（d3d12_element_layout_vertex_key_inputs）；
  *   3. 三种状态对象翻成 Vulkan 状态（d3d12_blend_vk.c 等三个纯函数），元素表加
- *      顶点键翻成 Vulkan 顶点输入（d3d12_vertex_input_translate）；
+ *      顶点键翻成 Vulkan 顶点输入（后端表的 vertex_input_translate，实现是
+ *      d3d12_vertex_input_translate）；
  *   4. 五段按顶点、外壳、域、几何、像素的次序各译一份 SPIR-V（DXIL 走
  *      d3d12_shader_dxil_translate_gfx_caps_patch，DXBC 走
  *      d3d12_shader_dxbc_translate_gfx_patch；外壳段翻完取出补丁位置偏移交给
@@ -121,16 +122,22 @@
  * 与流输出同时出现时返回 E_NOTIMPL（视图实例化规范没有写流输出按视图怎样写入），
  * 任一阶段是 DXBC 着色器时同样返回 E_NOTIMPL（DXBC 的翻译入口不收视图实例化选项）。
  *
+ * 第 1 步的校验（d3d12_pipeline_gfx_check 与它按次序调用的四个校验段、格式与采样
+ * 判定）在 d3d12_pipeline_gfx_check.c；两份文件共用的 gfx_caps_read 在
+ * d3d12_pipeline_gfx_priv.h。
+ *
  * 文档：D12-PSO-GPSO
  */
 
 #include "d3d12_pipeline_gfx.h"
+#include "d3d12_pipeline_gfx_priv.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include "d3d12_caps.h"
 #include "d3d12_device.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_dxil_program.h"
 #include "d3d12_format.h"
 #include "d3d12_format_support.h"
@@ -142,18 +149,9 @@
 #include "d3d12_so_rules.h"
 #include "d3d12_pipeline_library.h"
 
-/* PanVK 一侧的反序列化入口（定义在 vulkan/panvk_d3d12_shader_cache.c）。前端不
- * 包含 Vulkan 头，按调用形状另声明一次，与 d3d12_shader_cache.c 的写法相同：
- * 设备与着色器按 void * 传，返回码是 VkResult（32 位枚举），成功是 0。没有编
- * PanVK 驱动时（D3D12_WITH_PANVK_DEVICE 为假）它不存在，调用处按失败处理。 */
-#ifdef D3D12_WITH_PANVK_DEVICE
-int32_t
-panvk_d3d12_shader_deserialize(void *device, const void *data, size_t size,
-                               void **out_shader);
-#endif
-
 /* PanVK 一侧的每图元像素输入（panvk_d3d12.h）：后端表的图形编译只按指针使用
- * 它，本文件按同一布局构造。d3d12_device.h 已前置声明这个标签，这里补全定义，
+ * 它，本文件按同一布局构造。d3d12_device_backend.h（经 d3d12_device.h）已前置声明
+ * 这个标签，这里补全定义，
  * 不引 PanVK 的头。 */
 struct panvk_d3d12_gfx_primitive_input {
    uint32_t location;
@@ -226,14 +224,14 @@ gfx_release_shaders(struct d3d12_device *dev, void *memory,
 {
    unsigned i;
 
-   if (dev->backend != NULL && dev->backend->gfx_shader_destroy != NULL) {
+   if (dev->backend != NULL && dev->backend->shader->gfx_shader_destroy != NULL) {
       for (i = 0; i < count; i++) {
          if (shaders[i].vertex == NULL && shaders[i].task == NULL &&
              shaders[i].mesh == NULL && shaders[i].hull == NULL &&
              shaders[i].domain == NULL && shaders[i].geometry == NULL &&
              shaders[i].fragment == NULL)
             continue;
-         dev->backend->gfx_shader_destroy(dev, shaders[i].vertex, shaders[i].task,
+         dev->backend->shader->gfx_shader_destroy(dev, shaders[i].vertex, shaders[i].task,
             shaders[i].mesh, shaders[i].hull, shaders[i].domain,
             shaders[i].geometry, shaders[i].fragment);
       }
@@ -355,43 +353,6 @@ gfx_tess_output_text(enum d3d12_tess_output_topology output)
    }
 }
 
-/* d3d12_tess_check_stages 与 d3d12_tess_check_patch_consumer 的拒绝说明：按结果
- * 码写出字段与取值。 */
-static void
-gfx_tess_stages_reason(char *reason, size_t reason_size,
-                       const struct d3d12_tess_check_result *result,
-                       unsigned topology_type, const char *handles)
-{
-   switch (result->code) {
-   case D3D12_TESS_CHECK_UNPAIRED_STAGE:
-      snprintf(reason, reason_size,
-               "exactly one of the hull and domain shaders is set (%s), the "
-               "presence of both a Hull Shader and a Domain Shader enables "
-               "tessellation and a single stage is undefined",
-               handles);
-      break;
-   case D3D12_TESS_CHECK_TOPOLOGY_NOT_PATCH:
-      snprintf(reason, reason_size,
-               "hull and domain shaders are set but PrimitiveTopologyType=%u "
-               "is not patch (4), a tessellating pipeline state needs the "
-               "patch topology type",
-               topology_type);
-      break;
-   case D3D12_TESS_CHECK_PATCH_WITHOUT_TESS:
-      snprintf(reason, reason_size,
-               "PrimitiveTopologyType=%u (patch) without the hull and domain "
-               "stages needs a geometry shader or stream output; an "
-               "untessellated patch that reaches the rasterizer is undefined "
-               "(D3D11.3 functional specification 11.8.1.3)",
-               topology_type);
-      break;
-   default:
-      snprintf(reason, reason_size, "tessellation stage check failed (%d)",
-               (int)result->code);
-      break;
-   }
-}
-
 /* d3d12_tess_check_compat 的拒绝说明：写出判定的字段与外壳、域两段及几何段的
  * 取值。 */
 static void
@@ -449,199 +410,6 @@ gfx_log_blend_attachments(const struct d3d12_pipeline_gfx *pso,
    d3d12_log_verbose("%s", line);
 }
 
-/* 一个格式的能力：后端表的 format_features 交回的三组特性位。dev 为空、后端表或
- * 这一项缺席时返回假，调用方只判有没有 Vulkan 格式。 */
-static bool
-gfx_format_features(struct d3d12_device *dev, enum pipe_format pipe,
-                    struct d3d12_format_features *out)
-{
-   memset(out, 0, sizeof(*out));
-   if (dev == NULL || dev->backend == NULL ||
-       dev->backend->format_features == NULL)
-      return false;
-   return dev->backend->format_features(dev, (uint32_t)pipe, out) == S_OK;
-}
-
-/* 一个渲染目标格式的去向，按 vkd3d-proton 的渲染目标循环（libs/vkd3d/state.c）：
- * UNKNOWN、在表内而不能作颜色附件（d3d12_format_rtv_pipe 返回 NONE，或格式能力
- * 没有颜色附件位）的格式当作空附件，只有格式不在表内才是参数错误。原因：运行时
- * 对这些格式不校验，开发板实测建管线状态被拒时设备被移除。 */
-enum gfx_rt_class {
-   GFX_RT_LIVE,
-   GFX_RT_NULL,
-   GFX_RT_INVALID,
-};
-
-/* index 是渲染目标序号，只进说明。why 收空附件或拒绝的说明。换算只经
- * d3d12_format_rtv_pipe：着色器编译与绘制两处用同一个函数（后端的
- * d3d12_panvk_rtv_vk_format）。 */
-static enum gfx_rt_class
-gfx_color_format(struct d3d12_device *dev, unsigned index, DXGI_FORMAT format,
-                 char *why, size_t why_size)
-{
-   struct d3d12_format_features features;
-   enum pipe_format pipe;
-   bool listed;
-
-   if (format == DXGI_FORMAT_UNKNOWN)
-      return GFX_RT_NULL;
-   pipe = d3d12_format_rtv_pipe(format, &listed);
-   if (!listed) {
-      snprintf(why, why_size,
-               "render target %u format %u is not a DXGI format this driver "
-               "knows",
-               index, (unsigned)format);
-      return GFX_RT_INVALID;
-   }
-   if (pipe == PIPE_FORMAT_NONE) {
-      snprintf(why, why_size,
-               "render target %u format %u has no color format, it is treated "
-               "as a null attachment",
-               index, (unsigned)format);
-      return GFX_RT_NULL;
-   }
-   if (gfx_format_features(dev, pipe, &features) &&
-       (features.optimal_tiling & D3D12_FORMAT_FEATURE_COLOR_ATTACHMENT) == 0) {
-      snprintf(why, why_size,
-               "render target %u format %u is not supported as a render target "
-               "(pipe format %u, optimal tiling features 0x%llx), it is treated "
-               "as a null attachment",
-               index, (unsigned)format, (unsigned)pipe,
-               (unsigned long long)features.optimal_tiling);
-      return GFX_RT_NULL;
-   }
-   return GFX_RT_LIVE;
-}
-
-/* 深度格式的去向，按 vkd3d-proton 的深度格式一段：换算只经 d3d12_format_dsv
- * （绘制一侧与深度偏移的单位用同一个结果，dsv 交出它）。在表内而不能作深度模板
- * 目标、或格式能力没有深度模板附件位的格式按没有深度模板附件处理（dsv 交出
- * UNKNOWN 的回答）；格式不在表内返回 GFX_RT_INVALID，调用方只在深度格式用得上时
- * 把它当参数错误。 */
-static enum gfx_rt_class
-gfx_depth_format(struct d3d12_device *dev, DXGI_FORMAT format,
-                 struct d3d12_format_dsv_info *dsv, char *why,
-                 size_t why_size)
-{
-   struct d3d12_format_features features;
-
-   if (!d3d12_format_dsv(format, dsv)) {
-      snprintf(why, why_size,
-               "depth format %u is not a DXGI format this driver knows",
-               (unsigned)format);
-      return GFX_RT_INVALID;
-   }
-   if (format == DXGI_FORMAT_UNKNOWN)
-      return GFX_RT_NULL;
-   if (dsv->pipe == PIPE_FORMAT_NONE) {
-      snprintf(why, why_size,
-               "depth format %u is not bindable as a depth stencil target, it "
-               "is treated as no depth stencil attachment",
-               (unsigned)format);
-      d3d12_format_dsv(DXGI_FORMAT_UNKNOWN, dsv);
-      return GFX_RT_NULL;
-   }
-   if (gfx_format_features(dev, dsv->pipe, &features) &&
-       (features.optimal_tiling & D3D12_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT) ==
-          0) {
-      snprintf(why, why_size,
-               "depth format %u is not supported as a depth stencil target "
-               "(pipe format %u, optimal tiling features 0x%llx), it is treated "
-               "as no depth stencil attachment",
-               (unsigned)format, (unsigned)dsv->pipe,
-               (unsigned long long)features.optimal_tiling);
-      d3d12_format_dsv(DXGI_FORMAT_UNKNOWN, dsv);
-      return GFX_RT_NULL;
-   }
-   return GFX_RT_LIVE;
-}
-
-/* 采样数能不能用：1 恒可；2、4、8、16 要附件格式或设备的无附件上限支持。有非空附件
- * 时看每个附件格式在这一采样数下有没有质量档（d3d12_format_check_multisample_quality_levels，
- * 与运行时查到的回答同一个函数，例如 v10 没有 2 采样）。没有颜色渲染目标也没有深度
- * 模板附件时按无附件渲染的采样数上限判（d3d12_fsc_rules.h 的
- * d3d12_fsc_no_attachment_sample_counts）：Vulkan 的光栅化采样数必须等于管线定下的
- * 采样数，没有附件时由这个上限定，不走格式能力——按某个颜色格式判会拒绝设备支持的
- * 档（例如 16）。上限取 0（架构没有实测值）时退回格式能力的回答，与本项接入之前
- * 相同。不满足时写出格式与采样数，或写出设备上限与架构。 */
-static bool
-gfx_sample_count_supported(struct d3d12_device *dev,
-                           const struct d3d12_pipeline_gfx_checked *out,
-                           unsigned live_render_targets, unsigned count,
-                           char *why, size_t why_size)
-{
-   D3D12DDI_HDEVICE hdev;
-   DXGI_FORMAT formats[D3D12_PIPELINE_GFX_RENDER_TARGETS + 1];
-   unsigned n = 0;
-   unsigned i;
-
-   if (count == 1)
-      return true;
-   if (count != 2 && count != 4 && count != 8 && count != 16) {
-      snprintf(why, why_size,
-               "SampleDesc.Count=%u is not 1, 2, 4, 8 or 16", count);
-      return false;
-   }
-   if (live_render_targets == 0 && out->dsv_format == DXGI_FORMAT_UNKNOWN) {
-      struct d3d12_caps_adapter_hw hw;
-      unsigned arch = 0;
-      unsigned mask;
-
-      if (dev->backend != NULL && dev->backend->adapter_hw != NULL &&
-          dev->backend->adapter_hw(dev, &hw) && hw.valid)
-         arch = d3d12_arch_from_gpu_id(hw.gpu_id);
-      mask = d3d12_fsc_no_attachment_sample_counts(arch);
-      if (mask != 0) {
-         if ((mask & count) != 0)
-            return true;
-         snprintf(why, why_size,
-                  "SampleDesc.Count=%u is not in the sample counts a pipeline "
-                  "state without render targets and a depth stencil view "
-                  "supports (framebufferNoAttachmentsSampleCounts=0x%x, "
-                  "architecture %u)",
-                  count, mask, arch);
-         return false;
-      }
-   }
-   for (i = 0; i < out->render_target_count; i++) {
-      if (out->render_target_formats[i] != DXGI_FORMAT_UNKNOWN)
-         formats[n++] = out->render_target_formats[i];
-   }
-   if (out->dsv_format != DXGI_FORMAT_UNKNOWN)
-      formats[n++] = out->dsv_format;
-   if (n == 0)
-      formats[n++] = DXGI_FORMAT_R8G8B8A8_UNORM;
-
-   memset(&hdev, 0, sizeof(hdev));
-   hdev.pDrvPrivate = dev;
-   for (i = 0; i < n; i++) {
-      UINT levels = 0;
-
-      d3d12_format_check_multisample_quality_levels(
-         hdev, formats[i], count, D3D12DDI_MULTISAMPLE_QUALITY_LEVEL_FLAG_NONE,
-         &levels);
-      if (levels == 0) {
-         snprintf(why, why_size,
-                  "SampleDesc.Count=%u is not supported for format %u (no "
-                  "multisample quality level)",
-                  count, (unsigned)formats[i]);
-         return false;
-      }
-   }
-   return true;
-}
-
-/* 两个句柄里的程序是不是同一份代码：运行时给的哈希有 128 位，路由结构只带 64 位，
- * 取前 8 字节比较（同一份代码的哈希相同，不同代码在前 8 字节上相同的概率可以忽略）。 */
-static uint64_t
-gfx_so_code_hash(const D3D12DDI_SHADERCACHE_HASH *hash)
-{
-   uint64_t value;
-
-   memcpy(&value, hash->Hash, sizeof(value));
-   return value;
-}
-
 /* 流输出的源阶段与取字节码的句柄在日志里的写法：vs、gs、ds；没有流输出时 none。 */
 static const char *
 gfx_so_stage_text(enum d3d12_so_stage stage)
@@ -674,927 +442,6 @@ gfx_so_carrier_text(enum d3d12_so_carrier carrier)
       return "none";
    }
 }
-
-/* 取内部逻辑设备的图形能力：后端不在、没有 gfx_caps 入口或它回假时为假。两个
- * 入口（校验与建立）用同一份。 */
-static bool
-gfx_caps_read(struct d3d12_device *dev, struct d3d12_gfx_caps *out)
-{
-   return dev != NULL && dev->backend != NULL &&
-          dev->backend->gfx_caps != NULL && dev->backend->gfx_caps(dev, out);
-}
-
-
-/* d3d12_pipeline_gfx_check 的四个校验段，按原次序逐段调用。入口负责清零 out 与置
- * 初始去重键；每段把 reason、*key 填成与拆分之前逐字相同的文本，任一段失败即返回，
- * 后面的段不再执行（校验顺序与返回码严格不变）。 */
-static HRESULT
-gfx_check_args(const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
-               struct d3d12_pipeline_gfx_checked *out, char *reason,
-               size_t reason_size, const char **key)
-{
-   char handles[192];
-   unsigned i;
-   HRESULT hr;
-
-   if (args == NULL) {
-      snprintf(reason, reason_size, "pArgs is NULL");
-      return E_INVALIDARG;
-   }
-
-   /* 库引用、NodeMask 与 Flags 三项与计算路径共用一份判断。 */
-   hr = d3d12_pipeline_check_common(args, reason, reason_size, key);
-   if (hr != S_OK)
-      return hr;
-
-   /* 管线组成的判定（MeshShader.md 的管线状态一节、背景知识第 3 条）：
-    *   - 有网格段时不得另有顶点、外壳、域或几何段，也不得有流输出声明（声明只能
-    *     挂在顶点、几何、域三个句柄上，这三个句柄因此都得为空）；否则回
-    *     E_INVALIDARG，原因写出各句柄。
-    *   - 只有放大段、没有网格段：返回 E_INVALIDARG（放大段只与网格段一起编译）。
-    *   - 其余组合照顶点管线的判定。
-    * 网格管线不读输入布局、IBStripCutValue 与 PrimitiveTopologyType 的点线三角
-    * 之分：MeshShader.md 的管线状态一节只明文规定索引缓冲与输入布局不得在管线
-    * 状态里给出，后两项没有规定，按"网格管线不读"处理 [推断]。 */
-   out->has_mesh = args->hMeshShader.pDrvPrivate != NULL;
-   out->has_amplification = args->hAmplificationShader.pDrvPrivate != NULL;
-   *key = "graphics stages";
-   if (out->has_amplification && !out->has_mesh) {
-      d3d12_pipeline_shader_handles(args, false, handles, sizeof(handles));
-      snprintf(reason, reason_size,
-               "%s set, an amplification (task) stage is only compiled together "
-               "with a mesh stage, no mesh shader is given",
-               handles);
-      return E_INVALIDARG;
-   }
-   if (out->has_mesh) {
-      const struct {
-         const char *name;
-         const void *handle;
-      } so_handles[] = {
-         { "hVertexShader", args->hVertexShader.pDrvPrivate },
-         { "hGeometryShader", args->hGeometryShader.pDrvPrivate },
-         { "hDomainShader", args->hDomainShader.pDrvPrivate },
-      };
-
-      for (i = 0; i < sizeof(so_handles) / sizeof(so_handles[0]); i++) {
-         struct d3d12_shader_stream_output stream_output;
-
-         if (so_handles[i].handle != NULL &&
-             d3d12_shader_get_stream_output(
-                (const struct d3d12_shader *)so_handles[i].handle,
-                &stream_output) &&
-             stream_output.entry_count != 0) {
-            d3d12_pipeline_shader_handles(args, true, handles, sizeof(handles));
-            snprintf(reason, reason_size,
-                     "%s: %s=%p carries %u stream output declaration(s), a mesh "
-                     "pipeline has no stream output stage",
-                     handles, so_handles[i].name, so_handles[i].handle,
-                     stream_output.entry_count);
-            return E_INVALIDARG;
-         }
-      }
-      if (args->hVertexShader.pDrvPrivate != NULL ||
-          args->hHullShader.pDrvPrivate != NULL ||
-          args->hDomainShader.pDrvPrivate != NULL ||
-          args->hGeometryShader.pDrvPrivate != NULL) {
-         d3d12_pipeline_shader_handles(args, true, handles, sizeof(handles));
-         snprintf(reason, reason_size,
-                  "%s set with hMeshShader=%p, a mesh pipeline takes a mesh "
-                  "stage, an optional amplification stage and an optional pixel "
-                  "stage, and no vertex, hull, domain or geometry stage",
-                  handles, args->hMeshShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-
-      *key = "mesh shader object";
-      if (!d3d12_shader_get_info(args->hMeshShader.pDrvPrivate, &out->mesh)) {
-         snprintf(reason, reason_size,
-                  "hMeshShader=%p is not a created shader object (creation was "
-                  "rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hMeshShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->mesh.kind != D3D12_DXIL_SHADER_MESH) {
-         snprintf(reason, reason_size,
-                  "hMeshShader=%p holds a shader of kind %u (program "
-                  "version=0x%08x), a mesh pipeline state needs kind 13",
-                  args->hMeshShader.pDrvPrivate, out->mesh.kind,
-                  out->mesh.program_version);
-         return E_INVALIDARG;
-      }
-      if (out->has_amplification) {
-         *key = "amplification shader object";
-         if (!d3d12_shader_get_info(args->hAmplificationShader.pDrvPrivate,
-                                    &out->amplification)) {
-            snprintf(reason, reason_size,
-                     "hAmplificationShader=%p is not a created shader object "
-                     "(creation was rejected, the handle is not a shader, or "
-                     "the object was already destroyed)",
-                     args->hAmplificationShader.pDrvPrivate);
-            return E_INVALIDARG;
-         }
-         if (out->amplification.kind != D3D12_DXIL_SHADER_AMPLIFICATION) {
-            snprintf(reason, reason_size,
-                     "hAmplificationShader=%p holds a shader of kind %u "
-                     "(program version=0x%08x), a mesh pipeline state needs "
-                     "kind 14 there",
-                     args->hAmplificationShader.pDrvPrivate,
-                     out->amplification.kind,
-                     out->amplification.program_version);
-            return E_INVALIDARG;
-         }
-      }
-   } else {
-      /* 细分阶段的成对与拓扑类型（d3d12_tess_check_stages）。网格管线没有外壳、
-       * 域与拓扑类型可读，整段跳过。 */
-      *key = "tess stages";
-      {
-         struct d3d12_tess_check_result tess = d3d12_tess_check_stages(
-            args->hHullShader.pDrvPrivate != NULL,
-            args->hDomainShader.pDrvPrivate != NULL,
-            (unsigned)args->PrimitiveTopologyType);
-
-         if (tess.code != D3D12_TESS_CHECK_OK) {
-            if (tess.code == D3D12_TESS_CHECK_UNPAIRED_STAGE)
-               d3d12_pipeline_shader_handles(args, false, handles,
-                                             sizeof(handles));
-            gfx_tess_stages_reason(reason, reason_size, &tess,
-                                   (unsigned)args->PrimitiveTopologyType,
-                                   handles);
-            return tess.hr;
-         }
-      }
-   }
-   *key = "root signature";
-   if (args->hRootSignature.pDrvPrivate == NULL) {
-      snprintf(reason, reason_size,
-               "hRootSignature is NULL, a graphics pipeline state needs the "
-               "root signature the shaders were created with");
-      return E_INVALIDARG;
-   }
-
-   /* 拓扑类型与索引缓冲的裁剪值：网格管线不读这两项（拓扑由网格段的输出决定，
-    * 网格绘制也不绑索引缓冲），不判取值。顶点管线照原样判。 */
-   if (!out->has_mesh) {
-      /* 补片与细分段的搭配已由 d3d12_tess_check_stages 判过（上一段），这里只拒
-       * 表外取值。0（未指定）按三角形列表处理，运行时的内部图形管线交的是 1
-       * （点）。 */
-      *key = "topology type";
-      switch ((unsigned)args->PrimitiveTopologyType) {
-      case D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED:
-      case D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_POINT:
-      case D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_LINE:
-      case D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE:
-      case D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_PATCH:
-         break;
-      default:
-         snprintf(reason, reason_size,
-                  "PrimitiveTopologyType=%u is outside the five values of "
-                  "D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE",
-                  (unsigned)args->PrimitiveTopologyType);
-         return E_INVALIDARG;
-      }
-
-      *key = "strip cut";
-      if ((unsigned)args->IBStripCutValue >
-          (unsigned)D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF) {
-         snprintf(reason, reason_size,
-                  "IBStripCutValue=%u is outside the three values (0 disabled, "
-                  "1 0xffff, 2 0xffffffff)",
-                  (unsigned)args->IBStripCutValue);
-         return E_INVALIDARG;
-      }
-   }
-
-   *key = "render targets";
-   if (args->NumRenderTargets > D3D12_PIPELINE_GFX_RENDER_TARGETS) {
-      snprintf(reason, reason_size,
-               "NumRenderTargets=%u exceeds the %u render targets of D3D12",
-               (unsigned)args->NumRenderTargets,
-               D3D12_PIPELINE_GFX_RENDER_TARGETS);
-      return E_INVALIDARG;
-   }
-   return S_OK;
-}
-
-/* 四类着色器对象的建成校验、流输出路由与未细分补丁的消费者校验。 */
-static HRESULT
-gfx_check_shader_objects(
-   const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
-   struct d3d12_pipeline_gfx_checked *out, char *reason, size_t reason_size,
-   const char **key)
-{
-   /* 顶点管线的顶点段必须建成；网格管线没有顶点段（网格与放大两段已在上面取
-    * 出），这一句跳过。句柄不对或种类不符时拒绝，原因写出句柄、种类与期望的
-    * 种类。 */
-   if (!out->has_mesh) {
-      *key = "vertex shader object";
-      if (!d3d12_shader_get_info(args->hVertexShader.pDrvPrivate, &out->vertex)) {
-         snprintf(reason, reason_size,
-                  "hVertexShader=%p is not a created shader object (creation was "
-                  "rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hVertexShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->vertex.kind != D3D12_DXIL_SHADER_VERTEX) {
-         snprintf(reason, reason_size,
-                  "hVertexShader=%p holds a shader of kind %u (program "
-                  "version=0x%08x), a graphics pipeline state needs kind 1",
-                  args->hVertexShader.pDrvPrivate, out->vertex.kind,
-                  out->vertex.program_version);
-         return E_INVALIDARG;
-      }
-   }
-
-   /* 着色器对象收 DXIL 与 DXBC 两种字节码，两段各按自己的字节码种类翻译
-    * （gfx_translate 分路）：DXBC 的签名条目与令牌流都在对象里。 */
-   out->has_pixel = args->hPixelShader.pDrvPrivate != NULL;
-   if (out->has_pixel) {
-      *key = "pixel shader object";
-      if (!d3d12_shader_get_info(args->hPixelShader.pDrvPrivate, &out->pixel)) {
-         snprintf(reason, reason_size,
-                  "hPixelShader=%p is not a created shader object (creation was "
-                  "rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hPixelShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->pixel.kind != D3D12_DXIL_SHADER_PIXEL) {
-         snprintf(reason, reason_size,
-                  "hPixelShader=%p holds a shader of kind %u (program "
-                  "version=0x%08x), a graphics pipeline state needs kind 0",
-                  args->hPixelShader.pDrvPrivate, out->pixel.kind,
-                  out->pixel.program_version);
-         return E_INVALIDARG;
-      }
-   }
-
-   /* 有几何句柄时须是建成的对象。种类 2 是几何段。带流输出的无程序对象和带
-    * 流输出的顶点或域程序也可放在几何句柄，源阶段由 d3d12_so_route 选定。 */
-   out->has_geometry =
-      !out->has_mesh && args->hGeometryShader.pDrvPrivate != NULL;
-   if (out->has_geometry) {
-      *key = "geometry shader object";
-      if (!d3d12_shader_get_info(args->hGeometryShader.pDrvPrivate,
-                                 &out->geometry)) {
-         snprintf(reason, reason_size,
-                  "hGeometryShader=%p is not a created shader object (creation "
-                  "was rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hGeometryShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->geometry.kind != D3D12_DXIL_SHADER_GEOMETRY) {
-         struct d3d12_shader_stream_output stream_output;
-
-         if ((out->geometry.kind != D3D12_DXIL_SHADER_VERTEX &&
-              out->geometry.kind != D3D12_DXIL_SHADER_DOMAIN &&
-              out->geometry.kind != D3D12_SHADER_KIND_NO_PROGRAM) ||
-             !d3d12_shader_get_stream_output(
-                (const struct d3d12_shader *)args->hGeometryShader.pDrvPrivate,
-                &stream_output)) {
-            snprintf(reason, reason_size,
-                     "hGeometryShader=%p holds a shader of kind %u (program "
-                     "version=0x%08x), a graphics pipeline state needs kind 2 "
-                     "there, or a stream output object with vertex, domain or "
-                     "no program when there is no geometry stage",
-                     args->hGeometryShader.pDrvPrivate, out->geometry.kind,
-                     out->geometry.program_version);
-            return E_INVALIDARG;
-         }
-         out->has_geometry = false;
-      }
-   }
-
-   /* 外壳与域成对（d3d12_tess_check_stages 已保证），各须是建成的外壳（种类 3）
-    * 与域（种类 4）着色器对象，照几何段的写法。 */
-   out->has_tessellation = args->hHullShader.pDrvPrivate != NULL;
-   if (out->has_tessellation) {
-      *key = "hull shader object";
-      if (!d3d12_shader_get_info(args->hHullShader.pDrvPrivate, &out->hull)) {
-         snprintf(reason, reason_size,
-                  "hHullShader=%p is not a created shader object (creation was "
-                  "rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hHullShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->hull.kind != D3D12_DXIL_SHADER_HULL) {
-         snprintf(reason, reason_size,
-                  "hHullShader=%p holds a shader of kind %u (program "
-                  "version=0x%08x), a graphics pipeline state needs kind 3",
-                  args->hHullShader.pDrvPrivate, out->hull.kind,
-                  out->hull.program_version);
-         return E_INVALIDARG;
-      }
-      *key = "domain shader object";
-      if (!d3d12_shader_get_info(args->hDomainShader.pDrvPrivate,
-                                 &out->domain)) {
-         snprintf(reason, reason_size,
-                  "hDomainShader=%p is not a created shader object (creation "
-                  "was rejected, the handle is not a shader, or the object was "
-                  "already destroyed)",
-                  args->hDomainShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-      if (out->domain.kind != D3D12_DXIL_SHADER_DOMAIN) {
-         snprintf(reason, reason_size,
-                  "hDomainShader=%p holds a shader of kind %u (program "
-                  "version=0x%08x), a graphics pipeline state needs kind 4",
-                  args->hDomainShader.pDrvPrivate, out->domain.kind,
-                  out->domain.program_version);
-         return E_INVALIDARG;
-      }
-   }
-
-   /* d3d12_so_route 在顶点、几何、域三个句柄中确定声明的位置与源阶段。
-    * 流输出只能加在最后一个光栅化前的阶段。 */
-   *key = "stream output route";
-   {
-      struct d3d12_so_route_input route_input[3];
-      struct d3d12_so_route_result route;
-      struct d3d12_shader_stream_output stream_output;
-      HRESULT hr;
-
-      memset(route_input, 0, sizeof(route_input));
-      route_input[0].present = args->hVertexShader.pDrvPrivate != NULL;
-      route_input[1].present = args->hGeometryShader.pDrvPrivate != NULL;
-      route_input[2].present = args->hDomainShader.pDrvPrivate != NULL;
-      route_input[0].stage = (enum d3d12_so_stage)out->vertex.kind;
-      route_input[1].stage = (enum d3d12_so_stage)out->geometry.kind;
-      route_input[2].stage = (enum d3d12_so_stage)out->domain.kind;
-      route_input[0].code_hash = gfx_so_code_hash(&out->vertex.hash);
-      route_input[1].code_hash = gfx_so_code_hash(&out->geometry.hash);
-      route_input[2].code_hash = gfx_so_code_hash(&out->domain.hash);
-      route_input[0].stream_output =
-         route_input[0].present &&
-         d3d12_shader_get_stream_output(
-            (const struct d3d12_shader *)args->hVertexShader.pDrvPrivate,
-            &stream_output);
-      route_input[1].stream_output =
-         route_input[1].present &&
-         d3d12_shader_get_stream_output(
-            (const struct d3d12_shader *)args->hGeometryShader.pDrvPrivate,
-            &stream_output);
-      route_input[2].stream_output =
-         route_input[2].present &&
-         d3d12_shader_get_stream_output(
-            (const struct d3d12_shader *)args->hDomainShader.pDrvPrivate,
-            &stream_output);
-
-      hr = d3d12_so_route(route_input, &route);
-      if (hr != S_OK) {
-         snprintf(reason, reason_size,
-                  "stream output in the vertex, geometry and domain handles "
-                  "(%p, %p, %p) of kinds %u, %u and %u: %s",
-                  args->hVertexShader.pDrvPrivate,
-                  args->hGeometryShader.pDrvPrivate,
-                  args->hDomainShader.pDrvPrivate, out->vertex.kind,
-                  out->geometry.kind, out->domain.kind,
-                  route.why != NULL ? route.why
-                                    : "the placement is not supported");
-         return hr;
-      }
-      out->stream_output_stage = route.stage;
-      out->stream_output_carrier = route.carrier;
-      out->stream_output_hash_mismatch = route.hash_mismatch;
-      out->stream_output_entries = 0;
-      if (route.carrier != D3D12_SO_CARRIER_NONE) {
-         const void *const carriers[3] = { args->hVertexShader.pDrvPrivate,
-                                           args->hGeometryShader.pDrvPrivate,
-                                           args->hDomainShader.pDrvPrivate };
-         const void *carrier =
-            route.carrier == D3D12_SO_CARRIER_GEOMETRY_NULL
-               ? args->hGeometryShader.pDrvPrivate
-               : carriers[route.carrier];
-
-         if (d3d12_shader_get_stream_output(
-                (const struct d3d12_shader *)carrier, &stream_output))
-            out->stream_output_entries = stream_output.entry_count;
-      }
-
-      /* 源阶段是域段时管线必须真的带着域段：没有外壳与域两段时表无处施加，
-       * 按参数不合法拒绝并写出三个句柄。 */
-      if (out->stream_output_stage == D3D12_SO_STAGE_DOMAIN &&
-          !out->has_tessellation) {
-         snprintf(reason, reason_size,
-                  "hGeometryShader=%p holds a domain shader with stream output "
-                  "while hHullShader=%p and hDomainShader=%p are empty, so the "
-                  "pipeline state has no domain stage to write stream output",
-                  args->hGeometryShader.pDrvPrivate,
-                  args->hHullShader.pDrvPrivate,
-                  args->hDomainShader.pDrvPrivate);
-         return E_INVALIDARG;
-      }
-   }
-
-   /* 未细分的补丁（补片类型而没有外壳与域段）要有去处：几何段或流输出（D3D11.3
-    * 功能规范 11.8.1，d3d12_tess_check_patch_consumer）。几何段的输入是不是补丁
-    * 要到翻译之后才知道，在建立一侧核（d3d12_tess_check_geometry_patch）。流输出
-    * 按声明条数非 0 算：带流输出的句柄声明 0 条时不写任何输出，与 PanVK 编译入口
-    * "变换反馈表条数大于 0"的判法相同。 */
-   *key = "untessellated patch";
-   if (!out->has_mesh) {
-      struct d3d12_tess_check_result tess = d3d12_tess_check_patch_consumer(
-         out->has_tessellation, out->has_geometry,
-         out->stream_output_entries != 0,
-         (unsigned)args->PrimitiveTopologyType);
-
-      if (tess.code != D3D12_TESS_CHECK_OK) {
-         gfx_tess_stages_reason(reason, reason_size, &tess,
-                                (unsigned)args->PrimitiveTopologyType, "");
-         return tess.hr;
-      }
-   }
-   return S_OK;
-}
-
-/* 视图实例化计划（d3d12_vinst_rules，含网格管线的多视图限制）与各段根签名一致性。 */
-static HRESULT
-gfx_check_view_instancing(struct d3d12_device *dev,
-                          const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
-                          struct d3d12_pipeline_gfx_checked *out, char *reason,
-                          size_t reason_size, const char **key)
-{
-   const struct d3d12_shader_info *pixel = &out->pixel;
-   char handles[192];
-
-   /* 视图实例化：按 d3d12_vinst_rules.h 的判定次序出计划（个数、位置数组、标志
-    * 与内部设备的多视图能力）。位置数组的这一份计划交给建立一侧：它按计划的
-    * 摘要决定要不要按变体编、存摘要与各份着色器。能力取不到时说明后端或逻辑
-    * 设备不在，写原因返回 E_FAIL（与建立一侧取能力那一段同一口径）。 */
-   *key = "view instancing";
-   {
-      struct d3d12_vinst_request request;
-      HRESULT vinst_hr;
-
-      memset(&request, 0, sizeof(request));
-      request.view_instance_count =
-         (unsigned)args->ViewInstancingDesc.ViewInstanceCount;
-      request.locations = args->ViewInstancingDesc.pViewInstanceLocations;
-      request.flags = (uint32_t)args->ViewInstancingDesc.Flags;
-      /* 两段存在标志取着色器对象校验之后的取值：几何句柄只带流输出声明时
-       * has_geometry 为假，按句柄判会把这种管线误拒成"带几何段的多视图"。 */
-      request.has_geometry = out->has_geometry;
-      request.has_tessellation = out->has_tessellation;
-      if (request.view_instance_count != 0) {
-         struct d3d12_gfx_caps gfx_caps;
-
-         if (!gfx_caps_read(dev, &gfx_caps)) {
-            snprintf(reason, reason_size,
-                     "ViewInstanceCount=%u pViewInstanceLocations=%p "
-                     "Flags=0x%x needs the graphics capabilities of device %p "
-                     "(backend %p, gfx_caps entry %s or it failed), the view "
-                     "instancing declaration cannot be judged",
-                     request.view_instance_count,
-                     (const void *)request.locations, request.flags,
-                     (void *)dev, (const void *)dev->backend,
-                     dev->backend != NULL && dev->backend->gfx_caps != NULL
-                        ? "present"
-                        : "missing");
-            return E_FAIL;
-         }
-         request.caps.multiview = gfx_caps.multiview;
-         request.caps.max_multiview_view_count =
-            gfx_caps.max_multiview_view_count;
-         request.caps.multiview_geometry_shader =
-            gfx_caps.multiview_geometry_shader;
-         request.caps.multiview_tessellation_shader =
-            gfx_caps.multiview_tessellation_shader;
-         request.caps.shader_output_viewport_index =
-            gfx_caps.shader_output_viewport_index;
-         request.caps.multi_viewport = gfx_caps.multi_viewport;
-         request.caps.shader_output_layer = gfx_caps.shader_output_layer;
-      }
-      vinst_hr = d3d12_vinst_plan_make(&request, &out->view_instancing);
-      if (vinst_hr != S_OK) {
-         /* 原因写出个数、各位置、标志与第一条错误（字段、视图下标与取值）。 */
-         char locations_text[D3D12_PIPELINE_GFX_REASON_MAX];
-         size_t loc_used = 0;
-         unsigned v;
-
-         locations_text[0] = '\0';
-         for (v = 0; request.locations != NULL &&
-                     v < request.view_instance_count &&
-                     v < D3D12_VINST_MAX_VIEWS;
-              v++) {
-            loc_used += (size_t)snprintf(
-               locations_text + loc_used, sizeof(locations_text) - loc_used,
-               "%s[%u] vp=%u rt=%u", v == 0 ? "" : ", ", v,
-               (unsigned)request.locations[v].ViewportArrayIndex,
-               (unsigned)request.locations[v].RenderTargetArrayIndex);
-         }
-         snprintf(reason, reason_size,
-                  "ViewInstanceCount=%u pViewInstanceLocations=%p Flags=0x%x "
-                  "locations %s: view %u %s=%u, %s, %s (0x%08x)",
-                  request.view_instance_count, (const void *)request.locations,
-                  request.flags,
-                  request.locations == NULL ? "(none)" : locations_text,
-                  out->view_instancing.reject.index,
-                  out->view_instancing.reject.field,
-                  out->view_instancing.reject.value,
-                  out->view_instancing.reject.why,
-                  vinst_hr == E_NOTIMPL ? "E_NOTIMPL" : "E_INVALIDARG",
-                  (unsigned)vinst_hr);
-         return vinst_hr;
-      }
-
-      /* 网格管线的视图实例化只能走 view_mask 的多视图路径：逐视图展开给每份
-       * 编译交一个非 0 的层号，网格段没有固定的层号写（内部编译入口按
-       * state->layer != 0 拒绝网格段），因此计划选到 per_view 时返回 E_INVALIDARG。
-       *
-       * 多视图路径要求内部设备启用了 multiviewMeshShader。前端取不到这一位，
-       * 按 PanVK 启用它的同一组条件判：meshShader（有网格段即需要）、multiview、
-       * shaderOutputViewportIndex 与 multiViewport 都启用（panvk_d3d12_device.c
-       * 的 multiviewMeshShader 收口）。gfx_caps 没有 meshShader 与前一项的入口，
-       * 网格管线能编译本身就说明 meshShader 已启用 [推断]。 */
-      if (out->has_mesh && out->view_instancing.state.view_count != 0) {
-         struct d3d12_gfx_caps caps;
-
-         if (out->view_instancing.state.per_view) {
-            d3d12_pipeline_shader_handles(args, true, handles, sizeof(handles));
-            snprintf(reason, reason_size,
-                     "%s: ViewInstanceCount=%u (layer mask 0x%x, per view %u) "
-                     "is drawn per view (%s), a mesh pipeline is compiled once "
-                     "per view through the multiview path and cannot write a "
-                     "fixed layer, E_INVALIDARG (0x80070057)",
-                     handles, out->view_instancing.state.view_count,
-                     out->view_instancing.state.layer_mask,
-                     (unsigned)out->view_instancing.state.per_view,
-                     out->view_instancing.per_view_why != NULL
-                        ? out->view_instancing.per_view_why
-                        : "the plan chose per-view expansion");
-            return E_INVALIDARG;
-         }
-         memset(&caps, 0, sizeof(caps));
-         if (!gfx_caps_read(dev, &caps) || !caps.multiview ||
-             !caps.shader_output_viewport_index || !caps.multi_viewport) {
-            d3d12_pipeline_shader_handles(args, true, handles, sizeof(handles));
-            snprintf(reason, reason_size,
-                     "%s: ViewInstanceCount=%u needs multiviewMeshShader, the "
-                     "internal device enables it only with meshShader, multiview "
-                     "(%d), shaderOutputViewportIndex (%d) and multiViewport "
-                     "(%d) all enabled, E_INVALIDARG (0x80070057)",
-                     handles, out->view_instancing.state.view_count,
-                     (int)caps.multiview, (int)caps.shader_output_viewport_index,
-                     (int)caps.multi_viewport);
-            return E_INVALIDARG;
-         }
-      }
-   }
-
-   /* 各段着色器的根签名必须与管线状态的同一个：D3D12 要求着色器与管线状态用同一
-    * 个根签名建出，换成另一个会让推常量与描述符布局对不上。计算路径与
-    * vkd3d-proton 只用管线状态的根签名；运行时建着色器时交的是哪一个根签名（例如
-    * 根签名嵌在着色器里、管线状态另给一个内容相同的对象时）没有参考，只能上板
-    * 定论：比较照旧，不同时另写一行各段句柄，供开发板判定。 */
-   *key = "root signature mismatch";
-   {
-      bool differs;
-
-      if (out->has_mesh) {
-         differs = out->mesh.root_signature.pDrvPrivate !=
-            args->hRootSignature.pDrvPrivate ||
-            (out->has_amplification &&
-             out->amplification.root_signature.pDrvPrivate != args->hRootSignature.pDrvPrivate) ||
-            (out->has_pixel &&
-             pixel->root_signature.pDrvPrivate !=
-                args->hRootSignature.pDrvPrivate);
-      } else {
-         differs = out->vertex.root_signature.pDrvPrivate !=
-            args->hRootSignature.pDrvPrivate ||
-            (out->has_tessellation &&
-             (out->hull.root_signature.pDrvPrivate !=
-                 args->hRootSignature.pDrvPrivate ||
-              out->domain.root_signature.pDrvPrivate !=
-                 args->hRootSignature.pDrvPrivate)) ||
-            (args->hGeometryShader.pDrvPrivate != NULL &&
-             out->geometry.root_signature.pDrvPrivate !=
-                args->hRootSignature.pDrvPrivate) ||
-            (out->has_pixel &&
-             pixel->root_signature.pDrvPrivate !=
-                args->hRootSignature.pDrvPrivate);
-      }
-      if (differs) {
-         if (out->has_mesh) {
-            d3d12_log_once(
-               "pfnCreatePipelineState", "root signature differs",
-               "pfnCreatePipelineState: root signature differs: pipeline state "
-               "hRootSignature=%p, mesh shader hRootSignature=%p, amplification "
-               "shader hRootSignature=%p, pixel shader hRootSignature=%p",
-               args->hRootSignature.pDrvPrivate,
-               out->mesh.root_signature.pDrvPrivate,
-               out->has_amplification
-                  ? out->amplification.root_signature.pDrvPrivate
-                  : NULL,
-               out->has_pixel ? pixel->root_signature.pDrvPrivate : NULL);
-            snprintf(reason, reason_size,
-                     "hRootSignature=%p differs from the root signature the "
-                     "shaders were created with (hMeshShader=%p, "
-                     "hAmplificationShader=%p, hPixelShader=%p), a pipeline "
-                     "state and its shaders share one root signature",
-                     args->hRootSignature.pDrvPrivate,
-                     out->mesh.root_signature.pDrvPrivate,
-                     out->has_amplification
-                        ? out->amplification.root_signature.pDrvPrivate
-                        : NULL,
-                     out->has_pixel ? pixel->root_signature.pDrvPrivate : NULL);
-         } else {
-            d3d12_log_once(
-               "pfnCreatePipelineState", "root signature differs",
-               "pfnCreatePipelineState: root signature differs: pipeline state "
-               "hRootSignature=%p, vertex shader hRootSignature=%p, hull shader "
-               "hRootSignature=%p, domain shader hRootSignature=%p, geometry "
-               "shader hRootSignature=%p, pixel shader hRootSignature=%p",
-               args->hRootSignature.pDrvPrivate,
-               out->vertex.root_signature.pDrvPrivate,
-               out->has_tessellation ? out->hull.root_signature.pDrvPrivate
-                                     : NULL,
-               out->has_tessellation ? out->domain.root_signature.pDrvPrivate
-                                     : NULL,
-               args->hGeometryShader.pDrvPrivate != NULL
-                  ? out->geometry.root_signature.pDrvPrivate
-                  : NULL,
-               out->has_pixel ? pixel->root_signature.pDrvPrivate : NULL);
-            snprintf(reason, reason_size,
-                     "hRootSignature=%p differs from the root signature the "
-                     "shaders were created with (hVertexShader=%p, "
-                     "hHullShader=%p, hDomainShader=%p, hGeometryShader=%p, "
-                     "hPixelShader=%p), a pipeline state and its shaders share "
-                     "one root signature",
-                     args->hRootSignature.pDrvPrivate,
-                     out->vertex.root_signature.pDrvPrivate,
-                     out->has_tessellation
-                        ? out->hull.root_signature.pDrvPrivate
-                        : NULL,
-                     out->has_tessellation
-                        ? out->domain.root_signature.pDrvPrivate
-                        : NULL,
-                     args->hGeometryShader.pDrvPrivate != NULL
-                        ? out->geometry.root_signature.pDrvPrivate
-                        : NULL,
-                     out->has_pixel ? pixel->root_signature.pDrvPrivate : NULL);
-         }
-         return E_INVALIDARG;
-      }
-   }
-   return S_OK;
-}
-
-/* 三种状态对象与元素布局、子状态对象的库引用、渲染目标与深度格式、采样描述与
- * 强制采样数计划，以及摘要用的收尾字段。 */
-static HRESULT
-gfx_check_states_and_formats(
-   struct d3d12_device *dev,
-   const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
-   struct d3d12_pipeline_gfx_checked *out, char *reason, size_t reason_size,
-   const char **key)
-{
-   unsigned i;
-
-   d3d12_root_signature_get_layout(args->hRootSignature.pDrvPrivate,
-                                   &out->root_signature);
-   /* 三种状态对象：图形管线状态要求三个都在，且都是建成的对象。 */
-   *key = "blend state object";
-   if (!d3d12_blend_state_get_desc(args->hBlendState.pDrvPrivate, &out->blend)) {
-      snprintf(reason, reason_size,
-               "hBlendState=%p is not a created blend state object, a graphics "
-               "pipeline state needs one",
-               args->hBlendState.pDrvPrivate);
-      return E_INVALIDARG;
-   }
-   *key = "rasterizer state object";
-   if (!d3d12_rasterizer_state_get_desc(args->hRasterizerState.pDrvPrivate,
-                                        &out->rasterizer)) {
-      snprintf(reason, reason_size,
-               "hRasterizerState=%p is not a created rasterizer state object, a "
-               "graphics pipeline state needs one",
-               args->hRasterizerState.pDrvPrivate);
-      return E_INVALIDARG;
-   }
-   *key = "depth stencil state object";
-   if (!d3d12_depth_stencil_state_get_desc(args->hDepthStencilState.pDrvPrivate,
-                                           &out->depth_stencil)) {
-      snprintf(reason, reason_size,
-               "hDepthStencilState=%p is not a created depth stencil state "
-               "object, a graphics pipeline state needs one",
-               args->hDepthStencilState.pDrvPrivate);
-      return E_INVALIDARG;
-   }
-
-   /* 输入布局可以没有（开发板实测的内部图形管线 hElementLayout=NULL），有句柄
-    * 时须是建成的对象。网格管线不读输入布局（MeshShader.md 的管线状态一节），
-    * 有句柄也不查、不复制。 */
-   *key = "element layout object";
-   if (!out->has_mesh && args->hElementLayout.pDrvPrivate != NULL &&
-       !d3d12_element_layout_get_info(args->hElementLayout.pDrvPrivate,
-                                      &out->elements)) {
-      snprintf(reason, reason_size,
-               "hElementLayout=%p is not a created element layout object",
-               args->hElementLayout.pDrvPrivate);
-      return E_INVALIDARG;
-   }
-
-   /* 四种对象建立时不判库引用，原样存在对象里。本驱动的管线库只存管线状态
-    * （每条是一条管线状态的着色器），不存这些子状态对象：引用取不到时写一行原因
-    * （对象、库句柄与下标），图形管线状态照普通建管线继续。这一步不拒绝，也不
-    * 伪造成命中。 */
-   *key = "state object library";
-   {
-      const struct {
-         const char *name;
-         const char *log_key;
-         const void *object;
-         const D3D12DDI_LIBRARY_REFERENCE_0010 *library;
-      } refs[] = {
-         { "hBlendState", "blend state library", args->hBlendState.pDrvPrivate,
-           &out->blend.LibraryReference },
-         { "hRasterizerState", "rasterizer state library",
-           args->hRasterizerState.pDrvPrivate, &out->rasterizer.LibraryReference },
-         { "hDepthStencilState", "depth stencil state library",
-           args->hDepthStencilState.pDrvPrivate,
-           &out->depth_stencil.LibraryReference },
-         { "hElementLayout", "element layout library",
-           args->hElementLayout.pDrvPrivate, &out->elements.library },
-      };
-
-      for (i = 0; i < sizeof(refs) / sizeof(refs[0]); i++) {
-         if (refs[i].library->hLibrary.pDrvPrivate == NULL)
-            continue;
-         d3d12_log_once("pfnCreatePipelineState", refs[i].log_key,
-                        "pfnCreatePipelineState: %s=%p has "
-                        "LibraryReference.hLibrary=%p PipelineIndex=%u, but the "
-                        "pipeline library stores pipeline states only and has no "
-                        "entry for this state object; the graphics pipeline state "
-                        "is built from the state object's own copy",
-                        refs[i].name, refs[i].object,
-                        refs[i].library->hLibrary.pDrvPrivate,
-                        (unsigned)refs[i].library->PipelineIndex);
-      }
-   }
-
-   /* 渲染目标与深度格式：只查用到的几项，未用到的槽不读。 */
-   /* 渲染目标格式：个数照 NumRenderTargets（渲染通道里绑的附件个数要与管线的
-    * 一致），用不上的槽记成 UNKNOWN（空附件）。没有像素着色器时全部当空附件
-    * （vkd3d-proton 的做法：没有像素着色器时不访问渲染目标，应用可能留着与管线
-    * 不符的格式）。render_target_formats 存的是去向定下之后的格式，编译与绘制按
-    * 它换算；declared_render_target_formats 原样存应用声明的格式，绘制时的格式
-    * 比对用它。空附件的第一条说明存进 null_note，由建立入口写一行。 */
-   *key = "render target format";
-   out->render_target_count = args->NumRenderTargets;
-   for (i = 0; i < out->render_target_count; i++) {
-      char why[192];
-      enum gfx_rt_class rt_class;
-
-      why[0] = '\0';
-      out->declared_render_target_formats[i] = args->RTVFormats[i];
-      out->render_target_formats[i] = args->RTVFormats[i];
-      if (!out->has_pixel) {
-         out->render_target_formats[i] = DXGI_FORMAT_UNKNOWN;
-         out->null_attachment_mask |= 1u << i;
-         continue;
-      }
-      rt_class = gfx_color_format(dev, i, args->RTVFormats[i], why, sizeof(why));
-      if (rt_class == GFX_RT_INVALID) {
-         snprintf(reason, reason_size, "%s", why);
-         return E_INVALIDARG;
-      }
-      if (rt_class == GFX_RT_NULL) {
-         out->render_target_formats[i] = DXGI_FORMAT_UNKNOWN;
-         out->null_attachment_mask |= 1u << i;
-         if (why[0] != '\0' && out->null_note[0] == '\0')
-            snprintf(out->null_note, sizeof(out->null_note), "%s", why);
-      }
-   }
-   /* 深度格式只在用得上时才判是否合法，按 vkd3d-proton：深度测试、模板测试、
-    * 深度范围测试都关、也没有深度偏移（DepthBias、SlopeScaledDepthBias 与动态
-    * 深度偏移标志）时，它不看 DSVFormat [参考: ext-src/vkd3d-proton/libs/vkd3d/
-    * state.c:5655-5694]。这时表外的取值按没有深度模板附件处理并写一行说明，不回
-    * E_INVALIDARG（拒绝会使运行时移除设备）。 */
-   *key = "depth format";
-   out->dsv_format = args->DSVFormat;
-   {
-      const bool dsv_used =
-         out->depth_stencil.DepthEnable || out->depth_stencil.StencilEnable ||
-         out->depth_stencil.DepthBoundsTestEnable ||
-         out->rasterizer.DepthBias != 0.0f ||
-         out->rasterizer.SlopeScaledDepthBias != 0.0f ||
-         ((unsigned)args->Flags &
-          (unsigned)D3D12DDI_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS) != 0;
-      char why[192];
-
-      why[0] = '\0';
-      switch (gfx_depth_format(dev, args->DSVFormat, &out->dsv, why,
-                               sizeof(why))) {
-      case GFX_RT_INVALID:
-         if (dsv_used) {
-            snprintf(reason, reason_size, "%s", why);
-            return E_INVALIDARG;
-         }
-         d3d12_format_dsv(DXGI_FORMAT_UNKNOWN, &out->dsv);
-         out->dsv_format = DXGI_FORMAT_UNKNOWN;
-         if (out->null_note[0] == '\0')
-            snprintf(out->null_note, sizeof(out->null_note),
-                     "%s; the depth, stencil and depth bounds tests and depth "
-                     "bias are off, it is treated as no depth stencil "
-                     "attachment",
-                     why);
-         break;
-      case GFX_RT_NULL:
-         out->dsv_format = DXGI_FORMAT_UNKNOWN;
-         if (why[0] != '\0' && out->null_note[0] == '\0')
-            snprintf(out->null_note, sizeof(out->null_note), "%s", why);
-         break;
-      case GFX_RT_LIVE:
-         break;
-      }
-   }
-
-   /* 采样描述：Count 取 0 时按 1（未指定）。采样数按格式能力或无附件的设备上限收
-    * （gfx_sample_count_supported），不满足时返回 E_NOTIMPL：取值合法，是本驱动缺
-    * 这一档。Quality 按 vkd3d-proton 不校验（多于 1 采样时它只写一行忽略），标准
-    * 样式 0xFFFFFFFF 与中心样式 0xFFFFFFFE 同样照收；原值记进摘要。 */
-   *key = "sample description";
-   out->sample_count = args->SampleDesc.Count == 0 ? 1u
-                                                   : (unsigned)args->SampleDesc.Count;
-   out->sample_quality = (unsigned)args->SampleDesc.Quality;
-   {
-      unsigned live_render_targets = 0;
-      char why[192];
-
-      for (i = 0; i < out->render_target_count; i++) {
-         if (out->render_target_formats[i] != DXGI_FORMAT_UNKNOWN)
-            live_render_targets++;
-      }
-      if (!gfx_sample_count_supported(dev, out, live_render_targets,
-                                      out->sample_count, why, sizeof(why))) {
-         snprintf(reason, reason_size, "%s (Quality=%u)", why,
-                  out->sample_quality);
-         return E_NOTIMPL;
-      }
-
-      /* 强制采样数与无附件采样数的计划（d3d12_fsc_rules.h）。片元段自己写不写
-       * SV_Coverage 只有编译之后才知道（编译摘要的 fragment_writes_coverage 把
-       * "自己写"与"加宽"都记成真），这里按不写传入：计划的 widen 是加宽请求，
-       * 与进着色器缓存键的一位相同；实际加宽由后端的编译入口按片元的 NIR 判
-       * （着色器自己写覆盖时不加宽）。 */
-      d3d12_fsc_decide((unsigned)out->rasterizer.ForcedSampleCount,
-                       out->sample_count, live_render_targets,
-                       out->dsv_format != DXGI_FORMAT_UNKNOWN,
-                       out->depth_stencil.DepthEnable ||
-                          out->depth_stencil.StencilEnable,
-                       false, &out->fsc);
-   }
-
-   out->sample_mask = (unsigned)args->SampleMask;
-   out->topology_type = (unsigned)args->PrimitiveTopologyType;
-   out->ib_strip_cut_value = (unsigned)args->IBStripCutValue;
-   out->flags = args->Flags;
-   out->node_mask = (unsigned)args->NodeMask;
-   /* 点拓扑进两份变体键：D3D 没有点大小，顶点的这一变体与其余不同。网格管线不读
-    * PrimitiveTopologyType（拓扑由网格段的输出决定），这一位置假。 */
-   out->point_topology =
-      !out->has_mesh &&
-      args->PrimitiveTopologyType == D3D12DDI_PRIMITIVE_TOPOLOGY_TYPE_POINT;
-   return S_OK;
-}
-
-HRESULT
-d3d12_pipeline_gfx_check(struct d3d12_device *dev,
-                         const D3D12DDIARG_CREATE_PIPELINE_STATE_0099 *args,
-                         struct d3d12_pipeline_gfx_checked *out, char *reason,
-                         size_t reason_size, const char **key)
-{
-   struct d3d12_pipeline_gfx_checked local;
-   HRESULT hr;
-
-   if (out == NULL)
-      out = &local;
-   memset(out, 0, sizeof(*out));
-   reason[0] = '\0';
-   *key = "arguments";
-
-   hr = gfx_check_args(args, out, reason, reason_size, key);
-   if (hr != S_OK)
-      return hr;
-   hr = gfx_check_shader_objects(args, out, reason, reason_size, key);
-   if (hr != S_OK)
-      return hr;
-   hr = gfx_check_view_instancing(dev, args, out, reason, reason_size, key);
-   if (hr != S_OK)
-      return hr;
-   hr = gfx_check_states_and_formats(dev, args, out, reason, reason_size, key);
-   if (hr != S_OK)
-      return hr;
-
-   *key = NULL;
-   return S_OK;
-}
-
-
 
 /* 一段着色器译成 SPIR-V。翻译之前先按 DDI 签名条目与内部设备的图形能力查系统值：
  * 本驱动未报的能力所需的几项返回 E_NOTIMPL（原因写出条目、取值、译出要声明的能力与
@@ -1705,7 +552,7 @@ pipeline_gfx_cached_shader_info(struct d3d12_device *dev, void *vertex_shader,
                                 struct d3d12_device_gfx_shader_info *out)
 {
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->gfx_shader_cache_info == NULL) {
+       dev->backend->shader->gfx_shader_cache_info == NULL) {
       d3d12_log_once("pfnCreatePipelineState",
                      "shader cache: no graphics summary entry",
                      "pfnCreatePipelineState: device %p cannot read the summary "
@@ -1718,12 +565,12 @@ pipeline_gfx_cached_shader_info(struct d3d12_device *dev, void *vertex_shader,
                      fragment_shader,
                      (const void *)dev->backend,
                      dev->backend != NULL &&
-                            dev->backend->gfx_shader_cache_info != NULL
+                            dev->backend->shader->gfx_shader_cache_info != NULL
                         ? "present"
                         : "missing");
       return false;
    }
-   if (dev->backend->gfx_shader_cache_info(
+   if (dev->backend->shader->gfx_shader_cache_info(
           dev, vertex_shader, task_shader, mesh_shader, hull_shader,
           domain_shader, geometry_shader, fragment_shader, out) != S_OK) {
       d3d12_log_once("pfnCreatePipelineState",
@@ -1750,7 +597,7 @@ pipeline_gfx_pair_interface(struct d3d12_device *dev, void *pso,
                             struct d3d12_cache_stage_interface *out)
 {
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->gfx_shader_pair_interface == NULL) {
+       dev->backend->shader->gfx_shader_pair_interface == NULL) {
       d3d12_log_once("pfnCreatePipelineState",
                      "shader cache: no pair interface entry",
                      "pfnCreatePipelineState: graphics pipeline state %p "
@@ -1761,12 +608,12 @@ pipeline_gfx_pair_interface(struct d3d12_device *dev, void *pso,
                      pso, vertex_shader, fragment_shader, when,
                      dev != NULL ? (const void *)dev->backend : NULL,
                      dev != NULL && dev->backend != NULL &&
-                            dev->backend->gfx_shader_pair_interface != NULL
+                            dev->backend->shader->gfx_shader_pair_interface != NULL
                         ? "present"
                         : "missing");
       return false;
    }
-   if (dev->backend->gfx_shader_pair_interface(dev, vertex_shader,
+   if (dev->backend->shader->gfx_shader_pair_interface(dev, vertex_shader,
                                                fragment_shader, out) != S_OK) {
       d3d12_log_once("pfnCreatePipelineState",
                      "shader cache: pair interface failed",
@@ -2157,7 +1004,7 @@ pipeline_gfx_library_shaders(
    char log_key[64];
    const char *field;
    unsigned i, v;
-   int32_t result;
+   HRESULT result;
 
    if (library == NULL)
       return false;
@@ -2354,27 +1201,26 @@ pipeline_gfx_library_shaders(
             payload = variant_stage.data;
             payload_size = variant_stage.size;
          }
-#ifdef D3D12_WITH_PANVK_DEVICE
-         result = target != NULL ?
-                     panvk_d3d12_shader_deserialize(dev->logical_device,
-                                                    payload, payload_size,
-                                                    target) :
-                     1;
-#else
-         result = 1; /* 本档没有 PanVK 一侧，与反序列化失败同样处理 */
-#endif
-         if (result != 0 || target == NULL || *target == NULL) {
+         /* 读回经后端表的 shader_deserialize（d3d12_shader_backend.h）；表项为空（不带
+          * PanVK 的档）时与反序列化失败同样处理。 */
+         if (target != NULL && dev->backend != NULL &&
+             dev->backend->shader->shader_deserialize != NULL)
+            result = dev->backend->shader->shader_deserialize(dev, payload,
+                                                      payload_size, target);
+         else
+            result = E_FAIL;
+         if (FAILED(result) || target == NULL || *target == NULL) {
             snprintf(log_key, sizeof(log_key), "pipeline library: deserialize %s",
                      gfx_stage_text(stage_table[i]));
             d3d12_log_once("pfnCreatePipelineState", log_key,
                            "pfnCreatePipelineState: graphics pipeline state %p: "
                            "pipeline library %p PipelineIndex %u not used: stage "
                            "%s payload %zu bytes of variant %u did not "
-                           "deserialize (VkResult %d), device %p; the stages are "
-                           "translated and compiled",
+                           "deserialize (HRESULT 0x%08lx), device %p; the stages "
+                           "are translated and compiled",
                            memory, library, (unsigned)ref->PipelineIndex,
                            gfx_stage_text(stage_table[i]), payload_size, v,
-                           (int)result, (void *)dev);
+                           (unsigned long)result, (void *)dev);
             gfx_release_shaders(dev, memory, out_variants, v + 1u,
                                 "no graphics shader destroy",
                                 "after the deserialize failure");
@@ -3265,7 +2111,20 @@ gfx_translate_states(struct gfx_create_ctx *ctx)
                vertex_buffer_ok |= 1u << i;
          }
       }
-      reason = d3d12_vertex_input_translate(
+      /* 翻译经后端表的 vertex_input_translate（d3d12_device.h；实现要换 Vulkan
+       * 格式，编在 PanVK 一侧的库里）。真后端与假后端都装这一项，表项为空只是
+       * 防御：写一行原因、按 E_FAIL 拒绝。 */
+      if (ctx->dev->backend == NULL ||
+          ctx->dev->backend->vertex_input_translate == NULL) {
+         d3d12_log_once("pfnCreatePipelineState", "no vertex input translate",
+                        "pfnCreatePipelineState: graphics pipeline state %p "
+                        "rejected: the backend of device %p has no vertex input "
+                        "translate entry (backend %p), return 0x%08x",
+                        (void *)ctx->pso, (void *)ctx->dev,
+                        (const void *)ctx->dev->backend, (unsigned)E_FAIL);
+         return E_FAIL;
+      }
+      reason = ctx->dev->backend->vertex_input_translate(
          ctx->checked.elements.elements, ctx->checked.elements.count,
          ctx->checked.vertex.input_signature, ctx->checked.vertex.input_count,
          &ctx->link.vertex, vertex_buffer_ok, &ctx->gfx_caps.vertex_input,
@@ -3586,13 +2445,17 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
 
       vertex_hit = d3d12_shader_cache_lookup_paired(
          ctx->dev, ctx->hRTPipelineState, &ctx->vertex_cache_key, &hit_vertex, &vertex_record);
-      d3d12_log("shader cache %s: stage vertex key %s",
-                vertex_hit ? "hit" : "miss", ctx->vertex_key_text);
+      /* 逐阶段命中行按阶段与结果各一个键，本进程前 8 次写关键行，之后详细开关
+       * 下写详细行（d3d12_log_first_n）；命中与未命中的次数另见缓存汇总行。 */
+      d3d12_log_first_n("shader cache", vertex_hit ? "vertex hit" : "vertex miss",
+                        "shader cache %s: stage vertex key %s",
+                        vertex_hit ? "hit" : "miss", ctx->vertex_key_text);
       if (ctx->checked.has_pixel) {
          pixel_hit = d3d12_shader_cache_lookup(ctx->dev, ctx->hRTPipelineState,
                                                &ctx->pixel_cache_key, &hit_pixel);
-         d3d12_log("shader cache %s: stage pixel key %s",
-                   pixel_hit ? "hit" : "miss", ctx->pixel_key_text);
+         d3d12_log_first_n("shader cache", pixel_hit ? "pixel hit" : "pixel miss",
+                           "shader cache %s: stage pixel key %s",
+                           pixel_hit ? "hit" : "miss", ctx->pixel_key_text);
       }
 
       if (vertex_hit && pixel_hit) {
@@ -3634,8 +2497,8 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
             ctx->compiled = hit_compiled;
             ctx->cache_hit = true;
          } else if (ctx->dev->backend != NULL &&
-                    ctx->dev->backend->gfx_shader_destroy != NULL) {
-            ctx->dev->backend->gfx_shader_destroy(ctx->dev, hit_vertex, NULL, NULL, NULL,
+                    ctx->dev->backend->shader->gfx_shader_destroy != NULL) {
+            ctx->dev->backend->shader->gfx_shader_destroy(ctx->dev, hit_vertex, NULL, NULL, NULL,
                NULL, NULL, hit_pixel);
          } else {
             d3d12_log_once("pfnCreatePipelineState",
@@ -3676,8 +2539,8 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
                            vertex_hit && !pixel_hit ? "the vertex stage"
                                                     : "the pixel stage");
             if (ctx->dev->backend != NULL &&
-                ctx->dev->backend->gfx_shader_destroy != NULL) {
-               ctx->dev->backend->gfx_shader_destroy(ctx->dev, hit_vertex, NULL, NULL,
+                ctx->dev->backend->shader->gfx_shader_destroy != NULL) {
+               ctx->dev->backend->shader->gfx_shader_destroy(ctx->dev, hit_vertex, NULL, NULL,
                   NULL, NULL, NULL, hit_pixel);
             } else {
                d3d12_log_once("pfnCreatePipelineState",
@@ -3869,7 +2732,7 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
          }
       }
 
-      if (ctx->dev->backend == NULL || ctx->dev->backend->gfx_shader_compile == NULL) {
+      if (ctx->dev->backend == NULL || ctx->dev->backend->shader->gfx_shader_compile == NULL) {
          d3d12_log_once("pfnCreatePipelineState", "no graphics compiler",
                         "pfnCreatePipelineState: device %p has no graphics shader "
                         "compiler (backend is %p), graphics pipeline state %p, "
@@ -3908,7 +2771,7 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
             ctx->vi.layer = params.layer;
             vi_ptr = &ctx->vi;
          }
-         hr = ctx->dev->backend->gfx_shader_compile(ctx->dev,
+         hr = ctx->dev->backend->shader->gfx_shader_compile(ctx->dev,
             ctx->checked.has_mesh ? NULL : ctx->vertex_spirv.spirv,
             ctx->checked.has_mesh ? 0 : ctx->vertex_spirv.spirv_size,
             ctx->checked.has_mesh ? NULL : D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT,
@@ -4064,6 +2927,217 @@ gfx_compile_stages(struct gfx_create_ctx *ctx)
    return S_OK;
 }
 
+/* 建成行：顶点与像素段的程序版本与代码字节数、几何段程序的散列（没有几何段写
+ * none）、顶点与像素两份位置号表的条数、三种状态的摘要、写内存的三项、片元段
+ * 的五项、渲染目标与深度格式、采样与掩码、拓扑类型。几何键的条数在摘要里。
+ * 程序版本的文本按版本令牌写出（DXIL 是 vs_6_0、ps_6_0，DXBC 是 vs_5_0 一类），
+ * DXBC 的段另写 bytecode=DXBC（与着色器对象的建成行同一写法）。
+ *
+ * 拼进调用方给的 line（size 字节）。只在要写建成行时调用（gfx_finish 先经
+ * d3d12_log_first_n_wanted 判过）；视图实例化逐视图展开的那一行不在这里拼，
+ * 由 gfx_finish 在建成行之前照写，不随建成行降级。 */
+static void
+gfx_format_created_line(struct gfx_create_ctx *ctx, char *line, size_t size)
+{
+   char rasterized_text[8];
+   size_t used;
+   unsigned i;
+
+   {
+      char vertex_text[16];
+      char pixel_text[16];
+      char mesh_text[16];
+      char amplification_text[16];
+
+      if (ctx->checked.has_mesh) {
+         /* 网格管线的建成行：先写网格段与放大段（没有放大段写 none），其余各段
+          * 与顶点管线同一写法。 */
+         d3d12_trace_program_text(ctx->pso->info.mesh_program_version, mesh_text,
+                                  sizeof(mesh_text));
+         if (ctx->checked.has_amplification)
+            d3d12_trace_program_text(ctx->pso->info.amplification_program_version,
+                                     amplification_text,
+                                     sizeof(amplification_text));
+         used = (size_t)snprintf(
+            line, size,
+            "pfnCreatePipelineState: pipeline state %p created: graphics mesh "
+            "ms=%s (0x%08x) %u bytes, as=%s, ",
+            (void *)ctx->pso, mesh_text, ctx->pso->info.mesh_program_version,
+            ctx->checked.mesh.code_size,
+            ctx->checked.has_amplification ? amplification_text : "none");
+      } else {
+         d3d12_trace_program_text(ctx->pso->info.vertex_program_version, vertex_text,
+                                  sizeof(vertex_text));
+         used = (size_t)snprintf(
+            line, size,
+            "pfnCreatePipelineState: pipeline state %p created: graphics %s "
+            "(0x%08x)%s %u bytes, ",
+            (void *)ctx->pso, vertex_text, ctx->pso->info.vertex_program_version,
+            ctx->checked.vertex.bytecode == D3D12_DXBC_BYTECODE_DXBC ? " bytecode=DXBC"
+                                                                : "",
+            ctx->checked.vertex.code_size);
+      }
+      if (ctx->checked.has_pixel) {
+         d3d12_trace_program_text(ctx->pso->info.pixel_program_version, pixel_text,
+                                  sizeof(pixel_text));
+         used += (size_t)snprintf(
+            line + used, size - used, "%s (0x%08x)%s %u bytes",
+            pixel_text, ctx->pso->info.pixel_program_version,
+            ctx->checked.pixel.bytecode == D3D12_DXBC_BYTECODE_DXBC ? " bytecode=DXBC"
+                                                               : "",
+            ctx->checked.pixel.code_size);
+      } else {
+         used += (size_t)snprintf(line + used, size - used,
+                                  "no pixel shader");
+      }
+      /* 几何段一段：有几何着色器时写它的程序散列（与各段拒绝行里的 shader hash
+       * 同一份），没有时写 none。外壳与域两段同样各写散列或 none；有细分段时
+       * 另写 tess= 一段（域/划分/输出拓扑/输入控制点/输出控制点，外壳段译出的
+       * 属性）。 */
+      used += (size_t)snprintf(line + used, size - used, ", gs=%s",
+                               ctx->checked.has_geometry ? ctx->geometry_hash : "none");
+      used += (size_t)snprintf(
+         line + used, size - used, ", hs=%s ds=%s",
+         ctx->checked.has_tessellation ? ctx->hull_hash : "none",
+         ctx->checked.has_tessellation ? ctx->domain_hash : "none");
+   }
+   if (ctx->checked.has_tessellation) {
+      used += (size_t)snprintf(
+         line + used, size - used, ", tess=%s/%s/%s/%u/%u",
+         gfx_tess_domain_text(ctx->pso->info.tess_domain),
+         gfx_tess_partitioning_text(ctx->pso->info.tess_partitioning),
+         gfx_tess_output_text(ctx->pso->info.tess_output_topology),
+         ctx->pso->info.hull_input_control_points,
+         ctx->pso->info.tess_output_control_points);
+   }
+   /* carrier 记录声明所在的句柄。gs-null 表示几何句柄只提供声明，
+    * so 另记实际捕获输出的阶段。 */
+   if (!ctx->has_stream_output || ctx->stream_output_discard) {
+      snprintf(rasterized_text, sizeof(rasterized_text), "none");
+   } else {
+      snprintf(rasterized_text, sizeof(rasterized_text), "%u",
+               d3d12_so_rasterization_stream(ctx->so_desc.rasterized_stream));
+   }
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", so=%s items=%u strides=%u,%u,%u,%u rasterized=%s carrier=%s",
+      ctx->has_stream_output ? gfx_so_stage_text(ctx->checked.stream_output_stage) : "none",
+      ctx->has_stream_output ? ctx->so_plan.count : 0u, ctx->so_plan.strides[0],
+      ctx->so_plan.strides[1], ctx->so_plan.strides[2], ctx->so_plan.strides[3],
+      rasterized_text,
+      ctx->has_stream_output ? gfx_so_carrier_text(ctx->checked.stream_output_carrier)
+                        : "none");
+   /* 视图实例化一段：个数、层掩码、两张表、要不要写视口号与变体份数。不做视图
+    * 实例化的管线不写这一段，建成行。 */
+   if (ctx->view_instancing) {
+      used += (size_t)snprintf(
+         line + used, size - used,
+         ", vinst views=%u mask=0x%x id=0x%x vp=0x%08x vp-out=%u variants=%u",
+         ctx->vinst.view_count, ctx->vinst.layer_mask, ctx->vinst.view_index_to_view_id,
+         ctx->vinst.view_id_to_viewport, (unsigned)ctx->vinst.viewport_output,
+         ctx->variant_count);
+   }
+   /* 库命中与耗时：放在这一段的中间而不放在行末，因为建成行有 D3D12_LOG_LINE_MAX
+    * 的字节上限，网格加视图实例化的整行在行末加这一段会被截掉（日志规则不改）。
+    * 文本仍是 ", pipeline library hit in <微秒> us"，查条目到读摘要的总耗时。 */
+   if (ctx->library_hit)
+      used += (size_t)snprintf(line + used, size - used, "%s",
+                               ctx->library_hit_text);
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", position table vs in=%u out=%u ps in=%u out=%u linked=%u "
+      "unwritten=%u, blend logic=%u/%u a2c=%u independent=%u dual=%u "
+      "rt0-blend=%u mask=0x%x",
+      ctx->pso->info.vertex_key_inputs, ctx->pso->info.vertex_key_outputs,
+      ctx->pso->info.pixel_key_inputs, ctx->pso->info.pixel_key_outputs,
+      ctx->pso->info.linked_inputs, ctx->pso->info.unwritten_inputs,
+      (unsigned)ctx->blend.logic_op_enable, (unsigned)ctx->blend.logic_op,
+      (unsigned)ctx->blend.alpha_to_coverage_enable,
+      (unsigned)ctx->blend.independent_blend_enable, (unsigned)ctx->blend.dual_source,
+      (unsigned)ctx->blend.attachments[0].blend_enable,
+      ctx->blend.attachments[0].color_write_mask);
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", raster fill=%u cull=0x%x front=%s bias=%g/%g/%g line=%u "
+      "forced-samples=%u fsc-forced=%u fsc-widen=%u fsc-no-attach=%u",
+      ctx->raster.summary.fill_mode, ctx->raster.summary.cull_mode,
+      ctx->raster.summary.front_counter_clockwise ? "ccw" : "cw",
+      (double)ctx->raster.summary.depth_bias, (double)ctx->raster.summary.depth_bias_clamp,
+      (double)ctx->raster.summary.slope_scaled_depth_bias,
+      ctx->raster.summary.line_rasterization_mode, ctx->raster.summary.forced_sample_count,
+      ctx->checked.fsc.forced, (unsigned)ctx->checked.fsc.widen,
+      ctx->checked.fsc.no_attachment_samples);
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", depth test=%u write=%u compare=%u bounds=%u stencil test=%u "
+      "front=%u/mask 0x%x back=%u/mask 0x%x",
+      (unsigned)ctx->depth_stencil.depth_test_enable,
+      (unsigned)ctx->depth_stencil.depth_write_enable,
+      (unsigned)ctx->depth_stencil.depth_compare_op,
+      (unsigned)ctx->depth_stencil.depth_bounds_test_enable,
+      (unsigned)ctx->depth_stencil.stencil_test_enable,
+      (unsigned)ctx->depth_stencil.front.compare_op, ctx->depth_stencil.front.write_mask,
+      (unsigned)ctx->depth_stencil.back.compare_op, ctx->depth_stencil.back.write_mask);
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", uav vertex=%u sw-variant=%u fragment=%u",
+      (unsigned)ctx->pso->info.vertex_writes_memory,
+      (unsigned)ctx->pso->info.vertex_software_variant,
+      (unsigned)ctx->pso->info.fragment_writes_memory);
+   used += (size_t)snprintf(
+      line + used, size - used,
+      ", fragment depth=%u stencil=%u coverage=%u per-sample=%u early-depth=%u",
+      (unsigned)ctx->pso->info.fragment_writes_depth,
+      (unsigned)ctx->pso->info.fragment_writes_stencil,
+      (unsigned)ctx->pso->info.fragment_writes_coverage,
+      (unsigned)ctx->pso->info.fragment_sample_shading,
+      (unsigned)ctx->pso->info.fragment_early_fragment_tests);
+   used += (size_t)snprintf(line + used, size - used,
+                            ", render targets %u:",
+                            ctx->checked.render_target_count);
+   for (i = 0; i < ctx->checked.render_target_count; i++) {
+      used += (size_t)snprintf(line + used, size - used, "%s%u",
+                               i == 0 ? " " : ",",
+                               (unsigned)ctx->checked.render_target_formats[i]);
+   }
+   if (ctx->checked.render_target_count == 0)
+      used += (size_t)snprintf(line + used, size - used, " none");
+   if (ctx->checked.dsv_format == DXGI_FORMAT_UNKNOWN) {
+      used += (size_t)snprintf(line + used, size - used,
+                               ", depth none");
+   } else {
+      used += (size_t)snprintf(line + used, size - used, ", depth %u",
+                               (unsigned)ctx->checked.dsv_format);
+   }
+   {
+      char zero_binding_text[16];
+
+      /* 顶点输入一段的末尾写出零绑定的槽号；没有缺元素的输入（或没挂上）写
+       * none。 */
+      if (ctx->vertex_input.zero_binding == D3D12_VERTEX_INPUT_NO_ZERO_BINDING)
+         snprintf(zero_binding_text, sizeof(zero_binding_text), "none");
+      else
+         snprintf(zero_binding_text, sizeof(zero_binding_text), "%u",
+                  (unsigned)ctx->vertex_input.zero_binding);
+      snprintf(
+         line + used, size - used,
+         ", samples %u/%u mask 0x%08x, topology %s, strip cut %u, vertex input "
+         "%u bindings %u attributes %u divisors zero-filled=%u "
+         "zero-binding=%s, shared %u/%u bytes, push %u dwords, translate %llu "
+         "us, compile %llu us%s",
+         ctx->checked.sample_count, ctx->checked.sample_quality, ctx->checked.sample_mask,
+         gfx_topology_text(ctx->checked.topology_type), ctx->checked.ib_strip_cut_value,
+         ctx->vertex_input.binding_count, ctx->vertex_input.attribute_count,
+         ctx->vertex_input.divisor_count, ctx->vertex_input.zero_filled_inputs,
+         zero_binding_text, ctx->compiled.vertex_shared_size,
+         ctx->compiled.fragment_shared_size,
+         ctx->checked.root_signature.push_constant_dwords,
+         (unsigned long long)d3d12_pipeline_us(ctx->t0, ctx->t1_translate),
+         (unsigned long long)d3d12_pipeline_us(ctx->t1, ctx->t2),
+         ctx->cache_hit && !ctx->library_hit ? ", shader cache hit" : "");
+   }
+}
+
 /* 阶段 7：存运行时着色器缓存（原 L3974-3993）、各段键副本与链接记录的分配
  * （原 L3995-4090）、清零并填建成对象与摘要（原 L4092-4263），最后写建成行、混合
  * 附件详细行并返回 S_OK（原 L4265-4475）。分配失败时先释放已分配键块与已编出
@@ -4072,8 +3146,7 @@ static HRESULT
 gfx_finish(struct gfx_create_ctx *ctx)
 {
    char line[2048];
-   char rasterized_text[8];
-   size_t used;
+   int key_line;
    unsigned i;
 
    /* 着色器缓存：未命中时，两段的所有校验都过了才各存一次。存失败只写一行
@@ -4367,215 +3440,28 @@ gfx_finish(struct gfx_create_ctx *ctx)
    ctx->pso->info.view_instancing_variants = ctx->variant_count;
    d3d12_device_live_add(ctx->dev, D3D12_DEVICE_LIVE_PIPELINE_STATE, 1);
 
-   /* 建成行：顶点与像素段的程序版本与代码字节数、几何段程序的散列（没有几何段写
-    * none）、顶点与像素两份位置号表的条数、三种状态的摘要、写内存的三项、片元段
-    * 的五项、渲染目标与深度格式、采样与掩码、拓扑类型。几何键的条数在摘要里。
-    * 程序版本的文本按版本令牌写出（DXIL 是 vs_6_0、ps_6_0，DXBC 是 vs_5_0 一类），
-    * DXBC 的段另写 bytecode=DXBC（与着色器对象的建成行同一写法）。 */
-   {
-      char vertex_text[16];
-      char pixel_text[16];
-      char mesh_text[16];
-      char amplification_text[16];
-
-      if (ctx->checked.has_mesh) {
-         /* 网格管线的建成行：先写网格段与放大段（没有放大段写 none），其余各段
-          * 与顶点管线同一写法。 */
-         d3d12_trace_program_text(ctx->pso->info.mesh_program_version, mesh_text,
-                                  sizeof(mesh_text));
-         if (ctx->checked.has_amplification)
-            d3d12_trace_program_text(ctx->pso->info.amplification_program_version,
-                                     amplification_text,
-                                     sizeof(amplification_text));
-         used = (size_t)snprintf(
-            line, sizeof(line),
-            "pfnCreatePipelineState: pipeline state %p created: graphics mesh "
-            "ms=%s (0x%08x) %u bytes, as=%s, ",
-            (void *)ctx->pso, mesh_text, ctx->pso->info.mesh_program_version,
-            ctx->checked.mesh.code_size,
-            ctx->checked.has_amplification ? amplification_text : "none");
-      } else {
-         d3d12_trace_program_text(ctx->pso->info.vertex_program_version, vertex_text,
-                                  sizeof(vertex_text));
-         used = (size_t)snprintf(
-            line, sizeof(line),
-            "pfnCreatePipelineState: pipeline state %p created: graphics %s "
-            "(0x%08x)%s %u bytes, ",
-            (void *)ctx->pso, vertex_text, ctx->pso->info.vertex_program_version,
-            ctx->checked.vertex.bytecode == D3D12_DXBC_BYTECODE_DXBC ? " bytecode=DXBC"
-                                                                : "",
-            ctx->checked.vertex.code_size);
-      }
-      if (ctx->checked.has_pixel) {
-         d3d12_trace_program_text(ctx->pso->info.pixel_program_version, pixel_text,
-                                  sizeof(pixel_text));
-         used += (size_t)snprintf(
-            line + used, sizeof(line) - used, "%s (0x%08x)%s %u bytes",
-            pixel_text, ctx->pso->info.pixel_program_version,
-            ctx->checked.pixel.bytecode == D3D12_DXBC_BYTECODE_DXBC ? " bytecode=DXBC"
-                                                               : "",
-            ctx->checked.pixel.code_size);
-      } else {
-         used += (size_t)snprintf(line + used, sizeof(line) - used,
-                                  "no pixel shader");
-      }
-      /* 几何段一段：有几何着色器时写它的程序散列（与各段拒绝行里的 shader hash
-       * 同一份），没有时写 none。外壳与域两段同样各写散列或 none；有细分段时
-       * 另写 tess= 一段（域/划分/输出拓扑/输入控制点/输出控制点，外壳段译出的
-       * 属性）。 */
-      used += (size_t)snprintf(line + used, sizeof(line) - used, ", gs=%s",
-                               ctx->checked.has_geometry ? ctx->geometry_hash : "none");
-      used += (size_t)snprintf(
-         line + used, sizeof(line) - used, ", hs=%s ds=%s",
-         ctx->checked.has_tessellation ? ctx->hull_hash : "none",
-         ctx->checked.has_tessellation ? ctx->domain_hash : "none");
-   }
-   if (ctx->checked.has_tessellation) {
-      used += (size_t)snprintf(
-         line + used, sizeof(line) - used, ", tess=%s/%s/%s/%u/%u",
-         gfx_tess_domain_text(ctx->pso->info.tess_domain),
-         gfx_tess_partitioning_text(ctx->pso->info.tess_partitioning),
-         gfx_tess_output_text(ctx->pso->info.tess_output_topology),
-         ctx->pso->info.hull_input_control_points,
-         ctx->pso->info.tess_output_control_points);
-   }
-   /* carrier 记录声明所在的句柄。gs-null 表示几何句柄只提供声明，
-    * so 另记实际捕获输出的阶段。 */
-   if (!ctx->has_stream_output || ctx->stream_output_discard) {
-      snprintf(rasterized_text, sizeof(rasterized_text), "none");
-   } else {
-      snprintf(rasterized_text, sizeof(rasterized_text), "%u",
-               d3d12_so_rasterization_stream(ctx->so_desc.rasterized_stream));
-   }
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", so=%s items=%u strides=%u,%u,%u,%u rasterized=%s carrier=%s",
-      ctx->has_stream_output ? gfx_so_stage_text(ctx->checked.stream_output_stage) : "none",
-      ctx->has_stream_output ? ctx->so_plan.count : 0u, ctx->so_plan.strides[0],
-      ctx->so_plan.strides[1], ctx->so_plan.strides[2], ctx->so_plan.strides[3],
-      rasterized_text,
-      ctx->has_stream_output ? gfx_so_carrier_text(ctx->checked.stream_output_carrier)
-                        : "none");
-   /* 视图实例化一段：个数、层掩码、两张表、要不要写视口号与变体份数。不做视图
-    * 实例化的管线不写这一段，建成行。 */
-   if (ctx->view_instancing) {
-      used += (size_t)snprintf(
-         line + used, sizeof(line) - used,
-         ", vinst views=%u mask=0x%x id=0x%x vp=0x%08x vp-out=%u variants=%u",
-         ctx->vinst.view_count, ctx->vinst.layer_mask, ctx->vinst.view_index_to_view_id,
-         ctx->vinst.view_id_to_viewport, (unsigned)ctx->vinst.viewport_output,
-         ctx->variant_count);
-      /* 逐视图展开另写一行：各视图的层号、层号 0 的另编份数与走这条路径的原因
-       * （建成行的长度不变，多视图路径的建成行）。 */
-      if (ctx->vinst.per_view)
-         d3d12_log("pfnCreatePipelineState: graphics pipeline state %p: view "
-                   "instancing drawn per view (%u draws per draw), layers "
-                   "%u/%u/%u/%u, %u layer-0 fallback variant(s): %s",
-                   (void *)ctx->pso, ctx->vinst.view_count, ctx->vinst.view_layers[0],
-                   ctx->vinst.view_layers[1], ctx->vinst.view_layers[2],
-                   ctx->vinst.view_layers[3], d3d12_vinst_zero_layer_views(&ctx->vinst),
-                   ctx->checked.view_instancing.per_view_why);
-   }
-   /* 库命中与耗时：放在这一段的中间而不放在行末，因为建成行有 D3D12_LOG_LINE_MAX
-    * 的字节上限，网格加视图实例化的整行在行末加这一段会被截掉（日志规则不改）。
-    * 文本仍是 ", pipeline library hit in <微秒> us"，查条目到读摘要的总耗时。 */
-   if (ctx->library_hit)
-      used += (size_t)snprintf(line + used, sizeof(line) - used, "%s",
-                               ctx->library_hit_text);
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", position table vs in=%u out=%u ps in=%u out=%u linked=%u "
-      "unwritten=%u, blend logic=%u/%u a2c=%u independent=%u dual=%u "
-      "rt0-blend=%u mask=0x%x",
-      ctx->pso->info.vertex_key_inputs, ctx->pso->info.vertex_key_outputs,
-      ctx->pso->info.pixel_key_inputs, ctx->pso->info.pixel_key_outputs,
-      ctx->pso->info.linked_inputs, ctx->pso->info.unwritten_inputs,
-      (unsigned)ctx->blend.logic_op_enable, (unsigned)ctx->blend.logic_op,
-      (unsigned)ctx->blend.alpha_to_coverage_enable,
-      (unsigned)ctx->blend.independent_blend_enable, (unsigned)ctx->blend.dual_source,
-      (unsigned)ctx->blend.attachments[0].blend_enable,
-      ctx->blend.attachments[0].color_write_mask);
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", raster fill=%u cull=0x%x front=%s bias=%g/%g/%g line=%u "
-      "forced-samples=%u fsc-forced=%u fsc-widen=%u fsc-no-attach=%u",
-      ctx->raster.summary.fill_mode, ctx->raster.summary.cull_mode,
-      ctx->raster.summary.front_counter_clockwise ? "ccw" : "cw",
-      (double)ctx->raster.summary.depth_bias, (double)ctx->raster.summary.depth_bias_clamp,
-      (double)ctx->raster.summary.slope_scaled_depth_bias,
-      ctx->raster.summary.line_rasterization_mode, ctx->raster.summary.forced_sample_count,
-      ctx->checked.fsc.forced, (unsigned)ctx->checked.fsc.widen,
-      ctx->checked.fsc.no_attachment_samples);
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", depth test=%u write=%u compare=%u bounds=%u stencil test=%u "
-      "front=%u/mask 0x%x back=%u/mask 0x%x",
-      (unsigned)ctx->depth_stencil.depth_test_enable,
-      (unsigned)ctx->depth_stencil.depth_write_enable,
-      (unsigned)ctx->depth_stencil.depth_compare_op,
-      (unsigned)ctx->depth_stencil.depth_bounds_test_enable,
-      (unsigned)ctx->depth_stencil.stencil_test_enable,
-      (unsigned)ctx->depth_stencil.front.compare_op, ctx->depth_stencil.front.write_mask,
-      (unsigned)ctx->depth_stencil.back.compare_op, ctx->depth_stencil.back.write_mask);
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", uav vertex=%u sw-variant=%u fragment=%u",
-      (unsigned)ctx->pso->info.vertex_writes_memory,
-      (unsigned)ctx->pso->info.vertex_software_variant,
-      (unsigned)ctx->pso->info.fragment_writes_memory);
-   used += (size_t)snprintf(
-      line + used, sizeof(line) - used,
-      ", fragment depth=%u stencil=%u coverage=%u per-sample=%u early-depth=%u",
-      (unsigned)ctx->pso->info.fragment_writes_depth,
-      (unsigned)ctx->pso->info.fragment_writes_stencil,
-      (unsigned)ctx->pso->info.fragment_writes_coverage,
-      (unsigned)ctx->pso->info.fragment_sample_shading,
-      (unsigned)ctx->pso->info.fragment_early_fragment_tests);
-   used += (size_t)snprintf(line + used, sizeof(line) - used,
-                            ", render targets %u:",
-                            ctx->checked.render_target_count);
-   for (i = 0; i < ctx->checked.render_target_count; i++) {
-      used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%u",
-                               i == 0 ? " " : ",",
-                               (unsigned)ctx->checked.render_target_formats[i]);
-   }
-   if (ctx->checked.render_target_count == 0)
-      used += (size_t)snprintf(line + used, sizeof(line) - used, " none");
-   if (ctx->checked.dsv_format == DXGI_FORMAT_UNKNOWN) {
-      used += (size_t)snprintf(line + used, sizeof(line) - used,
-                               ", depth none");
-   } else {
-      used += (size_t)snprintf(line + used, sizeof(line) - used, ", depth %u",
-                               (unsigned)ctx->checked.dsv_format);
-   }
-   {
-      char zero_binding_text[16];
-
-      /* 顶点输入一段的末尾写出零绑定的槽号；没有缺元素的输入（或没挂上）写
-       * none。 */
-      if (ctx->vertex_input.zero_binding == D3D12_VERTEX_INPUT_NO_ZERO_BINDING)
-         snprintf(zero_binding_text, sizeof(zero_binding_text), "none");
+   /* 视图实例化逐视图展开另写一行：各视图的层号、层号 0 的另编份数与走这条
+    * 路径的原因（建成行的长度不变，多视图路径的建成行）。写在建成行之前，与
+    * 以前拼建成行时写出的次序相同；它不随建成行降级，每个对象都写。 */
+   if (ctx->view_instancing && ctx->vinst.per_view)
+      d3d12_log("pfnCreatePipelineState: graphics pipeline state %p: view "
+                "instancing drawn per view (%u draws per draw), layers "
+                "%u/%u/%u/%u, %u layer-0 fallback variant(s): %s",
+                (void *)ctx->pso, ctx->vinst.view_count, ctx->vinst.view_layers[0],
+                ctx->vinst.view_layers[1], ctx->vinst.view_layers[2],
+                ctx->vinst.view_layers[3], d3d12_vinst_zero_layer_views(&ctx->vinst),
+                ctx->checked.view_instancing.per_view_why);
+   /* 建成行：游戏一局要建几百个图形管线状态（文明 6 一局 288 个，占满 1 MiB
+    * 日志的四分之一），本进程前 8 个写关键行，之后详细开关下写详细行、关闭时
+    * 只计数（d3d12_log_first_n_wanted，计数行与汇总给次数）；不要时不拼整行。 */
+   if (d3d12_log_first_n_wanted("pfnCreatePipelineState", "graphics pso",
+                                &key_line)) {
+      gfx_format_created_line(ctx, line, sizeof(line));
+      if (key_line)
+         d3d12_log("%s", line);
       else
-         snprintf(zero_binding_text, sizeof(zero_binding_text), "%u",
-                  (unsigned)ctx->vertex_input.zero_binding);
-      snprintf(
-         line + used, sizeof(line) - used,
-         ", samples %u/%u mask 0x%08x, topology %s, strip cut %u, vertex input "
-         "%u bindings %u attributes %u divisors zero-filled=%u "
-         "zero-binding=%s, shared %u/%u bytes, push %u dwords, translate %llu "
-         "us, compile %llu us%s",
-         ctx->checked.sample_count, ctx->checked.sample_quality, ctx->checked.sample_mask,
-         gfx_topology_text(ctx->checked.topology_type), ctx->checked.ib_strip_cut_value,
-         ctx->vertex_input.binding_count, ctx->vertex_input.attribute_count,
-         ctx->vertex_input.divisor_count, ctx->vertex_input.zero_filled_inputs,
-         zero_binding_text, ctx->compiled.vertex_shared_size,
-         ctx->compiled.fragment_shared_size,
-         ctx->checked.root_signature.push_constant_dwords,
-         (unsigned long long)d3d12_pipeline_us(ctx->t0, ctx->t1_translate),
-         (unsigned long long)d3d12_pipeline_us(ctx->t1, ctx->t2),
-         ctx->cache_hit && !ctx->library_hit ? ", shader cache hit" : "");
+         d3d12_log_verbose("%s", line);
    }
-   d3d12_log("%s", line);
    gfx_log_blend_attachments(ctx->pso, &ctx->blend);
    return S_OK;
 }
@@ -4633,7 +3519,7 @@ d3d12_pipeline_gfx_destroy(struct d3d12_device *dev, void *memory)
    /* 各份的各段成对交回：它们持有内部逻辑设备上的 GPU 内存，是不可逆的那一步。
     * 份数在建成时定下（不带视图实例化时 1）。 */
    if (pso->device != NULL && pso->device->backend != NULL &&
-       pso->device->backend->gfx_shader_destroy != NULL) {
+       pso->device->backend->shader->gfx_shader_destroy != NULL) {
       unsigned i;
 
       for (i = 0; i < pso->variant_count; i++) {
@@ -4644,7 +3530,7 @@ d3d12_pipeline_gfx_destroy(struct d3d12_device *dev, void *memory)
              shader->domain == NULL && shader->geometry == NULL &&
              shader->fragment == NULL)
             continue;
-         pso->device->backend->gfx_shader_destroy(pso->device, shader->vertex,
+         pso->device->backend->shader->gfx_shader_destroy(pso->device, shader->vertex,
             shader->task, shader->mesh, shader->hull, shader->domain,
             shader->geometry, shader->fragment);
          memset(shader, 0, sizeof(*shader));

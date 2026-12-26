@@ -43,11 +43,10 @@
 #include "drm-uapi/drm_fourcc.h"
 
 /* 可共享布局表（修饰符集合的唯一一份）与共享线性表面的行距对齐 */
-#include "kmod/pan_wddm_display.h"
+#include "panfrost/win32_umd_common/pan_wddm_display.h"
 #include "kmod/pan_wddm_shared_desc.h"
-/* D3D 用户态驱动建单级单层共享线性纹理的行距规则（gallium 的
- * panfrost_wddm_shared_linear_layout 调同一个函数） */
-#include "gallium/drivers/panfrost/pan_resource_layout.h"
+/* D3D 用户态驱动建共享线性纹理的行距规则，与 Gallium 共用 lib/pan_wddm_pitch.h */
+#include "pan_wddm_pitch.h"
 
 /* 判定要用的图像属性。usage 是选修饰符时的用途：panvk_image_init 补过元操作的
  * 前置用途（选修饰符之前补的那几位）、还没补后置用途（按选出的修饰符补的 STORAGE）。

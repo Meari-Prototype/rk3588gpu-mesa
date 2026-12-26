@@ -35,6 +35,7 @@
 #include "d3d12_cmd_barrier.h"
 
 #include "d3d12_barrier_rules.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
@@ -286,7 +287,7 @@ d3d12_cmd_list_resource_barrier(
       return;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("no command barrier backend",
                      "pfnResourceBarrier: command list %p: this build has no "
                      "command barrier backend, the global barrier is not "
@@ -296,7 +297,7 @@ d3d12_cmd_list_resource_barrier(
       return;
    }
    {
-      HRESULT hr = dev->backend->cmd_barrier(dev, cmdbuf, combine.src_stages,
+      HRESULT hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, combine.src_stages,
                                              combine.src_access,
                                              combine.dst_stages,
                                              combine.dst_access);

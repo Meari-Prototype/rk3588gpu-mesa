@@ -76,6 +76,7 @@
 #include "d3d12_caps.h"
 #include "d3d12_compile_device.h"
 #include "d3d12_device.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_dxil_corpus.h"
 #include "d3d12_dxil_program.h"
 #include "d3d12_gfx_shader_key.h"
@@ -191,6 +192,7 @@ plugin_log_contains(const char *sub)
 struct e2e_device {
    struct d3d12_device dev;
    struct d3d12_device_backend backend;
+   struct d3d12_shader_backend backend_shader;
    struct panvk_instance *instance;
    struct panvk_physical_device *physical_device;
    struct panvk_device *logical_device;
@@ -205,7 +207,7 @@ counted_shader_compile(struct d3d12_device *dev, const void *spirv,
                        struct d3d12_device_shader_info *out_info)
 {
    umd_compiles++;
-   return d3d12_device_backend_panvk.shader_compile(
+   return d3d12_device_backend_panvk.shader->shader_compile(
       dev, spirv, spirv_size, entry_point, push_constant_size, out_shader,
       out_info);
 }
@@ -236,7 +238,7 @@ counted_gfx_shader_compile(
    void **out_fragment_shader, struct d3d12_device_gfx_shader_info *out_info)
 {
    gfx_compiles++;
-   return d3d12_device_backend_panvk.gfx_shader_compile(
+   return d3d12_device_backend_panvk.shader->gfx_shader_compile(
       dev, vertex_spirv, vertex_spirv_size, vertex_entry_point, task_spirv,
       task_spirv_size, task_entry_point, mesh_spirv, mesh_spirv_size,
       mesh_entry_point, hull_spirv, hull_spirv_size, hull_entry_point,
@@ -325,8 +327,10 @@ e2e_device_build(struct e2e_device *d, struct d3d12_device *allocator_dev)
    } else {
       d->backend = d3d12_device_backend_panvk;
    }
-   d->backend.shader_compile = counted_shader_compile;
-   d->backend.gfx_shader_compile = counted_gfx_shader_compile;
+   d->backend_shader = *d->backend.shader;
+   d->backend_shader.shader_compile = counted_shader_compile;
+   d->backend_shader.gfx_shader_compile = counted_gfx_shader_compile;
+   d->backend.shader = &d->backend_shader;
    d->dev.backend = &d->backend;
    d->dev.instance = d->instance;
    d->dev.physical_device = d->physical_device;
@@ -1587,7 +1591,7 @@ case_pipeline(struct case_input *in, bool graphics)
 
       memset(&iface, 0, sizeof(iface));
       memset(&record, 0xff, sizeof(record));
-      CHECK(ref.dev.backend->gfx_shader_pair_interface(
+      CHECK(ref.dev.backend->shader->gfx_shader_pair_interface(
                &ref.dev, d3d12_pipeline_gfx_get_vertex_shader(o.pso.pDrvPrivate),
                fragment, &iface) == S_OK,
             "the backend reads the interface of the driver's pair");

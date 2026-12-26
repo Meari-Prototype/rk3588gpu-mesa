@@ -6,7 +6,7 @@
 /*
  * 视频纹理布局的填法与查询（模块文档 rk3588gpu-win/docs/video/d3d12-video/resources/）。
  *
- * 布局的公式只有公共层一处（VideoFormat.h 的 vfmtComputeD3d12Layout）：本文件把
+ * 布局的公式只有公共层一处（VideoFormatLayout.h 的 vfmtComputeD3d12Layout）：本文件把
  * 它的结果装进 struct d3d12_video_res_layout，不另算行距、对齐高度、平面偏移与
  * 层大小。编码只供参考资源的每层另留重建帧区：层大小取公共层的层大小与重建帧
  * 字节数的较大者（d3d12_video_res_layer_bytes），层距与总大小按 vfmtFillLayout
@@ -27,8 +27,10 @@
 #include "d3d12_texture_rules.h"
 #include "d3d12_video_enc_layout.h"
 
-/* 视频格式的平面构成与 D3D12 的布局（vfmtGetInfo、vfmtComputeD3d12Layout）。 */
+/* 视频格式的平面构成（VideoFormat.h 的 vfmtGetInfo）与 D3D12 的布局
+ * （VideoFormatLayout.h 的 vfmtComputeD3d12Layout）。 */
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 #include <stdlib.h>
 #include <string.h>

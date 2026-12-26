@@ -11,7 +11,7 @@
  * 都在 _WIN32 才存在的成员里（ctx->fence / ctx->point 见 pan_context.h）。整份实现
  * 因此置于 #ifdef _WIN32 下，与 pan_context.c 里 panfrost_wddm_context_sync、
  * panfrost_wddm_context_runtime_hcontext 的守卫方式一致。纯软件构建（panfrost 未编
- * 入）由前端 VideoFuncs.cpp 的 /alternatename 空实现作为最后的处理。
+ * 入）由 meson 给前端编入 PanfrostStubs.c 的空实现。
  */
 // 文档：UMC-KMOD-SUB、VID-D11V-SUB
 

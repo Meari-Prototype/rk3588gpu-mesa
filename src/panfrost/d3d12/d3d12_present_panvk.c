@@ -5,7 +5,7 @@
 
 /* 文档：D12-PRES-DXGI
  *
- * 后端表"呈现"一节的两项（d3d12_device.h 的 struct d3d12_device_backend）。
+ * 后端表"呈现"一节的两项（d3d12_present_backend.h 的 struct d3d12_present_backend）。
  * display_adapter：多平面叠加要问的显示适配器，转给 kmod 的
  * pan_wddm_kmod_find_display_adapter。
  * cmd_blit_image：把前端的 blit 区域换成 VkImageBlit2，两端
@@ -136,8 +136,11 @@ d3d12_panvk_display_adapter(struct d3d12_device *dev, LUID *out_luid,
 
 /* 设备的内核设备（声明与用途见 d3d12_device.h）：建设备期间挂在
  * dev->kmod_device，交进内部物理设备之后归物理设备，从那里读回。PanVK 的物理设备
- * 结构只在 PanVK 一侧的文件里可见，本文件与视频的两份执行文件按同一做法引入
- * panvk_physical_device.h。设备为空或两个指针都没有时返回 NULL。 */
+ * 结构只在 PanVK 一侧的文件里可见，本文件引入 panvk_physical_device.h（不定义
+ * PAN_ARCH 也能包含：那一头只把按架构的原型包在 #ifdef PAN_ARCH 里）；视频的几份
+ * 文件（d3d12_video_res_panvk.c、d3d12_video_queue_panvk.c、d3d12_video_enc_exec.c、
+ * d3d12_vp_iep2.c）都经本入口取，不再各写一份。设备为空或两个指针都没有时返回
+ * NULL。 */
 struct pan_kmod_dev *
 d3d12_panvk_kmod_device(struct d3d12_device *dev)
 {

@@ -11,9 +11,9 @@
  * 色度起点、重建帧的 FBC 头与体、缩略帧与同位运动矢量缓冲的大小、码流缓冲的最小
  * 容量。接着是参数集：按同样的宽、高与 profile 算出 VPS、SPS、PPS 的字段，写成
  * Annex B 的字节流，并给出基础段两个语法寄存器（0x3B4、0x3B8）在 HEVC 下的取值。
- * 然后是每帧的写表与每帧的入口、结果判定。末尾一节是外部参数集入口：参数集由调用
- * 方写在码流开头时用它，库只写片的 NAL。声明都集中在本文件，实现在同目录的
- * venc_h265_*.c 里。
+ * 然后是每帧的写表与每帧的入口、结果判定。再往后一节是外部参数集入口：参数集由
+ * 调用方写在码流开头时用它，库只写片的 NAL。最后是参考帧管理（中立入参）：解码
+ * 图像缓冲的参考核对与推进。声明都集中在本文件，实现在同目录的 venc_h265_*.c 里。
  *
  * 编码的范围是 Main（8 位 4:2:0）的 I 帧与 P 帧：CTU 64×64、最小 CU 8×8，一帧一片，
  * 不用 tile 与 WPP，P 帧只参考前一帧。范围以外的配置按原因码拒绝。
@@ -1007,5 +1007,61 @@ venc_h265_build_ext (const VENC_H265_ENCODE_EXT *In, VENC_H265_OUT *Out,
 uint32_t
 venc_h265_finish_ext (const VENC_H265_STATUS *Status, VENC_H265_OUT *Out,
                       VENC_H265_FINISH_ERROR *Err);
+
+/* ---- 解码图像缓冲的参考核对（venc_h265_dpb.c） ---- */
+
+/*
+ * 与 API 无关：入参是本节的中立结构，前端各自把 API 的结构换过来（目前只有 D3D12
+ * 前端，换算在 src/panfrost/d3d12/d3d12_video_enc_map.c，它再把本节的原因码换回
+ * 自己的原因码）。出参的 Field 沿用 D3D12 结构字段名的式样。
+ */
+#define VENC_H265_DPB_OK         0u
+#define VENC_H265_DPB_REJ_INPUT  1u   /* 入参指针为空 */
+#define VENC_H265_DPB_REJ_REF    2u   /* P 帧的参考已不在解码图像缓冲里 */
+
+/* 出参：Code 与返回值相同；Field 是字段名，Value 是该字段的取值。 */
+typedef struct VENC_H265_DPB_ERROR {
+   uint32_t     Code;
+   const char  *Field;
+   uint32_t     Value;
+} VENC_H265_DPB_ERROR;
+
+/*
+ * HEVC 解码图像缓冲里还留着、可以被下一帧参考的图（H.265 8.3.2）。本库每帧写出的
+ * 短期参考集：帧内帧（IDR 与 CRA）是空集，P 帧只有它参考的那一张；不在本帧参考集
+ * 里的图在解码本帧时被标为"不作参考"，此后不能再被参考。因此解完一帧之后能被参考
+ * 的只有两张：本帧参考集里的那一张（P 帧的 RefPoc）与本帧自己（作参考时）。
+ * 下一帧的参考不在其中时码流不成立，例如 CRA 之后的 P 帧参考 CRA 之前的图
+ *（8.3.2："When the current picture is a trailing picture, there shall be no
+ * picture in the RPS that precedes the associated IRAP picture in output order or
+ * decoding order."），或参考一张不作参考的帧。
+ *
+ * 状态由调用方按执行次序在两帧之间保存（D3D12 前端是 `d3d12_video_enc` 的
+ * hevc_dpb），初值全 0（还没有可参考的图）。
+ */
+typedef struct VENC_H265_DPB {
+   uint32_t     Count;                      /* Poc 里有效的项数：0～2 */
+   uint32_t     Poc[2];                     /* 可被参考的图的完整 POC */
+} VENC_H265_DPB;
+
+/* 参考核对读的那几项（一帧换算结果的子集）。 */
+typedef struct VENC_H265_REF_PIC {
+   uint32_t     FrameType;                  /* VENC_H265_FRAME_IDR、_P 或 _I */
+   uint32_t     NonRef;                     /* 1 = 本帧不作参考 */
+   uint32_t     Poc;                        /* 完整的 POC */
+   uint32_t     RefPoc;                     /* P 帧参考帧的完整 POC；帧内帧为 0 */
+} VENC_H265_REF_PIC;
+
+/* 核对一帧的参考：帧内帧通过；P 帧的 RefPoc 须在 Dpb 里，不在时按 REF 拒绝，字段
+ * 写 RefPictureOrderCountNumber、取值写 RefPoc。Dpb 或 Frame 为空按 INPUT 拒绝（字段
+ * "dpb"）。Dpb 不改。Err 可省（NULL）。 */
+uint32_t
+venc_h265_dpb_check (const VENC_H265_DPB *Dpb, const VENC_H265_REF_PIC *Frame,
+                     VENC_H265_DPB_ERROR *Err);
+
+/* 一帧编成之后推进 Dpb：清空，P 帧放进 RefPoc，本帧作参考时放进本帧的 POC。Dpb 或
+ * Frame 为空时不做事。 */
+void
+venc_h265_dpb_next (VENC_H265_DPB *Dpb, const VENC_H265_REF_PIC *Frame);
 
 #endif /* VENC_H265_H */

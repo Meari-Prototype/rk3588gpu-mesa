@@ -10,7 +10,7 @@
  *     或 VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR）按公共层的布局排，建图像时算一次、
  *     经 panvk_image.c 的显式布局约束落位，建成后逐平面核对。
  *
- *     布局只有一处公式：公共层 src/rockchip/vcore/VideoFormat.h 的
+ *     布局只有一处公式：公共层 src/rockchip/vcore/VideoFormatLayout.h 的
  *     vfmtComputeD3d12Layout（经 vfmtFillLayout，与 D3D11 的解码布局同一份）。行距
  *     按 256 字节、对齐高度按 64 行、每层亮度后接色度、层按 4096 字节取整。本文件
  *     不另算行距、平面偏移与层距，只把公共层的取值换成 PanVK 的显式布局约束，并在
@@ -50,6 +50,7 @@
 #include <string.h>
 
 #include "rockchip/vcore/VideoFormat.h"
+#include "rockchip/vcore/VideoFormatLayout.h"
 
 #include "util/log.h"
 #include "util/macros.h"

@@ -24,7 +24,10 @@
  *   6. 带键控互斥的 KMT 纹理（开发板实测的运行时私有数据原文）：按其中的两个全局
  *      句柄依次打开键控互斥与同步对象，交回并在释放时关掉；任一打开失败或传输缺
  *      入口时导入失败，已打开的句柄关掉；不带键控互斥的原文不调这两个入口；系统
- *      D3D12 运行时不在版本表内时带键控互斥的原文也不调，导入成功、句柄为 0
+ *      D3D12 运行时表外（不同生成号）时带键控互斥的原文也不调，导入成功、句柄为
+ *      0；同族未核实的修订号时凭结构校验照常打开，块不合格记"块不合格"，任一次
+ *      打开失败或传输缺入口时降级为不带键控互斥导入（RUNTIME_UNVERIFIED，
+ *      keyed_skips 按前后差核）
  *   7. 块压缩格式的头部（开发板实测 64x64 BC1，行距 256、分配 4096）：行数按块行
  *      核分配大小
  *
@@ -640,15 +643,18 @@ main(void)
             pan_kmod_bo_put(bo);
       }
 
-      /* 系统运行时不在版本表内：带键控互斥的开发板原文不按它打开，导入成功、两个
-       * 句柄为 0（之后带键控互斥的提交按"没有键控互斥"拒绝）；两次导入计两次 */
+      /* 系统运行时表外（不同生成号 10.0.26200.1，与版本表任一行都不同族）：带键控
+       * 互斥的开发板原文不按它打开，导入成功、两个句柄为 0（之后带键控互斥的提交
+       * 按"没有键控互斥"拒绝）；两次导入计两次。keyed_skips 是整个进程累计的计数，
+       * 按前后差断言 */
       {
          static const struct pan_wddm_rt_version unknown = {
-            .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+            .found = true, .ms = 0x000A0000u, .ls = 0x66580001u,
             .path = "C:\\Windows\\System32\\D3D12Core.dll",
          };
-         unsigned export_skips = 99, keyed_skips = 99;
+         unsigned export0 = 99, keyed0 = 99, export_skips = 99, keyed_skips = 99;
 
+         pan_wddm_kmod_rt_version_skips_for_test(&export0, &keyed0);
          pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM, &unknown);
          for (int i = 0; i < 2; i++) {
             fake_reset();
@@ -670,7 +676,7 @@ main(void)
             CHECK(fake.keyed_destroy_calls == 0 && fake.sync_destroy_calls == 0);
          }
          pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
-         CHECK(keyed_skips == 2 && export_skips == 0);
+         CHECK(keyed_skips == keyed0 + 2 && export_skips == export0);
 
          /* 不带键控互斥的原文不涉及版本，不计 */
          fake_reset();
@@ -683,7 +689,129 @@ main(void)
          if (bo)
             pan_kmod_bo_put(bo);
          pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
-         CHECK(keyed_skips == 2);
+         CHECK(keyed_skips == keyed0 + 2);
+
+         pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
+                                          &board_runtime);
+      }
+
+      /* 同族未核实的修订号（开发板版本的修订号加 1）：块合格时凭结构校验按两个
+       * 全局句柄打开；块不合格照"块不合格"；任一次打开失败或传输缺入口时降级为
+       * 不带键控互斥导入（RUNTIME_UNVERIFIED，计入 keyed_skips），不让导入失败 */
+      {
+         static const struct pan_wddm_rt_version same_family = {
+            .found = true, .ms = 0x000A0000u, .ls = 0x65F424F2u,
+            .path = "C:\\Windows\\System32\\D3D12Core.dll",
+         };
+         const uint32_t n_words =
+            (uint32_t)(sizeof(fake_board_d3d11_kmt_keyed_runtime_priv) /
+                       sizeof(fake_board_d3d11_kmt_keyed_runtime_priv[0]));
+         uint32_t bad[sizeof(fake_board_d3d11_kmt_keyed_runtime_priv) /
+                      sizeof(fake_board_d3d11_kmt_keyed_runtime_priv[0])];
+         unsigned export0 = 99, keyed0 = 99, export_skips = 99, keyed_skips = 99;
+
+         pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
+                                          &same_family);
+         pan_wddm_rt_family_reset_for_test();
+         pan_wddm_kmod_rt_version_skips_for_test(&export0, &keyed0);
+
+         /* 合格原文：两个入口各调一次，句柄交回并在释放时关掉，keyed_skips 不增；
+          * 两个入口（全局句柄与通用入口）各走一次 */
+         fake_reset();
+         fake_board_runtime(fake_board_d3d11_kmt_keyed_runtime_priv, n_words);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, &imp);
+         CHECK(bo != NULL);
+         CHECK(fake.order_len == 4 && memcmp(fake.order, "QOKS", 4) == 0);
+         CHECK(fake.open_keyed_global == FAKE_BOARD_KEYED_GLOBAL);
+         CHECK(fake.open_sync_global == FAKE_BOARD_SYNC_GLOBAL);
+         CHECK(imp.h_keyed_mutex == FAKE_HKEYED_LOCAL);
+         CHECK(imp.h_sync_object == FAKE_HSYNC_LOCAL);
+         CHECK(pan_wddm_kmod_bo_keyed_mutex_skip(dev, bo) == PAN_WDDM_KM_SKIP_NONE);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.keyed_destroy_calls == 1 && fake.sync_destroy_calls == 1);
+         fake_reset();
+         fake_board_runtime(fake_board_d3d11_kmt_keyed_runtime_priv, n_words);
+         bo = pan_wddm_kmod_bo_import_shared_global_handle(
+            dev, FAKE_BOARD_D3D11_HGLOBAL, &surf);
+         CHECK(bo != NULL);
+         CHECK(fake.open_keyed_calls == 1 && fake.open_sync_calls == 1);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.keyed_destroy_calls == 1 && fake.sync_destroy_calls == 1);
+         pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+         CHECK(keyed_skips == keyed0 && export_skips == export0);
+
+         /* 偏移 0x20（键控互斥的全局句柄）置 0：块不合格，不按它打开 */
+         memcpy(bad, fake_board_d3d11_kmt_keyed_runtime_priv, sizeof(bad));
+         bad[0x20 / 4] = 0;
+         fake_reset();
+         fake_board_runtime(bad, n_words);
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, &imp);
+         CHECK(bo != NULL);
+         CHECK(fake.open_keyed_calls == 0 && fake.open_sync_calls == 0);
+         CHECK(imp.h_keyed_mutex == 0 && imp.h_sync_object == 0);
+         CHECK(pan_wddm_kmod_bo_keyed_mutex_skip(dev, bo) ==
+               PAN_WDDM_KM_SKIP_MALFORMED);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+         CHECK(keyed_skips == keyed0);
+
+         /* 键控互斥打开失败：导入成功、不带键控互斥，同步对象入口不调 */
+         fake_reset();
+         fake_board_runtime(fake_board_d3d11_kmt_keyed_runtime_priv, n_words);
+         fake.open_keyed_nt = FAKE_STATUS_INVALID_PARAMETER;
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, &imp);
+         CHECK(bo != NULL);
+         CHECK(fake.open_keyed_calls == 1 && fake.open_sync_calls == 0);
+         CHECK(imp.h_keyed_mutex == 0 && imp.h_sync_object == 0);
+         CHECK(pan_wddm_kmod_bo_keyed_mutex_skip(dev, bo) ==
+               PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.keyed_destroy_calls == 0 && fake.sync_destroy_calls == 0);
+         CHECK(fake.destroy_calls == 1 && fake.destroy_resource == FAKE_HRESOURCE);
+         pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+         CHECK(keyed_skips == keyed0 + 1);
+
+         /* 同步对象打开失败：先打开的键控互斥关一次，导入成功、不带键控互斥 */
+         fake_reset();
+         fake_board_runtime(fake_board_d3d11_kmt_keyed_runtime_priv, n_words);
+         fake.open_sync_nt = FAKE_STATUS_INVALID_PARAMETER;
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, &imp);
+         CHECK(bo != NULL);
+         CHECK(fake.keyed_destroy_calls == 1 &&
+               fake.keyed_destroyed == FAKE_HKEYED_LOCAL);
+         CHECK(imp.h_keyed_mutex == 0 && imp.h_sync_object == 0);
+         CHECK(pan_wddm_kmod_bo_keyed_mutex_skip(dev, bo) ==
+               PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         CHECK(fake.keyed_destroy_calls == 1 && fake.sync_destroy_calls == 0);
+         pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+         CHECK(keyed_skips == keyed0 + 2);
+
+         /* 传输没有两个打开入口：导入成功、两个入口都不调、不带键控互斥 */
+         fake_reset();
+         fake_board_runtime(fake_board_d3d11_kmt_keyed_runtime_priv, n_words);
+         xp.open_keyed_mutex2 = NULL;
+         bo = pan_wddm_kmod_bo_import_shared(dev, &src, 0,
+                                             WDDM_SHARED_PRIV_VK_IMPORT, &imp);
+         CHECK(bo != NULL);
+         CHECK(fake.open_keyed_calls == 0 && fake.open_sync_calls == 0);
+         CHECK(imp.h_keyed_mutex == 0 && imp.h_sync_object == 0);
+         CHECK(pan_wddm_kmod_bo_keyed_mutex_skip(dev, bo) ==
+               PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED);
+         if (bo)
+            pan_kmod_bo_put(bo);
+         xp_fill();
+         pan_wddm_kmod_rt_version_skips_for_test(&export_skips, &keyed_skips);
+         CHECK(keyed_skips == keyed0 + 3 && export_skips == export0);
 
          pan_wddm_rt_version_set_for_test(PAN_WDDM_RT_VERSION_SYSTEM,
                                           &board_runtime);

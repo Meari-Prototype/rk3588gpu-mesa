@@ -94,6 +94,11 @@
  *      经 PanVK 一侧的序列化入口写出运行时的字节（头 80 字节加阶段号、编译环境
  *      与各变体），读回的对象再序列化一次，字节与第一次相同；末尾截掉 1 字节与
  *      长度 0 的输入按运行时的头核对失败，不交出对象、不崩溃。
+ *  12. 反汇编参数（模块文档 docs/d3d12/integration/capture-replay/）：同一条计算
+ *      语料（cs_wave，根 UAV u0，二进制非空）分别以 capture_ir 为假与为真编译，用
+ *      记录型的 struct panvk_d3d12_comment_sink 调
+ *      panvk_d3d12_internal_pipeline_describe：前者 assembly 回调收到 NULL，后者
+ *      收到非空文本；两次都有一行段头与统计。
  *
  * 不支持的分支（GetDescriptorSetLayoutSupport 回 false）没有注入手段：核对在
  * 真的 PanVK 逻辑设备上按固定的四套取值进行，本测试改不了 PanVK 的回答，也不
@@ -116,6 +121,7 @@
 #include "d3d12_pipeline.h"
 #include "d3d12_root_signature.h"
 #include "d3d12_shader.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_shader_dxbc.h"
 #include "d3d12_shader_dxil.h"
 #include "d3d12_test_gemm.h"
@@ -608,7 +614,7 @@ case_pso_path_wrong_entry(void)
    CHECK(reason == NULL && out.spirv != NULL && out.spirv_size >= 20,
          "cs_empty translated to SPIR-V");
 
-   hr = d3d12_device_backend_panvk.shader_compile(
+   hr = d3d12_device_backend_panvk.shader->shader_compile(
       &pso_dev, out.spirv, out.spirv_size, "nope", 0, &shader, &info);
    /* 名字交到 vk_spirv_to_nir：它找不到入口点即以 vtn_fail 终止解析，调试版
     * 不停在断点上（skip_os_break_in_debug_build），PanVK 一侧回
@@ -619,12 +625,12 @@ case_pso_path_wrong_entry(void)
 
    /* 进程没有中断：用码流里的入口名编译仍然成功。 */
    shader = NULL;
-   hr = d3d12_device_backend_panvk.shader_compile(
+   hr = d3d12_device_backend_panvk.shader->shader_compile(
       &pso_dev, out.spirv, out.spirv_size, "main", 0, &shader, &info);
    CHECK(hr == S_OK && shader != NULL,
          "the same code stream compiles with the module's entry point");
    CHECK(info.binary_size == 0, "empty program compiles to zero bytes");
-   d3d12_device_backend_panvk.shader_destroy(&pso_dev, shader);
+   d3d12_device_backend_panvk.shader->shader_destroy(&pso_dev, shader);
    d3d12_shader_dxil_output_free(&out);
 
    /* cs_entry_cs：DXIL 一侧的入口名是 cs，翻译库写进码流的仍是 main。把翻译报告
@@ -642,17 +648,17 @@ case_pso_path_wrong_entry(void)
          "the translation reports the DXIL entry name cs");
    if (reason == NULL && out.spirv != NULL) {
       shader = NULL;
-      hr = d3d12_device_backend_panvk.shader_compile(
+      hr = d3d12_device_backend_panvk.shader->shader_compile(
          &pso_dev, out.spirv, out.spirv_size, "cs", 0, &shader, &info);
       CHECK(hr == E_FAIL && shader == NULL,
             "the DXIL entry name cs is not in the SPIR-V module: E_FAIL");
       shader = NULL;
-      hr = d3d12_device_backend_panvk.shader_compile(
+      hr = d3d12_device_backend_panvk.shader->shader_compile(
          &pso_dev, out.spirv, out.spirv_size, "main", 0, &shader, &info);
       CHECK(hr == S_OK && shader != NULL,
             "cs_entry_cs compiles with the SPIR-V entry name main");
       if (shader != NULL)
-         d3d12_device_backend_panvk.shader_destroy(&pso_dev, shader);
+         d3d12_device_backend_panvk.shader->shader_destroy(&pso_dev, shader);
    }
    d3d12_shader_dxil_output_free(&out);
 
@@ -706,7 +712,7 @@ case_gfx_bad_state(void)
       void *ps = NULL;
       HRESULT hr;
 
-      hr = d3d12_device_backend_panvk.gfx_shader_compile(
+      hr = d3d12_device_backend_panvk.shader->gfx_shader_compile(
          &pso_dev, out.spirv, out.spirv_size,
          D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT,
          /* 放大与网格、外壳与域、几何段与片元段都不给：只有顶点段的图形
@@ -763,7 +769,7 @@ case_direct_wrong_entry(struct panvk_device *ldev,
    fflush(stdout);
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "nope",
-      layouts, 0, &shader, &info);
+      layouts, 0, false, &shader, &info);
    CHECK(result == VK_ERROR_UNKNOWN,
          "SPIR-V to NIR failure returns VK_ERROR_UNKNOWN without a debug break");
    CHECK(shader == NULL, "no shader object is handed out on the parse failure");
@@ -771,7 +777,7 @@ case_direct_wrong_entry(struct panvk_device *ldev,
    /* 进程继续：同一码流用码流里的入口名仍能编出。 */
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-      layouts, 0, &shader, &info);
+      layouts, 0, false, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
          "the process continues: the module's entry point still compiles");
    if (shader != NULL)
@@ -820,7 +826,7 @@ case_unsupported_capability(struct panvk_device *ldev,
    /* 原码流：全部能力都由设备报告，仍然编出。 */
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-      layouts, 0, &shader, &info);
+      layouts, 0, false, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
          "the module's own capabilities are all reported by the device");
    if (shader != NULL)
@@ -842,7 +848,7 @@ case_unsupported_capability(struct panvk_device *ldev,
 
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-      layouts, 0, &shader, &info);
+      layouts, 0, false, &shader, &info);
    CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT && shader == NULL,
          "an unreported capability returns VK_ERROR_FEATURE_NOT_PRESENT");
    d3d12_shader_dxil_output_free(&out);
@@ -1151,7 +1157,7 @@ compile_entry(struct panvk_device *ldev,
 
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
-      layouts, push_bytes, &shader, &info);
+      layouts, push_bytes, false, &shader, &info);
    snprintf(what, sizeof(what), "SPIR-V compiled to a PanVK shader object: %s",
             e->name);
    CHECK(result == VK_SUCCESS && shader != NULL, what);
@@ -1180,6 +1186,34 @@ compile_entry(struct panvk_device *ldev,
              "push %u bytes\n",
              e->name, info.binary_size, info.workgroup_x, info.workgroup_y,
              info.workgroup_z, info.shared_size, push_bytes);
+
+      /* 着色器摘要（panvk_d3d12_internal_shader_summary）：前端从缓存读回的对象
+       * 只经它取量，读法必须与编译入口交出的 out_info 相同；顶点与片元的各位在
+       * 计算阶段保持为 0。 */
+      struct panvk_d3d12_shader_summary summary;
+      memset(&summary, 0xa5, sizeof(summary));
+      panvk_d3d12_internal_shader_summary(shader, &summary);
+      snprintf(what, sizeof(what),
+               "shader summary matches the compile info: %s", e->name);
+      CHECK(summary.stage == MESA_SHADER_COMPUTE &&
+               summary.binary_size == info.binary_size &&
+               summary.workgroup_x == info.workgroup_x &&
+               summary.workgroup_y == info.workgroup_y &&
+               summary.workgroup_z == info.workgroup_z &&
+               summary.shared_size == info.shared_size &&
+               summary.vertex_software_binary_size == 0 &&
+               !summary.vertex_writes_point_size &&
+               !summary.fragment_writes_depth &&
+               !summary.fragment_writes_coverage, what);
+
+      /* 空着色器：摘要整份清零；输出为空时什么也不做。 */
+      memset(&summary, 0xa5, sizeof(summary));
+      panvk_d3d12_internal_shader_summary(NULL, &summary);
+      CHECK(summary.stage == 0 && summary.binary_size == 0 &&
+               summary.varyings_output[0].format == 0 &&
+               !summary.fragment_writes_depth,
+            "shader summary of a NULL shader is all zero");
+      panvk_d3d12_internal_shader_summary(shader, NULL);
    }
 
    if (shader != NULL)
@@ -1226,7 +1260,7 @@ compile_board_spirv(struct panvk_device *ldev,
    memset(&info, 0, sizeof(info));
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, out->spirv, out->spirv_size, "main",
-      layouts, push_bytes, &shader, &info);
+      layouts, push_bytes, false, &shader, &info);
    snprintf(what, sizeof(what), "SPIR-V compiled to a PanVK shader object: %s",
             name);
    CHECK(result == VK_SUCCESS && shader != NULL, what);
@@ -1766,7 +1800,7 @@ case_sm69_corpus(struct panvk_physical_device *phys, struct panvk_device *ldev,
             shader = NULL;
             result = panvk_d3d12_internal_shader_compile(
                ldev2, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size,
-               "main", &layouts2, 0, &shader, &info);
+               "main", &layouts2, 0, false, &shader, &info);
             CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT && shader == NULL,
                   "the long vector module is rejected with "
                   "VK_ERROR_FEATURE_NOT_PRESENT and no object when longVector "
@@ -1997,7 +2031,7 @@ case_feedback_corpus(struct panvk_device *ldev,
    memset(&info, 0, sizeof(info));
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, r64_load_spirv,
-      sizeof(r64_load_spirv), "main", layouts, 0, &shader, &info);
+      sizeof(r64_load_spirv), "main", layouts, 0, false, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
          "the hand-written R64ui UAV imageLoad stream compiles on PanVK");
    if (result == VK_SUCCESS && shader != NULL) {
@@ -2130,7 +2164,7 @@ case_typed_i64_corpus(struct panvk_device *ldev,
          memset(&info, 0, sizeof(info));
          result = panvk_d3d12_internal_shader_compile(
             ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size,
-            "main", layouts, 0, &shader, &info);
+            "main", layouts, 0, false, &shader, &info);
          ldev->vk.enabled_features.shaderImageInt64Atomics = saved;
          CHECK(result == VK_ERROR_FEATURE_NOT_PRESENT && shader == NULL,
                "without shaderImageInt64Atomics the typed 64-bit atomic "
@@ -2148,7 +2182,7 @@ case_typed_i64_corpus(struct panvk_device *ldev,
          memset(&info, 0, sizeof(info));
          result = panvk_d3d12_internal_shader_compile(
             ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size,
-            "main", layouts, 0, &shader, &info);
+            "main", layouts, 0, false, &shader, &info);
          CHECK(result == VK_SUCCESS && shader != NULL && info.binary_size > 0,
                "with shaderImageInt64Atomics restored the same module "
                "compiles to a non-empty Mali binary");
@@ -2167,6 +2201,133 @@ case_typed_i64_corpus(struct panvk_device *ldev,
  * 末尾截掉 1 字节的输入按运行时的头里的长度核对失败（VK_ERROR_INCOMPATIBLE_
  * SHADER_BINARY_EXT），长度 0 的输入在入口自己那里就被拒绝；两次都不交出对象、
  * 不崩溃。只量长度的定长 blob 也拒一次，长度不动。 */
+/* 用例 12 的记录型 sink：数三个回调各被调了几次，记 assembly 收到空的次数与
+ * 文本的总字节数。 */
+struct capture_comment_record {
+   unsigned stages;
+   unsigned stats;
+   unsigned assemblies;
+   unsigned assembly_null;
+   size_t assembly_bytes;
+};
+
+static void
+capture_comment_stage(void *context, const char *name, uint64_t hash)
+{
+   (void)name;
+   (void)hash;
+   ((struct capture_comment_record *)context)->stages++;
+}
+
+static void
+capture_comment_stat(void *context, const char *name, const char *value)
+{
+   (void)name;
+   (void)value;
+   ((struct capture_comment_record *)context)->stats++;
+}
+
+static void
+capture_comment_assembly(void *context, const char *text)
+{
+   struct capture_comment_record *rec = context;
+
+   rec->assemblies++;
+   if (text == NULL)
+      rec->assembly_null++;
+   else
+      rec->assembly_bytes += strlen(text);
+}
+
+/* 用例 12：同一条 cs_wave 的 SPIR-V 以 capture_ir 为假、为真各编一次，经管线一节
+ * 的 describe 取回：为假时 assembly 收到 NULL，为真时收到非空文本。 */
+static void
+case_capture_ir_describe(struct panvk_device *ldev,
+                         const struct panvk_d3d12_binding_layouts *layouts)
+{
+   const struct d3d12_dxil_corpus_entry *e =
+      &d3d12_dxil_corpus[D3D12_DXIL_CORPUS_CS_WAVE];
+   D3D12DDI_ROOT_PARAMETER_0013 params[1];
+   const struct d3d12_root_signature *rs;
+   struct d3d12_root_signature_layout layout;
+   struct d3d12_dxil_program prog;
+   struct d3d12_shader_dxil_output out;
+   const char *reason;
+   unsigned pass;
+
+   memset(&out, 0, sizeof(out));
+   root_descriptor_param(&params[0], D3D12DDI_ROOT_PARAMETER_TYPE_UAV, 0, 0);
+   rs = rsig_create(params, 1, NULL, 0);
+   CHECK(rs != NULL, "root signature created for the capture_ir case");
+   if (rs == NULL)
+      return;
+   memset(&layout, 0, sizeof(layout));
+   d3d12_root_signature_get_layout(rs, &layout);
+
+   reason = d3d12_dxil_program_read(e->code, e->size, D3D12_DXIL_SHADER_COMPUTE,
+                                    zero_hash, &prog);
+   if (reason == NULL)
+      reason = d3d12_shader_dxil_translate_caps(&prog, rs, NULL, &out);
+   CHECK(reason == NULL && out.spirv != NULL,
+         "cs_wave translated to SPIR-V for the capture_ir case");
+   if (reason != NULL || out.spirv == NULL)
+      goto done;
+
+   for (pass = 0; pass < 2; pass++) {
+      const bool capture_ir = pass == 1;
+      struct panvk_shader *shader = NULL;
+      struct panvk_d3d12_shader_info info;
+      struct capture_comment_record rec;
+      struct panvk_d3d12_comment_stage stage;
+      struct panvk_d3d12_comment_pipeline pipeline;
+      struct panvk_d3d12_comment_sink sink;
+      VkResult result;
+
+      memset(&info, 0, sizeof(info));
+      memset(&rec, 0, sizeof(rec));
+      result = panvk_d3d12_internal_shader_compile(
+         ldev, VK_SHADER_STAGE_COMPUTE_BIT, out.spirv, out.spirv_size, "main",
+         layouts, layout.push_constant_dwords * 4u, capture_ir, &shader, &info);
+      CHECK(result == VK_SUCCESS && shader != NULL && info.binary_size > 0,
+            capture_ir ? "cs_wave compiles with capture_ir true"
+                       : "cs_wave compiles with capture_ir false");
+      if (result != VK_SUCCESS || shader == NULL)
+         continue;
+
+      stage.name = "compute";
+      stage.hash = 0x0123456789abcdefull;
+      stage.shader = shader;
+      pipeline.stage_count = 1;
+      pipeline.stages = &stage;
+      sink.context = &rec;
+      sink.stage = capture_comment_stage;
+      sink.stat = capture_comment_stat;
+      sink.assembly = capture_comment_assembly;
+      result = panvk_d3d12_internal_pipeline_describe(ldev, &pipeline, &sink);
+      CHECK(result == VK_SUCCESS && rec.stages == 1 && rec.stats > 0 &&
+               rec.assemblies == 1,
+            "pipeline describe reports one stage with statistics and one "
+            "assembly callback");
+      if (capture_ir) {
+         CHECK(rec.assembly_null == 0 && rec.assembly_bytes > 0,
+               "capture_ir true: the assembly callback receives non-empty "
+               "text");
+      } else {
+         CHECK(rec.assembly_null == 1 && rec.assembly_bytes == 0,
+               "capture_ir false: the assembly callback receives NULL");
+      }
+      printf("  info capture_ir %s: binary %u bytes, %u statistics, %u "
+             "assembly bytes\n",
+             capture_ir ? "true" : "false", info.binary_size, rec.stats,
+             (unsigned)rec.assembly_bytes);
+      panvk_d3d12_internal_shader_destroy(ldev, shader);
+   }
+
+done:
+   d3d12_shader_dxil_output_free(&out);
+   rsig_destroy();
+}
+
 static void
 case_serialize_round_trip(struct panvk_device *ldev,
                           const struct panvk_d3d12_binding_layouts *layouts)
@@ -2201,7 +2362,7 @@ case_serialize_round_trip(struct panvk_device *ldev,
 
    result = panvk_d3d12_internal_shader_compile(
       ldev, VK_SHADER_STAGE_COMPUTE_BIT, dxil_out.spirv, dxil_out.spirv_size,
-      "main", layouts, 0, &shader, &info);
+      "main", layouts, 0, false, &shader, &info);
    CHECK(result == VK_SUCCESS && shader != NULL,
          "cs_empty compiled to a PanVK shader object");
    d3d12_shader_dxil_output_free(&dxil_out);
@@ -2503,13 +2664,13 @@ main(void)
 
       result = panvk_d3d12_internal_shader_compile(
          NULL, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &layouts, 0, &shader, &info);
+         "main", &layouts, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "null device rejected before the compiler");
 
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", NULL, 0, &shader, &info);
+         "main", NULL, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "null binding layouts rejected before the compiler");
 
@@ -2517,7 +2678,7 @@ main(void)
        * 这里的 bad 还是上面的全零结构，没有被任何一次调用写过。 */
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &bad, 0, &shader, &info);
+         "main", &bad, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "all-empty binding layouts rejected before the compiler");
 
@@ -2526,7 +2687,7 @@ main(void)
       bad.set_layouts[2] = VK_NULL_HANDLE;
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &bad, 0, &shader, &info);
+         "main", &bad, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "incomplete binding layouts rejected before the compiler");
 
@@ -2535,20 +2696,20 @@ main(void)
       bad.set_layouts[3] = VK_NULL_HANDLE;
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &bad, 0, &shader, &info);
+         "main", &bad, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "incomplete binding layouts rejected before the compiler "
             "(static sampler set missing)");
 
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_VERTEX_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &layouts, 0, &shader, &info);
+         "main", &layouts, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "non-compute stage rejected");
 
       result = panvk_d3d12_internal_shader_compile(
          ldev, VK_SHADER_STAGE_COMPUTE_BIT, bad_spirv, sizeof(bad_spirv),
-         "main", &layouts, 0, &shader, &info);
+         "main", &layouts, 0, false, &shader, &info);
       CHECK(result == VK_ERROR_INITIALIZATION_FAILED && shader == NULL,
             "SPIR-V without the magic word rejected");
    }
@@ -2588,6 +2749,9 @@ main(void)
    /* 3d. 序列化往返：编出的着色器写出运行时的字节，读回后再写出同样的字节；
     *     末尾截掉 1 字节与长度 0 的输入都按未命中处理。 */
    case_serialize_round_trip(ldev, &layouts);
+
+   /* 3e. 反汇编参数：capture_ir 为假时取回的段没有反汇编，为真时有。 */
+   case_capture_ir_describe(ldev, &layouts);
 
    /* 4. 四套能拆，拆完句柄清空；再建一次仍然成功，重复操作不留状态。 */
    panvk_d3d12_internal_binding_layouts_destroy(ldev, &layouts);

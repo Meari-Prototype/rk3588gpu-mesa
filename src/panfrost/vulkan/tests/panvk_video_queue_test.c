@@ -48,6 +48,9 @@
  *
  * 另核：建队列时上下文按角色次序建出、三条栅栏随后建出；拆队列时先拆三条栅栏再逆序
  * 拆上下文；建上下文中途失败时按相反次序拆掉已建的并返回 VK_ERROR_INITIALIZATION_FAILED。
+ *
+ * 用例 9 对整段等待计时，这一段里会写原因行；stderr 先改接到临时文件、进程结束时
+ * 回放（panvk_video_test_stderr.h），计时不被 meson 读管道的停顿拉长。
  * 只输出文本，不建窗口，不碰开发板。
  */
 // 文档：VID-VKV-DEC、VID-VKV-ENC
@@ -63,6 +66,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* stderr 改接到临时文件、进程结束时回放：写日志不被 meson 读管道的停顿堵住 */
+#include "panvk_video_test_stderr.h"
 
 #include "genxml/gen_macros.h"
 
@@ -412,10 +418,13 @@ fake_fence_cpu_signal(struct pan_kmod_dev *dev,
 
    if (fence->cpu_va == (const volatile uint64_t *)&fake_x.value) {
       step_record("X-cpu-signal:%" PRIu64, value);
-      p_atomic_set(&fake_x.value, value);
 
+      /* 先记账再发布：测试线程看到 X 到点（p_atomic_read 是 acquire）就去读
+       * x_value_count，发布在前时会读到还没加上的计数 */
       if (stats.x_value_count < ARRAY_SIZE(stats.x_values))
          stats.x_values[stats.x_value_count++] = (uint32_t)value;
+
+      p_atomic_set(&fake_x.value, value);
    } else if (fence->cpu_va == (const volatile uint64_t *)&fake_app.value) {
       step_record("A-cpu-signal:%" PRIu64, value);
       p_atomic_set(&fake_app.value, value);
@@ -2241,6 +2250,9 @@ test_event_records(void)
 int
 main(void)
 {
+   /* 日志先写临时文件，结束时回放（中途 return 由 atexit 回放） */
+   video_test_stderr_begin();
+
    offline = calloc(1, sizeof(*offline));
 
    if (offline == NULL) {
@@ -2271,6 +2283,8 @@ main(void)
 
    free(offline);
    glsl_type_singleton_decref();
+
+   video_test_stderr_replay();
 
    if (failures == 0)
       printf("panvk_video_queue: all checks passed\n");

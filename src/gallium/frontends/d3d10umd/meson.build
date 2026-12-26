@@ -1,4 +1,6 @@
-inc_d3d10umd = include_directories('.')
+# 上游原有文件在本目录根，我方文件分在 common/、d3d9/、d3d11/、video/；与
+# hosttest/meson.build 的 inc_d3d10umd_tree 是同一组目录。
+inc_d3d10umd = include_directories('.', 'common', 'd3d9', 'd3d11', 'video')
 _c_args_d3d10umd = []
 fs_mod = import('fs')
 
@@ -37,18 +39,45 @@ _present_kit_deps = []
 # D3D10UMD_HAVE_VCODEC；软件档不出这些符号、VideoDecoder.cpp 的实体走 #else 回不支持。
 # idep_rkvcodec 在 src/rockchip/vcodec/meson.build 声明，早于本前端所在 gallium 子目录。
 _d3d10umd_vcodec_deps = []
-if with_gallium_panfrost and with_panthor_win
-  # 拷贝程序的编译、排版与登记载荷是与 D3D12 用户态驱动共用的
-  # pan_present_kit.c（src/panfrost/lib/kmod/），本前端只做分配与登记。
-  _present_kit_sources += ['PresentKit.cpp',
-                           '../../../panfrost/lib/kmod/pan_present_kit.c']
-  _present_kit_deps += [idep_nir, idep_pan_packers]
-  _c_args_d3d10umd += ['-DD3D10UMD_HAVE_PRESENT_KIT']
+# 前端的能力宏只有两个，都由下面两个变量派生（targets/d3d10umd/meson.build 用同一个
+# d3d10umd_have_panfrost 判断），新代码不要再引第三个：
+#   D3D10UMD_HAVE_PANFROST：DLL 链了 panfrost 与 kmod（v10 格式表的 C 桥、交帧拷贝程序、
+#     资源级让出与收回、panfrost 与 kmod 的前端私有入口都按它）
+#   D3D10UMD_HAVE_VCODEC：有视频硬件的寄存器库、视频公共层与 IEP2（见下）
+# 两者现在条件相同；视频能力单列，是为了视频前端的判据不跟着 panfrost 的口径走。
+d3d10umd_have_panfrost = with_gallium_panfrost and with_panthor_win
+d3d10umd_have_vcodec = d3d10umd_have_panfrost
+# panfrost v10 格式表的读取（D3D9PanSupport、SimPan10Supported）经 C 桥
+# PanFormatBridge.c：它直接包含 pan_format.h，按真结构读表；其余档编
+# PanFormatBridgeNone.c（恒返回 false）。两份由下面同一个条件二选一，不靠链接器兜底。
+# 同一条件下定义前端的能力宏 D3D10UMD_HAVE_PANFROST（与 targets/d3d10umd 给 DLL
+# 定义的同名宏条件相同）；前端不用根 meson.build 按 gallium-drivers 拼出的全局宏
+# （-DHAVE_@0@），那个宏不看 with_panthor_win。
+_pan_format_bridge_sources = []
+_panfrost_stub_sources = []
+if d3d10umd_have_panfrost
+  _pan_format_bridge_sources += ['common/PanFormatBridge.c']
+  _c_args_d3d10umd += ['-DD3D10UMD_HAVE_PANFROST']
+  # 拷贝程序的编译、排版与登记载荷在与 D3D12 用户态驱动共用的静态库
+  # libpanfrost_present_kit（src/panfrost/present_kit/），本前端只做分配与登记。
+  _present_kit_sources += ['common/PresentKit.cpp']
+  _present_kit_deps += [idep_nir, idep_pan_packers, idep_panfrost_present_kit]
   # 资源级让出与收回（DxgiFns.cpp 的 _OfferResources /
   # _ReclaimResources 调 panfrost_resource_offer / _reclaim）。条件与上面相同：
   # 有这两个入口的 panfrost 库只在这一档里编，inc_panfrost 也只在这一档里给。
-  # 单列一个名字：这条路不用交帧拷贝程序，软件档两个都不编。
-  _c_args_d3d10umd += ['-DD3D10UMD_HAVE_PANFROST_OFFER']
+  # 让出与收回也按 D3D10UMD_HAVE_PANFROST。
+else
+  _pan_format_bridge_sources += ['common/PanFormatBridgeNone.c']
+  # 前端各 .cpp 直接调的 panfrost 与 kmod 入口（panfrost_*、pan_wddm_*）在这一档
+  # 没有提供方：DLL 只在上面的条件下链 driver_panfrost，kmod 库经它传递进来，两类
+  # 入口同有同无。PanfrostStubs.c 以真入口的名字给空实现，只在这里编入；上面那一档
+  # 不编它，真入口缺了就链接失败，不靠链接器的别名兜底悄悄落到空实现。
+  # 下面链 libd3d10umd 的单测条件只看 with_gallium_panfrost：Windows 上带 gallium
+  # panfrost 的档都开着 panthor-win（不开时 kmod 库只编 DRM 后端，要 libdrm，编不过），
+  # 测试走的总是上面那一档，用真入口，不加桩。
+  _panfrost_stub_sources += ['common/PanfrostStubs.c']
+endif
+if d3d10umd_have_vcodec
   # 解码器建毁用寄存器库布局与私有表初始化（见上）。
   # 解码器公共层在本档里是静态库 rkvcore（src/rockchip/vcore）：本前端的接点表实现在
   # VideoCoreDecodeOps.cpp，公共层的实体在 rkvcore 里。IEP2 的写表库与会话（rkiep2）
@@ -68,80 +97,80 @@ endif
 # 只有一处（D3D9NineShader.c 里未用的函数 nine_ureg_dst_register，见
 # D9-SHD-XLAT），此后只减少。文件在 DLL 里编、由 DLL 链接，不单独编译核对。
 _d3d9_sources = files(
-  'D3D9Adapter.cpp',
-  'D3D9Common.cpp',
-  'D3D9Crypto.cpp',
-  'D3D9Draw.cpp',
-  'D3D9HeapCheck.cpp',
-  'D3D9Mpo.cpp',
-  'D3D9NineShader.c',
-  'D3D9Query.cpp',
-  'D3D9Resource.cpp',
-  'D3D9ShaderTranslate.cpp',
-  'D3D9State.cpp',
+  'd3d9/D3D9Adapter.cpp',
+  'd3d9/D3D9Common.cpp',
+  'd3d9/D3D9Crypto.cpp',
+  'd3d9/D3D9Draw.cpp',
+  'd3d9/D3D9HeapCheck.cpp',
+  'd3d9/D3D9Mpo.cpp',
+  'd3d9/D3D9NineShader.c',
+  'd3d9/D3D9Query.cpp',
+  'd3d9/D3D9Resource.cpp',
+  'd3d9/D3D9ShaderTranslate.cpp',
+  'd3d9/D3D9State.cpp',
 )
 
 libd3d10umd = static_library(
   'd3d10umd',
   files(
     'Adapter.cpp',
-    'CommandList.cpp',
-    'Compute.cpp',
-    'DcMap.cpp',
-    'DcRecord.cpp',
+    'd3d11/CommandList.cpp',
+    'd3d11/Compute.cpp',
+    'd3d11/DcMap.cpp',
+    'd3d11/DcRecord.cpp',
     'Debug.cpp',
-    'DeferredContext.cpp',
+    'd3d11/DeferredContext.cpp',
     'Device.cpp',
-    'DeviceFuncsWddm.cpp',
-    'DeviceLock.cpp',
+    'd3d11/DeviceFuncsWddm.cpp',
+    'common/DeviceLock.cpp',
     'Draw.cpp',
     'DxgiFns.cpp',
-    'MpoKernel.cpp',
+    'common/MpoKernel.cpp',
     'Format.cpp',
     'InputAssembly.cpp',
     'OutputMerger.cpp',
     'Query.cpp',
     'Rasterizer.cpp',
     'Resource.cpp',
-    'Rotate.cpp',
+    'd3d11/Rotate.cpp',
     'Shader.cpp',
-    'ShaderCache.cpp',
+    'd3d11/ShaderCache.cpp',
     'ShaderDump.cpp',
-    'SharedSync.cpp',
-    'Tiled.cpp',
-    'Uav.cpp',
-    'VideoB10.cpp',
-    'VideoCaps.cpp',
-    'VideoCore.cpp',
-    'VideoCoreDecodeOps.cpp',
-    'VideoCoreDeint.cpp',
-    'VideoCoreVp.cpp',
-    'VideoCoreVpHw.cpp',
-    'VideoCrypto.cpp',
-    'VideoDecoder.cpp',
-    'VideoFuncs.cpp',
-    'VideoProcessor.cpp',
-    'VideoProcessorBlt.cpp',
-    'VideoResource.cpp',
-    'VideoSubmit.cpp',
-    'D3D9VideoCaps.cpp',
-    'D3D9VideoDecode.cpp',
-    'D3D9VideoProcess.cpp',
-    'D3D9VideoResource.cpp',
+    'common/SharedSync.cpp',
+    'd3d11/Tiled.cpp',
+    'd3d11/Uav.cpp',
+    'video/VideoB10.cpp',
+    'video/VideoCaps.cpp',
+    'video/VideoCore.cpp',
+    'video/VideoCoreDecodeOps.cpp',
+    'video/VideoCoreDeint.cpp',
+    'video/VideoCoreVp.cpp',
+    'video/VideoCoreVpHw.cpp',
+    'video/VideoCrypto.cpp',
+    'video/VideoDecoder.cpp',
+    'video/VideoFuncs.cpp',
+    'video/VideoProcessor.cpp',
+    'video/VideoProcessorBlt.cpp',
+    'video/VideoResource.cpp',
+    'video/VideoSubmit.cpp',
+    'video/D3D9VideoCaps.cpp',
+    'video/D3D9VideoDecode.cpp',
+    'video/D3D9VideoProcess.cpp',
+    'video/D3D9VideoResource.cpp',
     'ShaderParse.c',
     'ShaderTGSI.c',
-    'ShaderTGSI_cs.c',
-    'ShaderTGSI_hs.c',
-    'ShaderTGSI_iface.c',
-    'ShaderTGSI_sm5.c',
-    'ShaderTGSI_uav.c',
+    'd3d11/ShaderTGSI_cs.c',
+    'd3d11/ShaderTGSI_hs.c',
+    'd3d11/ShaderTGSI_iface.c',
+    'd3d11/ShaderTGSI_sm5.c',
+    'd3d11/ShaderTGSI_uav.c',
     'D3DKMT.cpp',
-    'X3Smoke.cpp',
-  ) + _present_kit_sources + _d3d9_sources,
+    'common/X3Smoke.cpp',
+  ) + _present_kit_sources + _pan_format_bridge_sources + _panfrost_stub_sources + _d3d9_sources,
   c_args : _c_args_d3d10umd,
   cpp_args : _c_args_d3d10umd,
   include_directories : [
-    inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
+    inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk,
     # 视频前端公共层（src/rockchip/vcore）的纯逻辑头：视频一侧的 .cpp 与 D3D9 的
     # 视频头包含它们。按相对路径给，软件档（不进 rockchip 子目录）也有。
     include_directories('../../../rockchip/vcore'),
@@ -159,7 +188,7 @@ libd3d10umd = static_library(
     # （根 meson.build 的 shim_dir，由 panthor-win-shim-dir 给）。arm64 档经
     # panfrost 的 -I 取到，软件档没有这条，故在本目标单独给。
     include_directories(shim_inc_dir),
-  ] + (with_gallium_panfrost and with_panthor_win ? [inc_panfrost] : []),
+  ] + (d3d10umd_have_panfrost ? [inc_panfrost] : []),
   # Compute.cpp 交计算状态：panfrost 走 NIR（tgsi_to_nir，
   # 头文件由 idep_nir 给；tgsi_to_nir 本体在 libgallium 里，DLL 链接时取到），
   # 软件屏交 TGSI。两种都在这个依赖下编得过。
@@ -188,7 +217,7 @@ if with_gallium_panfrost and host_machine.cpu_family() == 'x86_64'
     'd3d10umd_stereo_primary',
     executable(
       'd3d10umd_stereo_primary_test',
-      files('StereoPrimary_test.cpp') + [stereo_s3d_calc],
+      files('d3d11/StereoPrimary_test.cpp') + [stereo_s3d_calc],
       c_args : _c_args_d3d10umd,
       cpp_args : _c_args_d3d10umd,
       include_directories : [inc_d3d10umd],
@@ -202,10 +231,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_shader',
     executable(
       'd3d10umd_shader_test',
-      files('ShaderTGSI_test.c', 'ShaderTestHarness.c'),
+      files('d3d11/ShaderTGSI_test.c', 'd3d11/ShaderTestHarness.c'),
       c_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
@@ -219,10 +248,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_shader_sm5',
     executable(
       'd3d10umd_shader_sm5',
-      files('ShaderSM5_test.c', 'ShaderTestHarness.c'),
+      files('d3d11/ShaderSM5_test.c', 'd3d11/ShaderTestHarness.c'),
       c_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
@@ -240,10 +269,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_video_core',
     executable(
       'd3d10umd_video_core_test',
-      files('VideoCore_test.cpp'),
+      files('video/VideoCore_test.cpp'),
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
         include_directories('../../../rockchip/vcore'),
         # VideoCoreVp.h 含 vcore_rga3_route.h（交 RGA3 的原因码个数与库的请求）；
         # 库的头在本目录，经 libd3d10umd 的依赖取不到（那只给库自身）。
@@ -264,10 +293,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_video_caps',
     executable(
       'd3d10umd_d3d9_video_caps_test',
-      files('D3D9VideoCaps_test.cpp'),
+      files('video/D3D9VideoCaps_test.cpp'),
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
         include_directories('../../../rockchip/vcore'),
       ],
     ),
@@ -285,10 +314,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_video_state',
     executable(
       'd3d10umd_d3d9_video_state_test',
-      files('D3D9VideoState_test.cpp'),
+      files('video/D3D9VideoState_test.cpp'),
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
         include_directories('../../../rockchip/vcore'),
       ],
       dependencies : _d3d10umd_vcodec_deps,
@@ -303,10 +332,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_shader_cb_size',
     executable(
       'd3d10umd_shader_cb_size_test',
-      files('ShaderCbSize_test.cpp'),
+      files('d3d11/ShaderCbSize_test.cpp'),
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
@@ -320,12 +349,31 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_debug',
     executable(
       'd3d10umd_debug_test',
-      files('Debug_test.cpp'),
+      files('common/Debug_test.cpp'),
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
+    ),
+    suite : ['d3d10umd', 'd3d10umd-common'],
+  )
+
+  # 软件档的空实现（PanfrostStubs.c）：本档不编进 libd3d10umd，这里单独编一份。
+  # 测试先包含 gallium panfrost 与 kmod 的真头再包含它，照抄的原型与真头不一致即
+  # 编译失败；再逐个核空实现的返回值与出参清零。不链 driver_panfrost（同名真入口
+  # 会重复定义）。
+  test(
+    'd3d10umd_panfrost_stubs',
+    executable(
+      'd3d10umd_panfrost_stubs_test',
+      files('common/PanfrostStubs_test.c'),
+      c_args : _c_args_d3d10umd,
+      include_directories : [
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_panfrost,
+        include_directories('../../drivers/panfrost'),
+      ],
+      dependencies : [idep_nir, idep_mesautil, idep_pan_packers, libpanfrost_model_dep],
     ),
     suite : ['d3d10umd', 'd3d10umd-common'],
   )
@@ -338,9 +386,9 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_heapcheck',
     executable(
       'd3d10umd_d3d9_heapcheck_test',
-      files('D3D9HeapCheck_test.cpp', 'TargetScreenStub.c'),
+      files('d3d9/D3D9HeapCheck_test.cpp', 'd3d9/TargetScreenStub.c'),
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
@@ -356,10 +404,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_pipe_lock',
     executable(
       'd3d10umd_d3d9_pipe_lock_test',
-      files('D3D9PipeLock_test.cpp', 'TargetScreenStub.c'),
+      files('d3d9/D3D9PipeLock_test.cpp', 'd3d9/TargetScreenStub.c'),
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
         include_directories('../../drivers/panfrost'),
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
@@ -376,11 +424,11 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_wrap_gs',
     executable(
       'd3d10umd_d3d9_wrap_gs_test',
-      files('D3D9WrapGs_test.cpp', 'ShaderTestHarness.c'),
+      files('d3d9/D3D9WrapGs_test.cpp', 'd3d11/ShaderTestHarness.c'),
       c_args : _c_args_d3d10umd,
       cpp_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],
@@ -394,10 +442,10 @@ if with_tests and with_gallium_panfrost
     'd3d10umd_d3d9_nine_shader',
     executable(
       'd3d10umd_d3d9_nine_shader_test',
-      files('D3D9NineShader_test.c', 'ShaderTestHarness.c'),
+      files('d3d9/D3D9NineShader_test.c', 'd3d11/ShaderTestHarness.c'),
       c_args : _c_args_d3d10umd,
       include_directories : [
-        inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
+        inc_d3d10umd, inc_include, inc_src, inc_gallium, inc_gallium_aux, inc_winddk, inc_panfrost,
       ],
       link_with : [libd3d10umd, libgalliumvl, libgallium],
       dependencies : [idep_nir, idep_mesautil, idep_mesautilformat, driver_panfrost],

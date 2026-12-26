@@ -118,7 +118,8 @@ d3d12_resource_link(struct d3d12_resource *resource, struct d3d12_heap *heap,
  * 分配先前由建堆入口设成堆的句柄，这里改为资源的驱动句柄，log 里因此不再出现一块
  * 独立的堆记录。放置资源（with_heap 为假）不碰分配的属主：它在资源对象里挂一条
  * 自己的 Packed 记录，属主是本对象，分配句柄与偏移取所在堆，Size 是资源在堆里的
- * 分配大小（与 pfnCheckResourceAllocationInfo 对同一描述的回答相同）。
+ * 分配大小（通常与 pfnCheckResourceAllocationInfo 对同一描述的回答相同；页大小的
+ * 堆上按 d3d12_resource_placement_fit_size 截到堆的剩余部分）。
  *
  * 调用点在每个建出路径的 d3d12_resource_link 之后；失败的路径不调。后端没有属主
  * 一项（只编前端库的构建）时只挂放置资源的记录。 */
@@ -415,23 +416,42 @@ d3d12_resource_create(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap,
    tight = d3d12_resource_rules_tight(desc);
    size = d3d12_resource_placement_size(desc);
    alignment = d3d12_resource_placement_alignment(desc);
+   /* 页大小的堆（OpenExistingHeapFromAddress、跨适配器堆）上 Width 放得下、取整后
+    * 放不下时，分配大小截到堆的剩余部分；拷贝与解析按 resource->size 核对范围，
+    * 截短后不越过堆的 VkBuffer。 */
+   size = d3d12_resource_placement_fit_size(offset, size, desc->Width,
+                                            d3d12_heap_byte_size(heap));
 
    if (!d3d12_resource_placement_valid(
           offset, size, alignment,
           d3d12_resource_placement_category(desc),
           heap_desc->Flags, d3d12_heap_byte_size(heap), &err)) {
+      /* 对齐与堆的 Flags 不合格是入参错，回 E_INVALIDARG。偏移与对齐都合格、只是
+       * 放不下时回 E_OUTOFMEMORY，与打开路径同码：运行时交下放置之前已按它对堆
+       * 的看法核对过大小，走到这里只能是两边对堆大小的看法不同（例如打开的堆
+       * 驱动这边按页取整、运行时那边按 64 KiB），而 CResource 的
+       * ProcessDriverErrors(1) 只放过 S_OK 与 E_OUTOFMEMORY，E_INVALIDARG 会被
+       * 运行时转成移除设备（DXGI_ERROR_DRIVER_INTERNAL_ERROR，见
+       * d3d12_resource_rules.h 对加速结构缓冲的说明）。 */
+      const bool no_room =
+         (offset & (alignment - 1)) == 0 &&
+         !d3d12_resource_placement_fits(offset, size,
+                                        d3d12_heap_byte_size(heap));
+      const HRESULT hr = no_room ? E_OUTOFMEMORY : E_INVALIDARG;
+
       D3D12_LOG_ONCE(err.field,
                      "pfnCreateHeapAndResource: buffer placement rejected: "
                      "%s=%llu (%s), Width=%llu, heap=%p size=%llu, hHeap=%p, "
-                     "ReuseBufferGPUVA.BaseAddress.UMD.hResource=%p, return "
-                     "E_INVALIDARG (0x80070057)",
+                     "ReuseBufferGPUVA.BaseAddress.UMD.hResource=%p, return %s",
                      err.field, err.value, err.reason,
                      (unsigned long long)desc->Width, (void *)heap,
                      (unsigned long long)d3d12_heap_byte_size(heap),
                      hHeap.pDrvPrivate,
                      desc->ReuseBufferGPUVA.BaseAddress.UMD.hResource
-                        .pDrvPrivate);
-      return E_INVALIDARG;
+                        .pDrvPrivate,
+                     no_room ? "E_OUTOFMEMORY (0x8007000e)"
+                             : "E_INVALIDARG (0x80070057)");
+      return hr;
    }
 
    /* 放缓冲的堆在整块内存上建好了 VkBuffer。放置校验已确认堆的 Flags 含

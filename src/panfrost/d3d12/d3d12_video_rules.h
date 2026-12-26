@@ -60,8 +60,9 @@ static const char *const d3d12_video_switch_names[D3D12_VIDEO_SWITCH_COUNT] = {
 
 /* 一次开关读数的种类：D3D12 一侧的 C 镜像，取值与公共层 VideoCaps.h 的
  * SwitchKind 逐项相同（d3d12_video_facts.cpp 用 static_assert 核对）。判定与
- * 短词不在这里：SwitchKindFromRead / SwitchKindText 在公共层，C 外壳的
- * vcore_c_switch_on 判"存在且为 1 才开"。 */
+ * 短词不在这里：SwitchKindFromRead 在 d3d10umd 的 VideoCapsWire.h（读数类型属于
+ * d3d10umd），SwitchKindText 在公共层；C 外壳的 vcore_c_switch_on 判"存在且为
+ * 1 才开"。 */
 enum d3d12_video_switch_kind {
    D3D12_VIDEO_SWITCH_ON = 0,          /* 读到 REG_DWORD = 1 */
    D3D12_VIDEO_SWITCH_OFF_VALUE = 1,   /* 读到 REG_DWORD，取值不是 1 */

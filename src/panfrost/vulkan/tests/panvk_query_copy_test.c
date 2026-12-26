@@ -722,9 +722,6 @@ test_timestamp_copy_reads_only_written_slots(void)
  * report slots (VT/FRAG/COMPUTE/ts_info) on COMPUTE while leaving VT/FRAG
  * streams empty; the intermediate buffer bytes past the 32-byte report stay
  * untouched and the runtime ts_info mask selects the result. */
-void panvk_per_arch(cmd_copy_timestamp_report_slots_for_test)(
-   struct panvk_cmd_buffer *cmd, struct panvk_query_pool *pool,
-   uint32_t first_query, uint32_t query_count, uint64_t intermediate_addr);
 
 #define COPY_CODE_WORDS 2048
 #define COPY_REPORT_ADDR 0x4000u

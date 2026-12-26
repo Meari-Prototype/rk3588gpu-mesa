@@ -15,7 +15,7 @@
  * 派发，输出写进顶点输出缓冲。poly 胶水与内部直通几何着色器的生成器在
  * src/panfrost/compiler 的 pan_nir_poly.c，与 PanVK 共用。
  *
- * 绘制（本文件末尾一节与 pan_cmdstream.c 的 panfrost_gs_draw_vbo）照 Asahi 直接绘制的
+ * 绘制（本文件末尾一节与 pan_cmdstream_gs.c 的 panfrost_gs_draw_vbo）照 Asahi 直接绘制的
  * 写法（agx_state.c 的 agx_batch_geometry_params）与 PanVK（csf/panvk_vX_cmd_gs.c）：
  *   - 输入装配在 GPU 上按原拓扑做：带索引时 poly_vertex_params 直接指应用的索引缓冲
  *     （index_buffer、index_size_B、index_buffer_range_el），软件顶点变体按索引取顶点，
@@ -51,6 +51,7 @@
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_prim.h"
+#include "panfrost/lib/pan_gs_draw.h"
 #include "pan_bo.h"
 #include "pan_compiler.h"
 #include "pan_context.h"
@@ -627,7 +628,9 @@ panfrost_create_gs_state(struct pipe_context *pctx,
    return pan_gs_create_state(pctx, cso, false, 0);
 }
 
-void *
+/* 同 create_gs_state，rast 程序预编前记上掩码。经 panfrost_sw_geom_ops 给
+ * pan_shader.c 的 panfrost_create_shader_state_mirrored 调。 */
+static void *
 panfrost_gs_create_state_mirrored(struct pipe_context *pctx,
                                   const struct pipe_shader_state *cso,
                                   uint32_t register_mirrors)
@@ -672,7 +675,7 @@ panfrost_delete_gs_state(struct pipe_context *pctx, void *hwcso)
  * 流输出来源的 CSO 上：几何着色器的 CSO，或只做流输出时顶点着色器的 CSO（前端用
  * 顶点着色器字节码建的只做流输出对象）。gallium 的 pipe_shader_state 没有这个字段，
  * d3d10umd 的 CreateGeometryShaderWithStreamOutput11_1 在建完状态后调这个补记（声明在
- * d3d10umd/Shader.cpp，按"DLL 链了 panfrost"的编译开关）。顶点着色器来源的取值在
+ * pan_wddm_frontend.h）。顶点着色器来源的取值在
  * 取内部直通几何着色器时照抄过去（pan_gs_passthrough_get），之后两种来源同一条路：
  * panfrost_gs_plan_upload 把它放进顶点参数缓冲的保留字（poly_vertex_params::_pad），
  * 多流的 rast 程序从那里选送光栅化的流；不在程序写到的流中时（含 ~0u）这一笔按
@@ -687,9 +690,21 @@ panfrost_gs_set_rasterized_stream(struct panfrost_uncompiled_shader *gs_state,
    gs_state->rasterized_stream = stream;
 }
 
+/* 给 pan_shader.c 的三个入口（pan_context.h 的 struct panfrost_sw_geom_ops）。 */
+static const struct panfrost_sw_geom_ops pan_gs_sw_geom_ops = {
+   .vs_sw_nir = panfrost_gs_vs_sw_nir,
+   .compile_vs_sw = panfrost_gs_compile_vs_sw,
+   .create_state_mirrored = panfrost_gs_create_state_mirrored,
+};
+
 void
 panfrost_gs_context_init(struct pipe_context *pctx)
 {
+   /* 入口表不论开关都装上：RK_GS=0 与 v10 以下时 create_state_mirrored 自己返回
+    * NULL，另两个在 pan_shader.c 里被 gs_enabled、so->vs_sw_nir 的判定挡住，行为与
+    * 直接调用时相同 */
+   pan_context(pctx)->sw_geom_ops = &pan_gs_sw_geom_ops;
+
    /* GS 默认打开（v10+），RK_GS=0 时三个钩子留空：d3d10umd 判空后对真 GS 回
     * E_OUTOFMEMORY（Shader.cpp），与不支持几何着色器时的行为相同 */
    if (!pan_screen(pctx->screen)->gs_enabled)
@@ -870,7 +885,7 @@ pan_gs_skip(enum pan_gs_skip why, const struct pipe_draw_info *info,
  * 整笔不画：几何链的输入装配按几何着色器的声明取顶点，邻接声明要多两个顶点，会
  * 读到顶点输出缓冲的行之外。
  *
- * 两处调用：接细分的绘制在派发细分链之前先判一次（pan_cmdstream.c 的
+ * 两处调用：接细分的绘制在派发细分链之前先判一次（pan_cmdstream_tess.c 的
  * panfrost_tess_draw_vbo，两边都在 CPU 上，不符的绘制因此不派发任何一段），几何链
  * 的计划入口再判一次（panfrost_gs_plan_init，作为最后的处理）。原因与取值只在函数里
  * 写一处：对象是两个图元，限频头 4 次之后每 1024 次。 */
@@ -1573,24 +1588,13 @@ panfrost_gs_plan_init(struct panfrost_context *ctx,
          return false;
 
       /* rast 绘制的数量（poly_gs_rast_vertices / poly_gs_rast_instances）。按 64 位
-       * 核对不回绕：poly_geometry_params_set_draw 在 32 位里算同样的数 */
-      switch (gi->shape) {
-      case POLY_GS_SHAPE_DYNAMIC_INDEXED:
-      case POLY_GS_SHAPE_STATIC_PER_INSTANCE:
-         rast_count = (uint64_t)gi->max_indices * p->prims;
-         break;
-      default: /* STATIC_INDEXED、STATIC_PER_PRIM：每个输入图元一个硬件实例 */
-         rast_count = gi->max_indices;
-         break;
-      }
-      if (gi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         rast_instances = 1;
-         rast_count *= p->instances;
-      } else if (gi->shape == POLY_GS_SHAPE_STATIC_PER_INSTANCE) {
-         rast_instances = p->instances;
-      } else {
-         rast_instances = (uint64_t)p->prims * p->instances;
-      }
+       * 核对不回绕：poly_geometry_params_set_draw 在 32 位里算同样的数。与 PanVK
+       * 同一算式（pan_gs_draw.h）；STATIC_INDEXED、STATIC_PER_PRIM 每个输入图元一个
+       * 硬件实例 */
+      rast_count = pan_gs_rast_vertices64(gi->shape, gi->max_indices, p->prims,
+                                          p->instances);
+      rast_instances = pan_gs_rast_instances64(gi->shape, gi->max_indices,
+                                               p->prims, p->instances);
 
       /* GS 静态地一个顶点都不输出：没有东西要光栅化 */
       if (!rast_count)
@@ -1626,18 +1630,18 @@ panfrost_gs_plan_init(struct panfrost_context *ctx,
                       ALIGN_POT(p->count_bytes, 16) +
                       ALIGN_POT(p->unroll_bytes, 16);
 
-      /* 动态拓扑的索引值 = ((实例 << ⌈log2 图元数⌉) + 图元) × pot(vertices_out) + i
-       *（poly_nir_lower_gs.c calc_unrolled_index_id），要放得进 32 位 */
-      uint64_t index_span = 0;
-      if (gi->shape == POLY_GS_SHAPE_DYNAMIC_INDEXED) {
-         unsigned vout = gso->nir->info.gs.vertices_out *
-                         MAX2(gso->nir->info.gs.invocations, 1);
-         index_span = ((uint64_t)1 << util_logbase2_ceil(p->prims)) *
-                      util_next_power_of_two(MAX2(vout, 1)) *
-                      util_next_power_of_two(p->instances);
-      }
+      /* rast 的索引数与动态拓扑的索引值都要放得进 32 位。索引值上界与 PanVK 同一
+       * 算式（pan_gs_draw.h 的 pan_gs_rast_indices_fit、pan_gs_index_value_end64），
+       * 包含流号乘数：索引值 = ((实例 << ⌈log2 图元数⌉) + 图元) ×
+       * index_value_stride + i（poly_nir_lower_gs.c calc_unrolled_index_id，
+       * index_value_stride = pot(vertices_out × invocations) × 流号乘数），最大值不能
+       * 等于重启值 0xffffffff */
+      uint64_t fit_value = 0;
 
-      if (rast_count > UINT32_MAX || index_span > (1ull << 32) ||
+      if (pan_gs_rast_indices_fit(gi->shape, gi->max_indices,
+                                  gi->index_value_stride, p->prims,
+                                  p->instances,
+                                  &fit_value) != PAN_GS_INDEX_FIT_OK ||
           p->input_primitives > UINT32_MAX || p->atomic_bytes > UINT32_MAX ||
           p->heap_bytes + ALIGN_POT(p->atomic_bytes, 16) >
              PANFROST_GS_HEAP_SIZE) {
@@ -1732,6 +1736,143 @@ bool
 panfrost_gs_heap_fits(struct panfrost_batch *batch, uint64_t bytes)
 {
    return (uint64_t)batch->gs.heap_used + bytes <= PANFROST_GS_HEAP_SIZE;
+}
+
+/* ---- 细分链与动态几何绘制共用的每批 heap ---- */
+
+/* 本批的细分 heap 描述符：第一次调用时建，返回描述符与缓冲基址的 GPU 地址。
+ * desc 填进 poly_tess_params::heap，base 填进 poly_tess_params::patch_coord_buffer
+ *（域点按 base + coord_allocs[patch] 取）。
+ *
+ * 描述符在批内存池里，基址为上下文那块缓冲、bottom 为 0、size 为整块；本批的细分
+ * 绘制共用它，GPU 依次往后分。建描述符时同时把这块缓冲按写访问记在批次上：后一个
+ * 批次的细分内核开始写之前，前一个批次读它的工作已经完成（依据写在 design.md 的
+ * "批次先后"一节）。线程栈不在这里计入：本笔所需的线程栈由绘制接线在第一个作业
+ * 派发之前经 pan_csf.c 的 csf_tess_take_stack 一次取块。
+ *
+ * 缓冲无法创建或批内存池分配失败时返回 false 并写原因，调用方不派发。
+ *
+ * 函数名沿用细分的叫法（它管的是 ctx->tess.heap，声明在 pan_context.h）：细分链
+ * （pan_tess.c）与数量在 GPU 上的几何绘制（本文件的 panfrost_gs_plan_upload）都从
+ * 这块 heap 分，定义放在本文件，pan_gs.c 不调 pan_tess.c。 */
+bool
+panfrost_tess_batch_heap(struct panfrost_batch *batch, uint64_t *desc,
+                         uint64_t *base)
+{
+   struct panfrost_context *ctx = batch->ctx;
+
+   *desc = 0;
+   *base = 0;
+
+   if (!batch->tess.heap_desc) {
+      /* 上下文一块只给 GPU 用的缓冲：细分内核在 GPU 上从它分域点与 u32 索引。
+       * 各批共用这一块（每批的描述符把 bottom 归 0），批次先后由下面的写访问记录
+       * 串起来。 */
+      if (!ctx->tess.heap) {
+         ctx->tess.heap =
+            pipe_buffer_create(ctx->base.screen, PIPE_BIND_GLOBAL,
+                               PIPE_USAGE_DEFAULT, PANFROST_TESS_HEAP_SIZE);
+         if (!ctx->tess.heap) {
+            /* 拒绝写原因：对象（细分 heap）、字段与取值（字节数、批次序号） */
+            static unsigned fail_counter;
+            const unsigned nfail = p_atomic_inc_return(&fail_counter);
+            if (nfail <= 16 || (nfail % 64) == 0) {
+               mesa_loge("panfrost: tessellation heap NOT created (failure %u):"
+                         " pipe_buffer_create returned no buffer for %u bytes"
+                         " (batch #%llu); tessellation draws in this context"
+                         " are skipped",
+                         nfail, PANFROST_TESS_HEAP_SIZE,
+                         (unsigned long long)batch->seqnum);
+            }
+            return false;
+         }
+      }
+
+      struct panfrost_bo *heap_bo = pan_resource(ctx->tess.heap)->bo;
+
+      /* 每批一个新的描述符，放在批内存池里：基址为这块缓冲、bottom 归 0、size
+       * 取整块。GPU 从 bottom 往后分，本批的细分绘制共用它。 */
+      struct pan_ptr T =
+         pan_pool_alloc_aligned(&batch->pool.base, sizeof(struct poly_heap), 16);
+      if (!T.cpu) {
+         static unsigned fail_counter;
+         const unsigned nfail = p_atomic_inc_return(&fail_counter);
+         if (nfail <= 16 || (nfail % 64) == 0) {
+            mesa_loge("panfrost: tessellation heap descriptor NOT allocated"
+                      " (failure %u): batch #%llu has no room for the %zu-byte"
+                      " descriptor; tessellation draws in this batch are"
+                      " skipped",
+                      nfail, (unsigned long long)batch->seqnum,
+                      sizeof(struct poly_heap));
+         }
+         return false;
+      }
+
+      const struct poly_heap heap = {
+         .base = heap_bo->ptr.gpu,
+         .bottom = 0,
+         .size = PANFROST_TESS_HEAP_SIZE,
+      };
+      memcpy(T.cpu, &heap, sizeof(heap));
+
+      /* 批次按写访问记这块缓冲：交出本批之前等前一个批次读它的工作完成，之后
+       * 才轮到本批的细分内核往后分。依据见 dispatch-chain/design.md 的"批次先后"
+       * 一节（panfrost_batch_write_bo → 提交时的 BO 同步点）。 */
+      panfrost_batch_write_bo(batch, heap_bo, MESA_SHADER_VERTEX);
+
+      batch->tess.heap_desc = T.gpu;
+      batch->tess.heap_desc_cpu = T.cpu;
+      batch->tess.draws = 0;
+
+      /* 诊断登记：描述符随批次的池一起释放，另持一份池 BO 的引用，flush 交出
+       * 批次之后还能读 bottom 的溢出位。池 BO 拿不到时（调试选项把对象放进单独
+       * 的 BO）不登记，原因写一行。 */
+      if (ctx->tess.debug & PANFROST_TESS_DEBUG_OVERFLOW) {
+         struct panfrost_bo *pool_bo = batch->pool.transient_bo;
+
+         if (pool_bo) {
+            struct pan_tess_heap_diag e = {
+               .bo = pool_bo,
+               .desc = T.cpu,
+               .batch_seqnum = batch->seqnum,
+               .heap_size = PANFROST_TESS_HEAP_SIZE,
+            };
+
+            panfrost_bo_reference(pool_bo);
+            util_dynarray_append(&ctx->tess.diag, e);
+            batch->tess.diag_slot =
+               util_dynarray_num_elements(&ctx->tess.diag,
+                                          struct pan_tess_heap_diag);
+         } else {
+            static unsigned skip_counter;
+            const unsigned nskip = p_atomic_inc_return(&skip_counter);
+            if (nskip <= 16 || (nskip % 64) == 0) {
+               mesa_logw("panfrost: tessellation heap overflow is NOT read back"
+                         " for batch #%llu (failure %u): the descriptor is not"
+                         " in the batch pool's transient BO",
+                         (unsigned long long)batch->seqnum, nskip);
+            }
+         }
+      }
+   }
+
+   batch->tess.draws++;
+
+   /* 诊断行按 flush 时的笔数、补丁数与累计上界写，登记的那一条跟着更新 */
+   if (batch->tess.diag_slot &&
+       batch->tess.diag_slot <=
+          util_dynarray_num_elements(&ctx->tess.diag, struct pan_tess_heap_diag)) {
+      struct pan_tess_heap_diag *e =
+         util_dynarray_element(&ctx->tess.diag, struct pan_tess_heap_diag,
+                               batch->tess.diag_slot - 1);
+      e->draws = batch->tess.draws;
+      e->patches = batch->tess.patches;
+      e->bound = batch->tess.bound_used;
+   }
+
+   *desc = batch->tess.heap_desc;
+   *base = pan_resource(ctx->tess.heap)->bo->ptr.gpu;
+   return true;
 }
 
 /* 从每批 heap 上按 16 字节对齐切一块（CPU 端顺序分配）。poly_heap 描述符的 bottom

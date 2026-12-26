@@ -67,58 +67,8 @@
 #include "d3d12_video_dec.h"
 #include "d3d12_video_enc.h"
 #include "d3d12_video_exec.h"
+#include "d3d12_video_list.h"
 #include "d3d12_video_vp.h"
-
-/* 解码与编码两张表的公共项与列表一级的永久桩（d3d12_video_list_cmds.c）。
- * 三张视频命令列表表的成员原型各不相同，声明照 WDK 头的成员类型逐项写；这三张
- * 表之外的代码不调这些入口，因此声明只放在本文件。 */
-void APIENTRY
-d3d12_video_list_cmd_close(D3D12DDI_HCOMMANDLIST hCommandList);
-void APIENTRY
-d3d12_video_list_cmd_reset(D3D12DDI_HCOMMANDLIST hCommandList,
-                           const D3D12DDIARG_RESETCOMMANDLIST_0040 *pArgs);
-void APIENTRY
-d3d12_video_list_cmd_discard_resource(
-   D3D12DDI_HCOMMANDLIST hCommandList, D3D12DDI_HRESOURCE hDrvResource,
-   const D3D12DDIARG_DISCARD_RESOURCE_0003 *pArgs);
-void APIENTRY
-d3d12_video_list_cmd_set_marker(D3D12DDI_HCOMMANDLIST hCommandList,
-                                UINT64 marker);
-void APIENTRY
-d3d12_video_list_cmd_resource_barrier(
-   D3D12DDI_HCOMMANDLIST hCommandList, UINT Count,
-   const D3D12DDIARG_RESOURCE_BARRIER_0022 *pBarriers);
-void APIENTRY
-d3d12_video_list_cmd_barrier(D3D12DDI_HCOMMANDLIST hCommandList,
-                             UINT32 NumBarriers,
-                             const D3D12DDIARG_BARRIER_0094 *pBarriers);
-void APIENTRY
-d3d12_video_list_cmd_set_protected_resource_session(
-   D3D12DDI_HCOMMANDLIST hCommandList,
-   D3D12DDI_HPROTECTEDRESOURCESESSION_0030 hProtectedResourceSession);
-HRESULT APIENTRY
-d3d12_video_list_cmd_initialize_video_extension_command(
-   D3D12DDI_HCOMMANDLIST hCommandList,
-   D3D12DDI_HVIDEOEXTENSIONCOMMAND_0063 hDrvVideoExtensionCommand,
-   const void *pInitializationParameters,
-   SIZE_T InitializationParametersSizeInBytes);
-HRESULT APIENTRY
-d3d12_video_list_cmd_execute_video_extension_command(
-   D3D12DDI_HCOMMANDLIST hCommandList,
-   D3D12DDI_HVIDEOEXTENSIONCOMMAND_0063 hDrvVideoExtensionCommand,
-   const void *pExecutionParameters,
-   SIZE_T ExecutionParametersSizeInBytes);
-void APIENTRY
-d3d12_video_list_cmd_estimate_motion(
-   D3D12DDI_HCOMMANDLIST hCommandList,
-   D3D12DDI_HVIDEOMOTIONESTIMATOR_0053 hDrvMotionEstimator,
-   const D3D12DDI_VIDEO_MOTION_ESTIMATOR_OUTPUT_0053 *pOutputArguments,
-   const D3D12DDI_VIDEO_MOTION_ESTIMATOR_INPUT_0053 *pInputArguments);
-void APIENTRY
-d3d12_video_list_cmd_resolve_video_motion_vector_heap(
-   D3D12DDI_HCOMMANDLIST hCommandList,
-   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_OUTPUT_0060 *pOutputArguments,
-   const D3D12DDI_RESOLVE_VIDEO_MOTION_VECTOR_HEAP_INPUT_0053 *pInputArguments);
 
 void
 d3d12_ddi_area_video(const struct d3d12_ddi_tables *tables)

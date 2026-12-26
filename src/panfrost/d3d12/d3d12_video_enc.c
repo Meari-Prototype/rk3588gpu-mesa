@@ -23,7 +23,7 @@
  * HEVC 三份（没有 POC 类型 2 暂存）。
  *
  * 支持的判定只有一份：profile、level、tier、配置标志、CU 与 TU 的尺寸、两个变换
- * 层次深度、直接预测、去块与 GOP 的核对经编码库的 venc_d3d12_h264_ps /
+ * 层次深度、直接预测、去块与 GOP 的核对经换算层（d3d12_video_enc_map.c）的 venc_d3d12_h264_ps /
  * venc_d3d12_hevc_ps 与 venc_d3d12_*_level_idc（建堆没有编码配置，填一组库收的
  * 缺省值调用 ps，与建编码器同一做法）。能力的门槛取自 d3d12_video_rules.h 的
  * d3d12_video_classes_judge（按视频事实填判定输入，两个编码开关字段都填本标准的
@@ -48,6 +48,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
 #include "d3d12_heap.h"
@@ -62,11 +63,13 @@
 
 /* C 外壳：编码开关的判定（公共层 VideoCaps.h 的同一结论，与能力答复同一份）。 */
 #include "rockchip/vcore/vcore_c.h"
+/* 编码公共层：码率的帧级状态机（与 PanVK 共用）。 */
+#include "rockchip/vcore/vcore_encode.h"
 
-/* ---- DDI 枚举与编码库常量的编译期断言 --------------------------------------- */
+/* ---- DDI 枚举与换算头常量的编译期断言 --------------------------------------- */
 
 /* 编码标准、profile、level、tier、帧类型、CU 与 TU 的尺寸、直接预测与去块方式、
- * 码率模式、子区域方式、配置标志与运动估计精度：库的常量（venc_d3d12.h）与 WDK
+ * 码率模式、子区域方式、配置标志与运动估计精度：换算头的常量（d3d12_video_enc_map.h）与 WDK
  * 头的枚举逐项相等。能力答复的判定与建对象的核对都靠这两边同值，错一位就会把
  * 应用给的取值当成另一个配置。 */
 _Static_assert(VENC_D3D12_H264_PROFILE_MAIN ==
@@ -333,14 +336,15 @@ _Static_assert(sizeof(struct d3d12_video_enc_metadata) % 8u == 0,
 #define D3D12_VIDEO_ENC_HEAP_MAGIC 0x454E4348u
 
 /* 编码器对象：建时核过的配置原样存下，录制时按每帧的序列控制与图像控制改写。
- * rc_state 是码率控制的状态（CBR、VBR 用；CQP 不动它），rc_cfg 是它按哪一份配置
+ * rc 是码率控制的模型（vcore_encode.h 的 struct vcore_enc_rc，CBR、VBR 用；CQP 不动
+ * 它；本帧的进度在工作线程的栈上，一帧执行完即作废），rc_cfg 是它按哪一份配置
  * 初始化（第一帧、记录带 RATE_CONTROL_CHANGE、或本帧的配置与它不同时按新配置
- * 重新初始化）。录制线程只读配置，工作线程读写码率状态，因此两者都在 mx_lock
+ * 重新初始化）。录制线程只读配置，工作线程读写码率模型，因此两者都在 lock
  * 里。hevc_dpb 是 HEVC 解码图像缓冲里还能被参考的图，工作线程按执行次序在 lock
- * 里读写（规则见 venc_d3d12.h 的 VENC_D3D12_HEVC_DPB）。h264_ltr 是 H.264 的长期
+ * 里读写（规则见 venc_h265.h 的 VENC_H265_DPB）。h264_ltr 是 H.264 的长期
  * 参考状态：一次会话（建编码器到拆编码器）一份，建时清空，录制时按录制次序在 lock
- * 里核对并推进（换分辨率重建编码器即一次新会话，见 venc_d3d12.h 的
- * VENC_D3D12_H264_LTR）。 */
+ * 里核对并推进（换分辨率重建编码器即一次新会话，见 venc_h264.h 的
+ * VENC_H264_LTR）。 */
 struct d3d12_video_enc {
    uint32_t magic;
    struct d3d12_device *dev;
@@ -351,9 +355,8 @@ struct d3d12_video_enc {
    VENC_D3D12_H264_CONFIG h264;
    VENC_D3D12_HEVC_CONFIG hevc;
    SRWLOCK lock;
-   VENC_RC_STATE rc_state;
+   struct vcore_enc_rc rc;
    VENC_RC_CFG rc_cfg;
-   unsigned rc_configured;
    VENC_D3D12_HEVC_DPB hevc_dpb;
    VENC_D3D12_H264_LTR h264_ltr;
 };
@@ -441,8 +444,8 @@ enc_reject(const char *entry, const char *field, uint64_t value, const char *why
    return E_INVALIDARG;
 }
 
-/* 编码库的拒绝：字段与取值取库交回的 VENC_D3D12_ERROR（Field 是 D3D12 结构的
- * 字段名），原因写库的原因短名与原因码。 */
+/* 换算层的拒绝：字段与取值取换算层交回的 VENC_D3D12_ERROR（Field 是 D3D12 结构的
+ * 字段名），原因写换算层的原因短名与原因码。 */
 static HRESULT
 enc_reject_conversion(const char *entry, const VENC_D3D12_ERROR *err,
                       const char *what)
@@ -462,9 +465,9 @@ enc_reject_conversion(const char *entry, const VENC_D3D12_ERROR *err,
 
 /* ---- profile 与 level 的读数 ------------------------------------------------- */
 
-/* PROFILE_DESC_0080_2 的 profile 取值（D3D12 的枚举值，与库的 VENC_D3D12_* 同数）。
- * 本函数只读描述、不做支持判定：profile 支持与否经编码库的 venc_d3d12_*_ps 判
- * （库按 profile 换算参数集并拒绝不支持的档）。标准不在两种里、指针为空或
+/* PROFILE_DESC_0080_2 的 profile 取值（D3D12 的枚举值，与换算头的 VENC_D3D12_* 同数）。
+ * 本函数只读描述、不做支持判定：profile 支持与否经换算层的 venc_d3d12_*_ps 判
+ * （换算层按 profile 换算参数集并拒绝不支持的档）。标准不在两种里、指针为空或
  * DataSize 与该标准的 profile 大小不符时回假。 */
 static int
 enc_profile_read(unsigned codec,
@@ -1398,8 +1401,8 @@ enc_cmd_check_ref_arrays(struct d3d12_video_list *list, const char *pic_data,
    return 0;
 }
 
-/* 编码库的拒绝：字段与取值取 VENC_D3D12_ERROR（Field 是 D3D12 结构的字段名），
- * 原因写库的原因短名与原因码。 */
+/* 换算层的拒绝：字段与取值取 VENC_D3D12_ERROR（Field 是 D3D12 结构的字段名），
+ * 原因写换算层的原因短名与原因码。 */
 static void
 enc_cmd_reject_conversion(struct d3d12_video_list *list,
                           const VENC_D3D12_ERROR *err, const char *what)
@@ -1946,7 +1949,7 @@ enc_record_copy(struct d3d12_video_list *list, const char *entry,
 {
    HRESULT hr;
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_buffer == NULL) {
       d3d12_video_list_fail(list, E_FAIL,
                             "%s: the %s copy is not recorded: this build has no "
                             "command copy backend (dst %p offset %llu, src %p "
@@ -1957,7 +1960,7 @@ enc_record_copy(struct d3d12_video_list *list, const char *entry,
                             (unsigned long long)bytes, src_resource);
       return 0;
    }
-   hr = dev->backend->cmd_copy_buffer(dev, cmdbuf, dst, dst_offset, src,
+   hr = dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, dst, dst_offset, src,
                                       src_offset, bytes);
    if (FAILED(hr)) {
       d3d12_video_list_fail(list, hr,
@@ -2419,7 +2422,7 @@ d3d12_video_enc_record_frame(
 
       /* 参考列表与描述符的指针：参考由列表的第 0 项在描述符表里取下标；表是主机管
        * 理的 DPB，可以有多项，驱动不保存它，条目数不设上限。帧类型与下标的规则由
-       * 编码库的 venc_d3d12_h264_frame 判，这里只核指针。 */
+       * 换算层的 venc_d3d12_h264_frame 判，这里只核指针。 */
       memset(&in_pic, 0, sizeof in_pic);
       in_pic.FrameType = cmd.frame_type;
       in_pic.Flags = cmd.codec_picture_flags;
@@ -2986,8 +2989,8 @@ d3d12_video_enc_record_resolve_metadata(
        * 视频列表的 pfnResourceBarrier 只核对不录命令，这里在解析拷贝前补一条
        * TRANSFER_WRITE → TRANSFER_READ 屏障，保证元数据拷贝写入对随后的解析读取可见。 */
       if (reused_companion && dev->backend != NULL &&
-          dev->backend->cmd_barrier != NULL) {
-         HRESULT bhr = dev->backend->cmd_barrier(
+          dev->backend->cmd->cmd_barrier != NULL) {
+         HRESULT bhr = dev->backend->cmd->cmd_barrier(
             dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
             D3D12_CMD_ACCESS_TRANSFER_WRITE, D3D12_CMD_STAGE_ALL_TRANSFER,
             D3D12_CMD_ACCESS_TRANSFER_READ);
@@ -3321,14 +3324,16 @@ bool
 d3d12_video_enc_rc_progress(struct d3d12_video_enc *enc, unsigned *frames,
                             unsigned *last_qp)
 {
-   unsigned count, qp;
+   uint32_t count = 0u, qp = 0u;
+   bool configured;
 
-   if (!d3d12_video_enc_is_created(enc) || enc->rc_configured == 0u)
+   if (!d3d12_video_enc_is_created(enc))
       return false;
    AcquireSRWLockShared(&enc->lock);
-   count = enc->rc_state.FrameCount;
-   qp = enc->rc_state.LastQp;
+   configured = vcore_enc_rc_progress(&enc->rc, &count, &qp);
    ReleaseSRWLockShared(&enc->lock);
+   if (!configured)
+      return false;
    if (frames != NULL)
       *frames = count;
    if (last_qp != NULL)
@@ -3367,10 +3372,10 @@ d3d12_video_enc_hevc_ref_done(struct d3d12_video_enc *enc,
 bool
 d3d12_video_enc_rc_frame_start(struct d3d12_video_enc *enc,
                                const struct d3d12_video_enc_cmd *cmd, int intra,
-                               VENC_RC_FRAME *frame, uint32_t *qp,
+                               struct vcore_enc_rc_frame *frame, uint32_t *qp,
                                VENC_RC_ERROR *err)
 {
-   uint32_t code = VENC_RC_OK;
+   enum vcore_enc_rc_status status = VCORE_ENC_RC_OK;
    int reconfigured = 0;
 
    if (!d3d12_video_enc_is_created(enc) || cmd == NULL || frame == NULL ||
@@ -3378,28 +3383,26 @@ d3d12_video_enc_rc_frame_start(struct d3d12_video_enc *enc,
       return false;
 
    AcquireSRWLockExclusive(&enc->lock);
-   if (enc->rc_configured == 0u ||
+   if (!vcore_enc_rc_configured(&enc->rc) ||
        ((unsigned)cmd->seq_flags &
         (unsigned)D3D12DDI_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_0082_0_RATE_CONTROL_CHANGE) !=
           0u ||
        memcmp(&enc->rc_cfg, &cmd->rc_cfg, sizeof(enc->rc_cfg)) != 0) {
-      /* 已有模型时是改码率：照 MPP 保留 I 帧附加修正，见 venc_rc_reinit。 */
-      code = enc->rc_configured != 0u ?
-             venc_rc_reinit(&cmd->rc_cfg, &enc->rc_state, err) :
-             venc_rc_init(&cmd->rc_cfg, &enc->rc_state, err);
-      if (code == VENC_RC_OK) {
+      /* 已有模型时是改码率：照 MPP 保留 I 帧附加修正（vcore_enc_rc_configure 走
+       * venc_rc_reinit）；被拒时模型不动。 */
+      status = vcore_enc_rc_configure(&enc->rc, &cmd->rc_cfg, err);
+      if (status == VCORE_ENC_RC_OK) {
          enc->rc_cfg = cmd->rc_cfg;
-         enc->rc_configured = 1u;
          reconfigured = 1;
       }
    }
-   if (code == VENC_RC_OK)
-      code = venc_rc_frame_start(&enc->rc_state,
-                                 intra ? VENC_RC_FRAME_I : VENC_RC_FRAME_P, frame,
-                                 err);
+   if (status == VCORE_ENC_RC_OK)
+      status = vcore_enc_rc_frame_start(&enc->rc, frame,
+                                        intra ? VENC_RC_FRAME_I : VENC_RC_FRAME_P,
+                                        err);
    ReleaseSRWLockExclusive(&enc->lock);
 
-   if (code != VENC_RC_OK)
+   if (status != VCORE_ENC_RC_OK)
       return false;
    if (reconfigured) {
       d3d12_log_verbose("pfnEncodeFrame: encoder %p: the rate control is "
@@ -3411,20 +3414,19 @@ d3d12_video_enc_rc_frame_start(struct d3d12_video_enc *enc,
                         (unsigned)cmd->rc_cfg.FpsNum, (unsigned)cmd->rc_cfg.FpsDen,
                         (unsigned)cmd->rc_cfg.GopLen);
    }
-   *qp = frame->Qp;
+   *qp = frame->decision.Qp;
    return true;
 }
 
 bool
 d3d12_video_enc_rc_reencode(struct d3d12_video_enc *enc,
                             const struct d3d12_video_enc_cmd *cmd,
-                            VENC_RC_FRAME *frame,
+                            struct vcore_enc_rc_frame *frame,
                             const VENC_RC_RESULT *result, uint32_t *qp,
                             int *reencode, VENC_RC_ERROR *err)
 {
+   enum vcore_enc_rc_status status;
    uint32_t prev_qp;
-   uint32_t need = 0u;
-   uint32_t code;
 
    if (reencode != NULL)
       *reencode = 0;
@@ -3432,24 +3434,27 @@ d3d12_video_enc_rc_reencode(struct d3d12_video_enc *enc,
        result == NULL || qp == NULL || reencode == NULL || err == NULL)
       return false;
 
-   prev_qp = frame->Qp;
+   prev_qp = frame->decision.Qp;
    AcquireSRWLockExclusive(&enc->lock);
-   code = venc_rc_reencode(&enc->rc_state, frame, result, &need, err);
+   status = vcore_enc_rc_reencode(&enc->rc, frame, result, err);
    ReleaseSRWLockExclusive(&enc->lock);
-   if (code != VENC_RC_OK)
+   /* REJECTED 与 NOT_STARTED 回假，调用方保留第一遍；LIMIT（本帧已重编过一次）与
+    * OK 都不重编。 */
+   if (status != VCORE_ENC_RC_OK && status != VCORE_ENC_RC_REENCODE &&
+       status != VCORE_ENC_RC_LIMIT)
       return false;
 
-   *qp = frame->Qp;
-   *reencode = (int)need;
-   if (need != 0u) {
+   *qp = frame->decision.Qp;
+   *reencode = status == VCORE_ENC_RC_REENCODE ? 1 : 0;
+   if (status == VCORE_ENC_RC_REENCODE) {
       d3d12_log_verbose("pfnEncodeFrame: encoder %p heap %p: frame %u overshot "
                         "target (%llu bits vs %lld target bits), re-encoding "
                         "with QP %u -> %u",
                         (void *)enc, (void *)cmd->heap,
-                        (unsigned)frame->FrameIndex,
+                        (unsigned)frame->decision.FrameIndex,
                         (unsigned long long)result->FrameBits,
-                        (long long)frame->TargetBits, (unsigned)prev_qp,
-                        (unsigned)frame->Qp);
+                        (long long)frame->decision.TargetBits, (unsigned)prev_qp,
+                        (unsigned)frame->decision.Qp);
    }
    return true;
 }
@@ -3457,16 +3462,16 @@ d3d12_video_enc_rc_reencode(struct d3d12_video_enc *enc,
 bool
 d3d12_video_enc_rc_frame_end(struct d3d12_video_enc *enc,
                              const struct d3d12_video_enc_cmd *cmd,
-                             const VENC_RC_FRAME *frame,
+                             struct vcore_enc_rc_frame *frame,
                              const VENC_RC_RESULT *result, VENC_RC_ERROR *err)
 {
-   uint32_t code;
+   enum vcore_enc_rc_status status;
 
    if (!d3d12_video_enc_is_created(enc) || cmd == NULL || frame == NULL ||
        result == NULL || err == NULL)
       return false;
    AcquireSRWLockExclusive(&enc->lock);
-   code = venc_rc_frame_end(&enc->rc_state, frame, result, err);
+   status = vcore_enc_rc_frame_end(&enc->rc, frame, result, 0u, err);
    ReleaseSRWLockExclusive(&enc->lock);
-   return code == VENC_RC_OK;
+   return status == VCORE_ENC_RC_OK;
 }

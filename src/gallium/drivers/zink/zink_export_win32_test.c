@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "zink_export_win32.h"
+#include "drm-uapi/drm_fourcc.h"   /* 只取两个修饰符常量做编译期核对 */
 
 static int failures;
 /* 已经执行过的检查条数。每项测试各印一次，末行之前印总数。 */
@@ -421,6 +422,11 @@ test_rebind_sync(void)
          "exportable linear image: action %d sync 0x%x", action,
          zink_w32x_rebind_sync(action, true));
 }
+
+/* zink_resource.c 在 Windows 上把 DRM_FORMAT_MOD_* 定义成 0（上游原有，不改），我方的两个常量
+ * 要与 drm_fourcc.h 的真值相同。 */
+_Static_assert(ZINK_W32X_MOD_LINEAR == DRM_FORMAT_MOD_LINEAR, "ZINK_W32X_MOD_LINEAR matches drm_fourcc.h");
+_Static_assert(ZINK_W32X_MOD_INVALID == DRM_FORMAT_MOD_INVALID, "ZINK_W32X_MOD_INVALID matches drm_fourcc.h");
 
 /* 两个修饰符常量。期望值取自导出期望值脚本的末两行。 */
 static void

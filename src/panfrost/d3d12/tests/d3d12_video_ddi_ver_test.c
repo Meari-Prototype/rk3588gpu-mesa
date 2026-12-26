@@ -50,6 +50,7 @@
 #include "d3d12_video_ddi_ver.h"
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_ddi_members.h"
@@ -58,7 +59,11 @@
 #include "d3d12_ext_features.h"
 #include "d3d12_log.h"
 #include "d3d12_policy.h"
+#include "d3d12_present_backend.h"
 #include "d3d12_resource.h"
+#include "d3d12_rt_backend.h"
+#include "d3d12_shader_backend.h"
+#include "d3d12_sparse_backend.h"
 #include "d3d12_video_enc.h"
 #include "d3d12_video_facts.h"
 #include "d3d12_video_list.h"
@@ -607,6 +612,14 @@ frame_output_0032(D3D12DDIARG_VIDEO_PROCESS_OUTPUT_STREAM_ARGUMENTS_0032 *o)
  * 临时缓冲的块要后端的 buffer_create，本用例走到那里就停（核对在它之前完成）。 */
 static struct d3d12_device frame_dev;
 static struct d3d12_device_backend frame_backend;
+static struct d3d12_cmd_backend frame_cmd;
+
+/* 清零后逐项填的两份表（frame_backend、list_backend）用不到的四个子表：全空，表项
+ * 一个也没有（后端表的五个子表指针在每份表里都非空）。 */
+static const struct d3d12_shader_backend empty_shader = { NULL };
+static const struct d3d12_rt_backend empty_rt = { NULL };
+static const struct d3d12_sparse_backend empty_sparse = { NULL };
+static const struct d3d12_present_backend empty_present = { NULL };
 
 static HRESULT
 frame_pool_create(struct d3d12_device *dev, void **out_pool)
@@ -677,10 +690,16 @@ frame_list_begin(void)
    memset(&f, 0, sizeof f);
    memset(&frame_dev, 0, sizeof frame_dev);
    memset(&frame_backend, 0, sizeof frame_backend);
-   frame_backend.cmd_pool_create = frame_pool_create;
-   frame_backend.cmd_pool_destroy = frame_pool_destroy;
-   frame_backend.cmdbuf_acquire = frame_cmdbuf_acquire;
+   memset(&frame_cmd, 0, sizeof frame_cmd);
+   frame_cmd.cmd_pool_create = frame_pool_create;
+   frame_cmd.cmd_pool_destroy = frame_pool_destroy;
+   frame_cmd.cmdbuf_acquire = frame_cmdbuf_acquire;
    frame_backend.image_subresource = frame_image_subresource;
+   frame_backend.cmd = &frame_cmd;
+   frame_backend.shader = &empty_shader;
+   frame_backend.rt = &empty_rt;
+   frame_backend.sparse = &empty_sparse;
+   frame_backend.present = &empty_present;
    frame_dev.backend = &frame_backend;
    frame_dev.um_callbacks.pfnSetCommandListErrorCb = list_capture_error;
    list_error_count = 0u;
@@ -974,6 +993,7 @@ case_process_frame_lut(void)
 
 static struct d3d12_device list_dev;
 static struct d3d12_device_backend list_backend;
+static struct d3d12_cmd_backend list_cmd;
 
 static HRESULT
 test_cmd_pool_create(struct d3d12_device *dev, void **out_pool)
@@ -1014,8 +1034,14 @@ enc_list_begin(struct enc_list_fixture *f)
    memset(&h_list, 0, sizeof h_list);
    memset(&list_dev, 0, sizeof list_dev);
    memset(&list_backend, 0, sizeof list_backend);
-   list_backend.cmd_pool_create = test_cmd_pool_create;
-   list_backend.cmd_pool_destroy = test_cmd_pool_destroy;
+   memset(&list_cmd, 0, sizeof list_cmd);
+   list_cmd.cmd_pool_create = test_cmd_pool_create;
+   list_cmd.cmd_pool_destroy = test_cmd_pool_destroy;
+   list_backend.cmd = &list_cmd;
+   list_backend.shader = &empty_shader;
+   list_backend.rt = &empty_rt;
+   list_backend.sparse = &empty_sparse;
+   list_backend.present = &empty_present;
    list_dev.backend = &list_backend;
    list_dev.um_callbacks.pfnSetCommandListErrorCb = list_capture_error;
    list_error_count = 0u;

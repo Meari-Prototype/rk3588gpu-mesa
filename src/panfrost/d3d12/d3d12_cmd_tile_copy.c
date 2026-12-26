@@ -22,6 +22,7 @@
 
 #include "d3d12_cmd_tile_copy.h"
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_predicate.h"
 #include "d3d12_cmd_rules.h"
@@ -115,7 +116,7 @@ tile_copy_barrier(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
 {
    HRESULT hr;
 
-   if (dev->backend == NULL || dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_barrier == NULL) {
       D3D12_LOG_ONCE("no command barrier backend",
                      "pfnCopyTiles: command list %p: this build has no "
                      "command barrier backend, the transfer barrier %s the "
@@ -124,7 +125,7 @@ tile_copy_barrier(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
       d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return false;
    }
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, TILE_COPY_BARRIER_SRC_STAGES,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, TILE_COPY_BARRIER_SRC_STAGES,
                                   TILE_COPY_BARRIER_SRC_ACCESS,
                                   TILE_COPY_BARRIER_DST_STAGES,
                                   TILE_COPY_BARRIER_DST_ACCESS);
@@ -153,8 +154,8 @@ tile_copy_texture(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
    HRESULT hr;
 
    if (dev->backend == NULL ||
-       (plan->to_resource ? dev->backend->cmd_copy_buffer_to_image == NULL
-                          : dev->backend->cmd_copy_image_to_buffer == NULL)) {
+       (plan->to_resource ? dev->backend->cmd->cmd_copy_buffer_to_image == NULL
+                          : dev->backend->cmd->cmd_copy_image_to_buffer == NULL)) {
       D3D12_LOG_ONCE(plan->to_resource ? "no command copy buffer backend"
                                        : "no command copy image backend",
                      "pfnCopyTiles: command list %p: this build has no "
@@ -191,9 +192,9 @@ tile_copy_texture(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
    }
 
    hr = plan->to_resource
-           ? dev->backend->cmd_copy_buffer_to_image(dev, cmdbuf, buffer, image,
+           ? dev->backend->cmd->cmd_copy_buffer_to_image(dev, cmdbuf, buffer, image,
                                                     plan->count, regions)
-           : dev->backend->cmd_copy_image_to_buffer(dev, cmdbuf, image, buffer,
+           : dev->backend->cmd->cmd_copy_image_to_buffer(dev, cmdbuf, image, buffer,
                                                     plan->count, regions);
    free(regions);
    if (FAILED(hr)) {
@@ -219,7 +220,7 @@ tile_copy_buffer(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
 {
    uint32_t i;
 
-   if (dev->backend == NULL || dev->backend->cmd_copy_buffer == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_copy_buffer == NULL) {
       D3D12_LOG_ONCE("no command copy backend",
                      "pfnCopyTiles: command list %p: this build has no "
                      "command copy backend, the copy is not recorded",
@@ -233,10 +234,10 @@ tile_copy_buffer(D3D12DDI_HCOMMANDLIST hCommandList, struct d3d12_device *dev,
       HRESULT hr;
 
       hr = plan->to_resource
-              ? dev->backend->cmd_copy_buffer(dev, cmdbuf, tiled, tiled_offset,
+              ? dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, tiled, tiled_offset,
                                               buffer, linear_offset,
                                               item->valid_bytes)
-              : dev->backend->cmd_copy_buffer(dev, cmdbuf, buffer,
+              : dev->backend->cmd->cmd_copy_buffer(dev, cmdbuf, buffer,
                                               linear_offset, tiled,
                                               tiled_offset, item->valid_bytes);
       if (FAILED(hr)) {

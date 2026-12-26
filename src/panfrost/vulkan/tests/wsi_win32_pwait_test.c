@@ -13,6 +13,9 @@
  *   呈现环：容量 16、入列与退回、标识 0 不入列、第 17 次入列挤掉最旧的一项。
  *   延迟记账：九个记账序列的每一步，以及开发板 L2 读数的四组呈现与置位总数。
  *   最大延迟：缓冲数 0、1、2、3、8。
+ *   合成链的限流与来源：是否启用呈现等待与等待对象是否建成的四种组合；只限流、
+ *     不开呈现等待的链的记账序列（3 次登记后要等、1 次置位放行、失败退回、环
+ *     为空），以及等待入口在这种链上停滞那一条轮不到。
  *   停滞：2 s 的前一毫秒、恰好 2 s、没有未完成帧、时刻相同。
  *   一轮判定：八个出口，以及每两条判定之间的先后。
  *   截止时刻：应用的超时加到当前时刻，含 UINT64_MAX 与 2^63。
@@ -539,6 +542,109 @@ check_max_latency(void)
    }
 }
 
+/* ---- 合成链的限流与来源 ---- */
+
+/* 建成的合成链都带帧延迟等待对象并限流，与是否启用呈现等待无关；呈现等待只
+ * 决定一帧完成的来源。四种组合逐项比，再把没开呈现等待、只限流的链按呈现
+ * 路径的记账顺序走一遍：Present1 前登记、置位后放行、Present1 失败退回，环一直
+ * 为空；等待入口在这种链上的判定仍是"目标尚未入列"先命中，停滞那一条轮不到，
+ * 结局与改前（completed 与 last_pushed 恒为 0）相同。 */
+static void
+check_comp_pacing(void)
+{
+   static const struct {
+      bool present_wait;
+      bool waitable_ok;
+      bool throttle;
+      enum wsi_win32_pwait_source source;
+   } cases[] = {
+      { true, true, true, WSI_WIN32_PWAIT_SOURCE_LATENCY },
+      { false, true, true, WSI_WIN32_PWAIT_SOURCE_FRAME_STATS },
+      { true, false, false, WSI_WIN32_PWAIT_SOURCE_FRAME_STATS },
+      { false, false, false, WSI_WIN32_PWAIT_SOURCE_FRAME_STATS },
+   };
+
+   for (uint32_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      const struct wsi_win32_comp_pacing pacing =
+         wsi_win32_comp_pacing_for(cases[i].present_wait,
+                                   cases[i].waitable_ok);
+
+      CHECK(pacing.throttle == cases[i].throttle,
+            "present_wait %d waitable_ok %d: throttle %d, expected %d",
+            (int)cases[i].present_wait, (int)cases[i].waitable_ok,
+            (int)pacing.throttle, (int)cases[i].throttle);
+      CHECK(pacing.source == cases[i].source,
+            "present_wait %d waitable_ok %d: source %d, expected %d",
+            (int)cases[i].present_wait, (int)cases[i].waitable_ok,
+            (int)pacing.source, (int)cases[i].source);
+   }
+
+   /* 只限流、不开呈现等待的链：4 个缓冲，最大延迟 3 */
+   const struct wsi_win32_comp_pacing pacing =
+      wsi_win32_comp_pacing_for(false, true);
+   struct wsi_win32_pwait_ring ring;
+   struct wsi_win32_latency latency = { 0 };
+   const uint64_t completed = 0;
+   const uint64_t last_pushed = 0;
+   struct wsi_win32_pwait_step step;
+
+   CHECK(pacing.throttle && pacing.source == WSI_WIN32_PWAIT_SOURCE_FRAME_STATS,
+         "throttle-only chain: throttle %d, source %d", (int)pacing.throttle,
+         (int)pacing.source);
+
+   wsi_win32_pwait_ring_init(&ring);
+   latency.n = wsi_win32_latency_for_buffers(4);
+   CHECK(latency.n == 3, "throttle-only chain: max latency %u, expected 3",
+         latency.n);
+
+   /* 连续 3 次 Present1 之前登记：第 4 帧要等 */
+   for (uint32_t i = 0; i < 3; i++) {
+      CHECK(wsi_win32_latency_can_present(&latency),
+            "throttle-only chain: frame %u must be allowed", i + 1);
+      CHECK(wsi_win32_latency_present(&latency) == i + 1,
+            "throttle-only chain: key of frame %u", i + 1);
+   }
+   CHECK(!wsi_win32_latency_can_present(&latency),
+         "throttle-only chain: frame 4 must wait with 3 outstanding");
+
+   /* 1 次置位放行 */
+   wsi_win32_latency_signal(&latency);
+   CHECK(wsi_win32_latency_can_present(&latency),
+         "throttle-only chain: one signal must release frame 4");
+   CHECK(latency.retired == 1 && latency.spurious == 0,
+         "throttle-only chain: retired %u spurious %u after one signal",
+         latency.retired, latency.spurious);
+
+   /* 第 4 帧登记后 Present1 失败：presented 退回 */
+   CHECK(wsi_win32_latency_present(&latency) == 4,
+         "throttle-only chain: key of frame 4");
+   wsi_win32_latency_unpresent(&latency);
+   CHECK(latency.presented == 3 && wsi_win32_latency_outstanding(&latency) == 2,
+         "throttle-only chain: presented %u outstanding %u after unpresent",
+         latency.presented, wsi_win32_latency_outstanding(&latency));
+
+   /* 没开呈现等待的链不入列：环一直为空，退环得 0 */
+   CHECK(ring.count == 0, "throttle-only chain: ring holds %u entries",
+         ring.count);
+   CHECK(wsi_win32_pwait_ring_retire(&ring, latency.retired) == 0,
+         "throttle-only chain: retiring an empty ring must give 0");
+
+   /* 等待入口：未完成帧在、已停滞，仍按"目标尚未入列"判 */
+   step = wsi_win32_pwait_judge(5, completed, last_pushed, pacing.source, true,
+                                START_NS, START_NS + MS(3000),
+                                WSI_WIN32_PWAIT_WINDOW_NORMAL, VK_SUCCESS);
+   CHECK(step.result == VK_SUCCESS && step.reason == WSI_WIN32_PWAIT_REASON_NONE,
+         "throttle-only chain: before the deadline result %d reason %d",
+         (int)step.result, (int)step.reason);
+   step = wsi_win32_pwait_judge(5, completed, last_pushed, pacing.source, true,
+                                START_NS + MS(3000), START_NS + MS(3000),
+                                WSI_WIN32_PWAIT_WINDOW_NORMAL, VK_SUCCESS);
+   CHECK(step.result == VK_TIMEOUT &&
+            step.reason == WSI_WIN32_PWAIT_REASON_TIMEOUT,
+         "throttle-only chain: at the deadline result %d reason %d",
+         (int)step.result, (int)step.reason);
+}
+
 /* ---- 停滞 ---- */
 
 static void
@@ -940,6 +1046,7 @@ main(void)
    check_latency_sequences();
    check_board_counts();
    check_max_latency();
+   check_comp_pacing();
    check_stalled();
    check_judge();
    check_deadline();

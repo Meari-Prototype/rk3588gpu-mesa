@@ -35,6 +35,7 @@
 
 #include "d3d12_device.h"
 #include "d3d12_log.h"
+#include "d3d12_video_backend.h"
 #include "d3d12_video_facts.h"
 #include "d3d12_video_queue_rules.h"
 #include "d3d12_video_rules.h"
@@ -603,9 +604,11 @@ d3d12_video_vp_destroy(D3D12DDI_HDEVICE hDrvDevice,
       return;
    }
 
-#ifdef D3D12_WITH_PANVK_DEVICE
-   d3d12_vp_iep2_proc_destroy(proc);
-#endif
+   /* IEP2 流会话经视频子表的 iep2_proc_destroy 拆（实现在 PanVK 一侧的库里）；
+    * 表项为空（不带 PanVK 的档）时没有会话可拆。 */
+   if (dev->backend != NULL && dev->backend->video != NULL &&
+       dev->backend->video->iep2_proc_destroy != NULL)
+      dev->backend->video->iep2_proc_destroy(proc);
 
    d3d12_log("pfnDestroyVideoProcessor: processor %p destroyed: streams=%u",
              (void *)proc, proc->stream_count);

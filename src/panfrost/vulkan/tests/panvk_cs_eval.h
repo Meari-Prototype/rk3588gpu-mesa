@@ -2,13 +2,16 @@
  * Copyright © 2026 Meari
  * SPDX-License-Identifier: MIT
  *
- * 主机上的命令流求值器，只供单测使用（tests/panvk_istat_test.c、
- * tests/panvk_tiler_oom_test.c）。
+ * 主机上的命令流求值器，只供 tests/ 下的单测使用（panvk_istat_test.c、
+ * panvk_tiler_oom_test.c、panvk_query_copy_test.c 等十个）。
  *
  * 逐条执行命令流构造器发出的指令，维护寄存器堆与一组 GPU 内存，按
  * genxml/decode_csf.c 解释执行的语义（interpret_cs_instr）：MOVE48、MOVE32、
  * ADD_IMMEDIATE32/64、COMPARE_SELECT32（UMIN32）、LOAD_MULTIPLE、STORE_MULTIPLE、
- * BRANCH；WAIT、NOP 与 FLUSH_CACHE2 跳过（主机内存没有缓存）；RUN_* 与
+ * BRANCH、STORE_STATE（只认 TIMESTAMP：写 64 位的 timestamp_base + 已执行的步数，
+ * 随执行次序单调增加；带等待掩码的延迟写同样当场写）；WAIT、NOP 与 FLUSH_CACHE2 不做事（主机内存没有缓存，
+ * sync_events 打开时 WAIT 与 FLUSH_CACHE2 交给 on_event）；LOAD_MULTIPLE 与 STORE_MULTIPLE 当场
+ * 读写（不模拟 LS 单元的异步，先读后写的隐患靠 sync_events 核对两者之间有没有等 LS）；RUN_* 与
  * FINISH_FRAGMENT 记一次"发作业"事件，不执行作业本身；其余指令视为不支持
  * （返回 false），以免单测漏看构造器发出的新指令。
  *
@@ -24,6 +27,12 @@
  * 设了 on_event 时，每个事件在执行到它的那一刻调用一次（此时寄存器与内存是发出
  * 作业时的状态），不记进 events，也不受事件个数的上限；返回 false 时求值停止，
  * 原因取 error。
+ *
+ * sync_events 为真且设了 on_event 时，LOAD_MULTIPLE（读完之后）、STORE_MULTIPLE
+ * （写完之后）、WAIT 与 FLUSH_CACHE2 也各调用一次 on_event（opcode 是它们自己的
+ * 取值，不记进 events），回调按 eval->code[ip] 解出指令的字段，用来核对装载、存储、
+ * 等待与缓存失效的先后（tests/panvk_tiler_oom_test.c 的交接次序）。缺省为假，行为
+ * 与之前相同。
  */
 // 文档：VK
 
@@ -62,9 +71,15 @@ struct panvk_cs_eval {
    unsigned steps;
    /* 步数上限；0 表示 PANVK_CS_EVAL_MAX_STEPS。 */
    unsigned max_steps;
+   /* STORE_STATE TIMESTAMP 写的值的基数（写 timestamp_base + steps）。 */
+   uint64_t timestamp_base;
    bool (*on_event)(struct panvk_cs_eval *eval, uint32_t opcode, uint32_t ip,
                     void *data);
    void *event_data;
+   /* 为真时装载、存储、等待与缓存失效也交给 on_event（见文件头）。 */
+   bool sync_events;
+   /* 正在执行的命令流（panvk_cs_eval_run 设置），回调据此解出指令。 */
+   const uint64_t *code;
    /* 失败的原因（静态字符串），成功时为空。 */
    const char *error;
 };
@@ -184,6 +199,20 @@ panvk_cs_eval_is_run(uint32_t opcode)
    }
 }
 
+/* sync_events 打开时把一条装载、存储、等待或缓存失效交给 on_event。 */
+static inline bool
+panvk_cs_eval_sync_event(struct panvk_cs_eval *eval, uint32_t opcode,
+                         uint32_t ip)
+{
+   if (!eval->sync_events || eval->on_event == NULL)
+      return true;
+   if (eval->on_event(eval, opcode, ip, eval->event_data))
+      return true;
+   if (eval->error == NULL)
+      eval->error = "event callback failed";
+   return false;
+}
+
 /* 逐条执行 code 的 count 条指令。返回 true 表示执行到命令流末尾。 */
 static inline bool
 panvk_cs_eval_run(struct panvk_cs_eval *eval, const uint64_t *code,
@@ -195,6 +224,7 @@ panvk_cs_eval_run(struct panvk_cs_eval *eval, const uint64_t *code,
 
    eval->error = NULL;
    eval->steps = 0;
+   eval->code = code;
 
    while (ip < count) {
       if (++eval->steps > max_steps) {
@@ -206,8 +236,13 @@ panvk_cs_eval_run(struct panvk_cs_eval *eval, const uint64_t *code,
 
       switch (base.opcode) {
       case MALI_CS_OPCODE_NOP:
+         ip++;
+         break;
+
       case MALI_CS_OPCODE_WAIT:
       case MALI_CS_OPCODE_FLUSH_CACHE2:
+         if (!panvk_cs_eval_sync_event(eval, base.opcode, ip))
+            return false;
          ip++;
          break;
 
@@ -287,6 +322,8 @@ panvk_cs_eval_run(struct panvk_cs_eval *eval, const uint64_t *code,
 
             eval->regs[instr.base_register + i] = value;
          }
+         if (!panvk_cs_eval_sync_event(eval, base.opcode, ip))
+            return false;
          ip++;
          break;
       }
@@ -310,6 +347,29 @@ panvk_cs_eval_run(struct panvk_cs_eval *eval, const uint64_t *code,
                return false;
             slot++;
          }
+         if (!panvk_cs_eval_sync_event(eval, base.opcode, ip))
+            return false;
+         ip++;
+         break;
+      }
+
+      case MALI_CS_OPCODE_STORE_STATE: {
+         pan_cast_and_unpack(&code[ip], CS_STORE_STATE, instr);
+
+         if (instr.state != MALI_CS_STATE_TIMESTAMP) {
+            eval->error = "unsupported STORE_STATE state";
+            return false;
+         }
+
+         const uint64_t addr =
+            (((uint64_t)eval->regs[instr.address + 1] << 32) |
+             eval->regs[instr.address]) +
+            (int64_t)instr.offset;
+         const uint64_t ts = eval->timestamp_base + eval->steps;
+
+         if (!panvk_cs_eval_write32(eval, addr, (uint32_t)ts) ||
+             !panvk_cs_eval_write32(eval, addr + 4, (uint32_t)(ts >> 32)))
+            return false;
          ip++;
          break;
       }

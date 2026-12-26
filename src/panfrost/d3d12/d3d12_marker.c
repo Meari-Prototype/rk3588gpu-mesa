@@ -43,6 +43,7 @@
 
 #include <windows.h>
 
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_rules.h"
 #include "d3d12_device.h"
@@ -363,7 +364,7 @@ marker_write_start(struct d3d12_device *dev, void *list,
 
    if (cmdbuf == NULL || state->query_pool == NULL)
       return;
-   if (dev->backend == NULL || dev->backend->cmd_write_timestamp == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_write_timestamp == NULL) {
       d3d12_log_once("markers", "no write timestamp",
                      "markers: command list %p: this build has no "
                      "cmd_write_timestamp backend, the start timestamp of the "
@@ -373,7 +374,7 @@ marker_write_start(struct d3d12_device *dev, void *list,
       marker_backend_failed(list, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_write_timestamp(dev, cmdbuf, state->query_pool,
+   hr = dev->backend->cmd->cmd_write_timestamp(dev, cmdbuf, state->query_pool,
                                           D3D12_MARKER_START_INDEX);
    if (FAILED(hr)) {
       d3d12_log_once("markers", "start timestamp failed",
@@ -506,7 +507,7 @@ d3d12_marker_list_marker(struct d3d12_device *dev, void *list,
    /* 没有历史缓冲（设备不可用）或没有命令缓冲：只计数，不写时间戳。 */
    if (!state->history || cmdbuf == NULL)
       return;
-   if (dev->backend == NULL || dev->backend->cmd_write_timestamp == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_write_timestamp == NULL) {
       d3d12_log_once("markers", "no write timestamp",
                      "markers: command list %p: this build has no "
                      "cmd_write_timestamp backend, the marker timestamp is not "
@@ -515,7 +516,7 @@ d3d12_marker_list_marker(struct d3d12_device *dev, void *list,
       marker_backend_failed(list, E_FAIL);
       return;
    }
-   hr = dev->backend->cmd_write_timestamp(dev, cmdbuf, state->query_pool, index);
+   hr = dev->backend->cmd->cmd_write_timestamp(dev, cmdbuf, state->query_pool, index);
    if (FAILED(hr)) {
       d3d12_log_once("markers", "marker timestamp failed",
                      "markers: command list %p: backend cmd_write_timestamp "
@@ -536,9 +537,9 @@ d3d12_marker_list_end(struct d3d12_device *dev, void *list,
 
    if (state == NULL || !state->active || !state->history || cmdbuf == NULL)
       return S_OK;
-   if (dev->backend == NULL || dev->backend->cmd_write_timestamp == NULL ||
-       dev->backend->cmd_copy_query_results == NULL ||
-       dev->backend->cmd_barrier == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_write_timestamp == NULL ||
+       dev->backend->cmd->cmd_copy_query_results == NULL ||
+       dev->backend->cmd->cmd_barrier == NULL) {
       d3d12_log_once("markers", "no history buffer end backend",
                      "markers: command list %p: this build has no "
                      "cmd_write_timestamp, cmd_copy_query_results or "
@@ -549,7 +550,7 @@ d3d12_marker_list_end(struct d3d12_device *dev, void *list,
    }
 
    /* 结束时间戳。 */
-   hr = dev->backend->cmd_write_timestamp(dev, cmdbuf, state->query_pool,
+   hr = dev->backend->cmd->cmd_write_timestamp(dev, cmdbuf, state->query_pool,
                                           D3D12_MARKER_END_INDEX);
    if (FAILED(hr)) {
       d3d12_log_once("markers", "end timestamp failed",
@@ -564,7 +565,7 @@ d3d12_marker_list_end(struct d3d12_device *dev, void *list,
    /* 一次复制本次录制写过的全部下标：0 是开始、1 是结束、2 起是标记。目的
     * 偏移 16（头之后）、步长 8；带等待的复制等到时间戳可用才写。 */
    count = 2u + state->record.count;
-   hr = dev->backend->cmd_copy_query_results(
+   hr = dev->backend->cmd->cmd_copy_query_results(
       dev, cmdbuf, state->query_pool, D3D12_MARKER_START_INDEX, count,
       state->buffer, D3D12_MARKER_HEADER_BYTES, D3D12_MARKER_TIMESTAMP_BYTES);
    if (FAILED(hr)) {
@@ -580,7 +581,7 @@ d3d12_marker_list_end(struct d3d12_device *dev, void *list,
    }
 
    /* 把这次复制的写接到之后的读（照 D3D12 时间戳查询结束的先例）。 */
-   hr = dev->backend->cmd_barrier(dev, cmdbuf,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf,
                                   D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                   D3D12_CMD_STAGE_ALL_TRANSFER,

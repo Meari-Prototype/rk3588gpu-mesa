@@ -38,6 +38,9 @@
  * - 呈现的两个句柄：按队列的内核组号向 kmod 查运行时上下文与硬件队列（翻页呈现
  *   的 pfnPresent 要把它们填进呈现回调的出参），只读，不建对象。
  * - 失败：任一步失败按相反次序收回已经建好的部分，写步名与 VkResult。
+ * - 复用检查（ISS-VK-CMD-GFX-T560 的一次性探针，一直开、只计数）：每次提交后给
+ *   每个命令缓冲记下最后一次提交，D3D12 命令分配器复位（panvk_d3d12_cmd.c 的池
+ *   复位）之前比较 GPU 的进度，拆队列时写一行 umd reuse。见下面"复用检查"一节。
  *
  * 队列建在内部逻辑设备上，而逻辑设备建时不建队列（见
  * rk3588gpu-win/docs/d3d12/backend/device-mode/）。因此拆队列必须在拆逻辑设备之前完成：
@@ -49,12 +52,18 @@
  * Vulkan 驱动那一档的编译单元与产物不因本文件改变。
  */
 
+#include <stdio.h>
+
+#include "util/hash_table.h"
+#include "util/list.h"
 #include "util/macros.h"
 #include "util/simple_mtx.h"
 #include "util/stack_array.h"
 #include "util/u_atomic.h"
 
 #include "vk_alloc.h"
+#include "vk_command_buffer.h"
+#include "vk_command_pool.h"
 #include "vk_log.h"
 #include "vk_queue.h"
 
@@ -159,7 +168,332 @@ struct panvk_d3d12_queue {
    VkCommandBuffer init_cmdbufs[PANVK_D3D12_QUEUE_INIT_CMDBUFS];
    uint64_t init_points[PANVK_D3D12_QUEUE_INIT_CMDBUFS];
    uint32_t init_next;
+   /* 复用检查（见"复用检查"一节）：进程内唯一的序号（从 1 起）与活队列链表的
+    * 节点（两项都在建拆锁内写）；sync_targets 为真时按子队列比较，sync_total 是
+    * 经本文件交到这条队列的命令缓冲让三条子队列同步对象累计加了几（复用检查的锁
+    * 内写）。 */
+   uint32_t serial;
+   struct list_head link;
+   bool sync_targets;
+   uint64_t sync_total[3];
 };
+
+/* ---------------------------------------------------------------------------
+ * 复用检查（ISS-VK-CMD-GFX-T560 的一次性探针，定因后删）
+ *
+ * D3D12 规定命令分配器 Reset 之前，从它录出的命令列表在 GPU 上都已执行完
+ * （ID3D12CommandAllocator::Reset 的调用条件）。分配器在这里是一个 VkCommandPool，
+ * 复位会让 PanVK 池的 cs_bo_pool 复用 CS 流块；应用若提前复位，GPU 还在读的流会被
+ * 重录。本节只数这种情形，不改任何行为：
+ *
+ * - 记账：panvk_d3d12_internal_queue_submit_markers 提交成功后，队列累计本批每个
+ *   命令缓冲（含最前面的查询池初始化那一条）让三条子队列同步对象加的条数
+ *   （sync_total）；应用的每个命令缓冲记下最后一次提交：队列序号（不存队列指针，
+ *   队列可能先拆）、完成时间线的点、目标序号 1 + 累计到它为止的条数（同步对象建队列
+ *   时置 1，panvk_vX_gpu_queue.c 的 init_subqueue）。记录按 VkCommandBuffer 句柄放在
+ *   一张进程级的表里。
+ * - 比较：panvk_d3d12_cmd.c 的池复位在真正复位之前调 panvk_d3d12_internal_queue_
+ *   reuse_check：对池里有记录的命令缓冲，在建拆锁内按序号找仍活着的队列，CPU 读三条
+ *   子队列同步对象的当前序号，任一条小于目标计 early，并记下差得最多的子队列与差值；
+ *   完成时间线小于记下的点另计 early_tl（时间线在整批的全部工作之后才信号，
+ *   同步对象的最后一次加之后可能还有工作，early_tl 是对照）。找不到队列或 kmod
+ *   设备已移除（移除后同步对象不再前进）时计 skipped、不比。比过的记录删掉。
+ * - 按子队列比较要读按架构展开的两个结构，取值函数只编了 v10 一份
+ *   （panvk_d3d12_queue_group.c），所以只在队列架构等于 10 时按子队列比，别的架构退而
+ *   比完成时间线，max_lag 写 tl。
+ * - 漏记：不经本文件交到同一条 PanVK 队列的提交只会让同步对象比目标多走，检查因此
+ *   偏宽松（漏报），不会误报 early。D3D12 一侧所有命令列表的提交都经本文件。
+ * - 输出：拆队列时（拆 PanVK 队列之前）用 mesa_logi 写一行，只在 checks 大于 0 时写；
+ *   计数是进程级的累计值。
+ *
+ * 锁：复用检查的锁保护记录表、计数与各队列的 sync_total。池复位时先取它、再取建拆锁；
+ * 建拆队列只取建拆锁，提交只取它，没有反序。 */
+struct panvk_d3d12_reuse_rec {
+   VkCommandPool pool;
+   uint32_t queue_serial;
+   bool has_target;
+   uint64_t point;
+   uint64_t target[3];
+};
+
+static simple_mtx_t panvk_d3d12_reuse_lock = SIMPLE_MTX_INITIALIZER;
+/* VkCommandBuffer → struct panvk_d3d12_reuse_rec；第一次记账时建，空了就拆。 */
+static struct hash_table *panvk_d3d12_reuse_recs;
+static struct panvk_d3d12_reuse_stats panvk_d3d12_reuse_counts;
+static uint32_t panvk_d3d12_queue_next_serial;
+/* 活着的队列（建拆锁内增删），池复位时按序号在这里找。 */
+static struct list_head panvk_d3d12_queue_live = {
+   &panvk_d3d12_queue_live,
+   &panvk_d3d12_queue_live,
+};
+
+/* 记录表空了就拆（复用检查的锁内调用）。 */
+static void
+queue_reuse_table_release_if_empty(void)
+{
+   if (panvk_d3d12_reuse_recs != NULL &&
+       _mesa_hash_table_num_entries(panvk_d3d12_reuse_recs) == 0) {
+      _mesa_hash_table_destroy(panvk_d3d12_reuse_recs, NULL);
+      panvk_d3d12_reuse_recs = NULL;
+   }
+}
+
+/* 提交成功之后记账。init_cmdbuf 是本批最前面的查询池初始化命令缓冲（没有时为
+ * 空）：只计入累计条数，不记录（它由队列自己轮转复用，复用前已等到它的点）。 */
+static void
+queue_reuse_note_submit(struct panvk_d3d12_queue *queue,
+                        VkCommandBuffer init_cmdbuf,
+                        const VkCommandBuffer *cmdbufs, uint32_t count,
+                        uint64_t point)
+{
+   uint64_t adds[3];
+
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+
+   if (queue->sync_targets && init_cmdbuf != VK_NULL_HANDLE &&
+       panvk_d3d12_internal_cmdbuf_sync_adds(init_cmdbuf, adds)) {
+      for (uint32_t j = 0; j < 3; j++)
+         queue->sync_total[j] += adds[j];
+   }
+
+   if (panvk_d3d12_reuse_recs == NULL && count > 0)
+      panvk_d3d12_reuse_recs = _mesa_pointer_hash_table_create(NULL);
+
+   for (uint32_t i = 0; i < count; i++) {
+      const bool has_target =
+         queue->sync_targets &&
+         panvk_d3d12_internal_cmdbuf_sync_adds(cmdbufs[i], adds);
+
+      if (has_target) {
+         for (uint32_t j = 0; j < 3; j++)
+            queue->sync_total[j] += adds[j];
+      }
+
+      /* 建表或分配记录失败时只是少记一条：检查偏宽松，不影响提交。 */
+      if (panvk_d3d12_reuse_recs == NULL || cmdbufs[i] == VK_NULL_HANDLE)
+         continue;
+
+      struct hash_entry *entry =
+         _mesa_hash_table_search(panvk_d3d12_reuse_recs, cmdbufs[i]);
+      struct panvk_d3d12_reuse_rec *rec =
+         entry != NULL ? entry->data : calloc(1, sizeof(*rec));
+
+      if (rec == NULL)
+         continue;
+
+      const struct vk_command_buffer *vk_cmdbuf =
+         vk_command_buffer_from_handle(cmdbufs[i]);
+
+      rec->pool = vk_cmdbuf->pool != NULL
+                     ? vk_command_pool_to_handle(vk_cmdbuf->pool)
+                     : VK_NULL_HANDLE;
+      rec->queue_serial = queue->serial;
+      rec->point = point;
+      rec->has_target = has_target;
+      for (uint32_t j = 0; j < 3; j++)
+         rec->target[j] = has_target ? 1 + queue->sync_total[j] : 0;
+
+      if (entry == NULL &&
+          _mesa_hash_table_insert(panvk_d3d12_reuse_recs, cmdbufs[i], rec) ==
+             NULL)
+         free(rec);
+   }
+
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+}
+
+/* 比较一条记录（两把锁都在手里）。 */
+static void
+queue_reuse_check_one(struct panvk_device *device,
+                      const struct panvk_d3d12_reuse_rec *rec, bool removed)
+{
+   struct panvk_d3d12_reuse_stats *st = &panvk_d3d12_reuse_counts;
+   struct panvk_d3d12_queue *queue = NULL;
+   uint64_t seqnos[3];
+   uint64_t value = 0;
+
+   if (removed) {
+      st->skipped++;
+      return;
+   }
+
+   list_for_each_entry(struct panvk_d3d12_queue, q, &panvk_d3d12_queue_live,
+                       link) {
+      if (q->serial == rec->queue_serial) {
+         queue = q;
+         break;
+      }
+   }
+   if (queue == NULL) {
+      st->skipped++;
+      return;
+   }
+
+   const bool tl_ok =
+      device->vk.dispatch_table.GetSemaphoreCounterValue(
+         panvk_device_to_handle(device), queue->completion, &value) ==
+      VK_SUCCESS;
+   const bool sq_ok =
+      rec->has_target &&
+      panvk_d3d12_internal_queue_sync_seqnos(queue->vk_queue, seqnos);
+
+   if (!sq_ok && !tl_ok) {
+      st->skipped++;
+      return;
+   }
+
+   st->checks++;
+   if (tl_ok && value < rec->point)
+      st->early_tl++;
+
+   if (sq_ok) {
+      uint64_t lag = 0;
+      uint32_t lag_sq = 0;
+
+      st->mode = 's';
+      for (uint32_t j = 0; j < 3; j++) {
+         if (seqnos[j] < rec->target[j] && rec->target[j] - seqnos[j] > lag) {
+            lag = rec->target[j] - seqnos[j];
+            lag_sq = j;
+         }
+      }
+      if (lag > 0) {
+         st->early++;
+         if (lag > st->max_lag || st->max_lag_kind == 0) {
+            st->max_lag = lag;
+            st->max_lag_kind = 's';
+            st->max_lag_subqueue = lag_sq;
+         }
+      }
+   } else {
+      st->mode = 't';
+      if (value < rec->point) {
+         st->early++;
+         if (rec->point - value > st->max_lag || st->max_lag_kind == 0) {
+            st->max_lag = rec->point - value;
+            st->max_lag_kind = 't';
+            st->max_lag_subqueue = 0;
+         }
+      }
+   }
+}
+
+void
+panvk_d3d12_internal_queue_reuse_check(struct panvk_device *device,
+                                       VkCommandPool pool)
+{
+   if (device == NULL || pool == VK_NULL_HANDLE)
+      return;
+
+   const bool removed = device->kmod.dev != NULL &&
+                        pan_wddm_kmod_dev_is_removed(device->kmod.dev);
+
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+   if (panvk_d3d12_reuse_recs != NULL) {
+      simple_mtx_lock(&panvk_d3d12_queue_list_lock);
+      hash_table_foreach(panvk_d3d12_reuse_recs, entry) {
+         struct panvk_d3d12_reuse_rec *rec = entry->data;
+
+         if (rec->pool != pool)
+            continue;
+         queue_reuse_check_one(device, rec, removed);
+         _mesa_hash_table_remove(panvk_d3d12_reuse_recs, entry);
+         free(rec);
+      }
+      simple_mtx_unlock(&panvk_d3d12_queue_list_lock);
+      queue_reuse_table_release_if_empty();
+   }
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+}
+
+void
+panvk_d3d12_internal_queue_reuse_forget(VkCommandPool pool)
+{
+   if (pool == VK_NULL_HANDLE)
+      return;
+
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+   if (panvk_d3d12_reuse_recs != NULL) {
+      hash_table_foreach(panvk_d3d12_reuse_recs, entry) {
+         struct panvk_d3d12_reuse_rec *rec = entry->data;
+
+         if (rec->pool != pool)
+            continue;
+         _mesa_hash_table_remove(panvk_d3d12_reuse_recs, entry);
+         free(rec);
+      }
+      queue_reuse_table_release_if_empty();
+   }
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+}
+
+int
+panvk_d3d12_internal_queue_reuse_format(char *buf, size_t size,
+                                        const struct panvk_d3d12_reuse_stats *stats,
+                                        uint32_t queue_serial)
+{
+   if (buf == NULL || size == 0 || stats == NULL)
+      return -1;
+
+   const char kind = stats->max_lag_kind != 0 ? stats->max_lag_kind : stats->mode;
+
+   return snprintf(buf, size,
+                   "X-ISS-VK-CMD-GFX-T560 umd reuse checks=%" PRIu64
+                   " early=%" PRIu64 " skipped=%" PRIu64 " max_lag=%s:%" PRIu64
+                   " queue=%u early_tl=%" PRIu64 " lag_subqueue=%u",
+                   stats->checks, stats->early, stats->skipped,
+                   kind == 't' ? "tl" : "sq", stats->max_lag, queue_serial,
+                   stats->early_tl, stats->max_lag_subqueue);
+}
+
+void
+panvk_d3d12_internal_queue_reuse_stats_for_test(
+   struct panvk_d3d12_reuse_stats *out)
+{
+   if (out == NULL)
+      return;
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+   *out = panvk_d3d12_reuse_counts;
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+}
+
+uint32_t
+panvk_d3d12_internal_queue_serial_for_test(struct panvk_d3d12_queue *queue)
+{
+   return queue != NULL ? queue->serial : 0;
+}
+
+void
+panvk_d3d12_internal_queue_complete_for_test(struct panvk_d3d12_queue *queue)
+{
+   uint64_t seqnos[3];
+
+   if (queue == NULL || !queue->sync_targets)
+      return;
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+   for (uint32_t j = 0; j < 3; j++)
+      seqnos[j] = 1 + queue->sync_total[j];
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+   panvk_d3d12_internal_queue_sync_seqnos_set_for_test(queue->vk_queue, seqnos);
+}
+
+/* 拆队列时写计数（只在比较过时写）。在建拆锁之外调用：先取复用检查的锁读一份
+ * 拷贝。 */
+static void
+queue_reuse_log(const struct panvk_d3d12_queue *queue)
+{
+   struct panvk_d3d12_reuse_stats stats;
+   char line[256];
+
+   simple_mtx_lock(&panvk_d3d12_reuse_lock);
+   stats = panvk_d3d12_reuse_counts;
+   simple_mtx_unlock(&panvk_d3d12_reuse_lock);
+
+   if (stats.checks > 0 &&
+       panvk_d3d12_internal_queue_reuse_format(line, sizeof(line), &stats,
+                                               queue->serial) > 0)
+      mesa_logi("%s", line);
+}
 
 VkResult
 panvk_d3d12_internal_queue_create(struct panvk_device *device,
@@ -222,6 +556,12 @@ panvk_d3d12_internal_queue_create(struct panvk_device *device,
    simple_mtx_lock(&panvk_d3d12_queue_list_lock);
    panvk_arch_dispatch_ret(queue->arch, create_gpu_queue, result, device,
                            &queue_info, 0, &vk_queue);
+   if (result == VK_SUCCESS) {
+      /* 复用检查：序号与活队列链表（见"复用检查"一节）。 */
+      queue->serial = ++panvk_d3d12_queue_next_serial;
+      queue->sync_targets = queue->arch == 10;
+      list_addtail(&queue->link, &panvk_d3d12_queue_live);
+   }
    simple_mtx_unlock(&panvk_d3d12_queue_list_lock);
    if (result != VK_SUCCESS) {
       mesa_loge("panvk_d3d12: queue create: step 1 of 2 (create GPU queue) "
@@ -243,6 +583,7 @@ panvk_d3d12_internal_queue_create(struct panvk_device *device,
                 "reverse order: GPU queue",
                 (int)result);
       simple_mtx_lock(&panvk_d3d12_queue_list_lock);
+      list_del(&queue->link);
       panvk_arch_dispatch(queue->arch, destroy_gpu_queue, queue->vk_queue);
       simple_mtx_unlock(&panvk_d3d12_queue_list_lock);
       vk_free(&device->vk.alloc, queue);
@@ -552,6 +893,10 @@ panvk_d3d12_internal_queue_submit_markers(
       queue->init_next++;
    }
    queue->point = point;
+   queue_reuse_note_submit(queue,
+                           has_init ? queue->init_cmdbufs[init_slot]
+                                    : VK_NULL_HANDLE,
+                           cmdbufs, count, point);
    *out_point = point;
 
    STACK_ARRAY_FINISH(cmdbuf_infos);
@@ -798,9 +1143,13 @@ panvk_d3d12_internal_queue_destroy(struct panvk_d3d12_queue *queue,
       device->vk.dispatch_table.DestroyCommandPool(
          panvk_device_to_handle(device), queue->init_pool, NULL);
 
+   /* 复用检查的计数（进程级累计，只在比较过时写），在拆 PanVK 队列之前。 */
+   queue_reuse_log(queue);
+
    /* 从设备队列链表摘下的一步在 destroy_gpu_queue 里，在建拆锁内调用；上面的
-    * CPU 等待在锁外。 */
+    * CPU 等待在锁外。复用检查的活队列链表同在锁内摘下。 */
    simple_mtx_lock(&panvk_d3d12_queue_list_lock);
+   list_del(&queue->link);
    panvk_arch_dispatch(queue->arch, destroy_gpu_queue, queue->vk_queue);
    simple_mtx_unlock(&panvk_d3d12_queue_list_lock);
 

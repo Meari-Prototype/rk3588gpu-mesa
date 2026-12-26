@@ -16,9 +16,10 @@
  *
  * 应用绑了几何着色器时，同一套朝向、剔除、深度偏移与输出写法并进应用几何着色器
  * 的一份变体（panvk_nir_lower_gs_polygon_mode），两处共用本文件的
- * triangle_facing、biased_positions 与 store_polygon_mode_vertex。
+ * triangle_facing、biased_positions 与 store_polygon_mode_vertex。朝向与深度偏移的
+ * 三个算式在 pan_nir_poly.c（pan_nir_pm_*，与 gallium 的 pan_polygon_mode_gs.c 共用）。
  *
- * 本文件不依赖 PAN_ARCH，也不碰 Vulkan 对象：编译在 panvk_vX_device.c 里，
+ * 本文件不依赖 PAN_ARCH，也不碰 Vulkan 对象：编译在 panvk_vX_internal_gs.c 里，
  * sysval 的字节偏移由调用方经 layout 传入。
  */
 // 文档：VK-RAST-FILL
@@ -49,6 +50,7 @@
 #include "compiler/nir/nir_builder.h"
 #pragma clang diagnostic pop
 
+#include "panfrost/compiler/pan_nir_poly.h"
 #include "poly/geometry.h"
 
 void
@@ -262,43 +264,6 @@ load_viewport_params(struct nir_builder *b, nir_def *idx0,
    };
 }
 
-/* 屏幕上有向面积的符号：小于 0 是屏幕上的逆时针（帧缓冲坐标 y 向下），大于 0 是
- * 顺时针。算式见 panvk_nir_polygon_mode_gs 的注释。 */
-static nir_def *
-screen_area_sign(struct nir_builder *b, nir_def *const pos[3],
-                 const struct viewport_params *vp)
-{
-   nir_def *x[3], *y[3], *w[3];
-
-   for (unsigned i = 0; i < 3; i++) {
-      x[i] = nir_channel(b, pos[i], 0);
-      y[i] = nir_channel(b, pos[i], 1);
-      w[i] = nir_channel(b, pos[i], 3);
-   }
-
-   /* 不除 w，直接用裁剪坐标算：顶点可以在近平面后面（w 为 0 或负），除了会出
-    * NaN。屏幕坐标 = 缩放 × 裁剪坐标 / w + 偏移，代数展开后
-    *   sign(屏幕有向面积) = sign(D) · sign·sign · sign(sx·sy)
-    * 其中 D = · - ·。
-    * w0 只以 w0² 出现、恒为正，不进符号。三个 w 都为正（整个在眼前）时这条
-    * 与硬件按变换后坐标算的朝向一致；w 有正有负的三角形（跨近平面）按未裁剪
-    * 投影的绕向算，与剔除用的是同一个值，至少自洽。
-    */
-   nir_def *dx01 = nir_fsub(b, nir_fmul(b, x[1], w[0]), nir_fmul(b, x[0], w[1]));
-   nir_def *dy02 = nir_fsub(b, nir_fmul(b, y[2], w[0]), nir_fmul(b, y[0], w[2]));
-   nir_def *dy01 = nir_fsub(b, nir_fmul(b, y[1], w[0]), nir_fmul(b, y[0], w[1]));
-   nir_def *dx02 = nir_fsub(b, nir_fmul(b, x[2], w[0]), nir_fmul(b, x[0], w[2]));
-
-   nir_def *d = nir_fsub(b, nir_fmul(b, dx01, dy02), nir_fmul(b, dy01, dx02));
-
-   nir_def *w_sign = nir_fmul(b, nir_fsign(b, w[1]), nir_fsign(b, w[2]));
-
-   nir_def *vp_sign =
-      nir_fmul(b, nir_fsign(b, vp->scale_x), nir_fsign(b, vp->scale_y));
-
-   return nir_fmul(b, d, nir_fmul(b, w_sign, vp_sign));
-}
-
 /* 读深度偏移 sysval 里的一个 32 位字，word 是它在
  * struct panvk_polygon_mode_depth_bias 里的序号。 */
 static nir_def *
@@ -311,122 +276,33 @@ load_depth_bias_word(struct nir_builder *b,
       .base = layout->sysval_base);
 }
 
-/* 有限值原样返回，无穷与 NaN 换成 0。顶点在 w = 0 上或三角形退化时，斜率与窗口
- * 深度算出来不是有限值，这类图元的斜率项与指数按 0 处理。 */
-static nir_def *
-finite_or_zero(struct nir_builder *b, nir_def *v)
-{
-   return nir_bcsel(b, nir_flt(b, nir_fabs(b, v), nir_imm_float(b, FLT_MAX)), v,
-                    nir_imm_float(b, 0.0f));
-}
-
-/* 原三角形的深度偏移，单位是窗口深度：
- *
- *    o = m × slope + r × constant，clamp 大于 0 时不超过它、小于 0 时不低于它
- *
- * m 取窗口深度对窗口 x、y 的偏导数绝对值的较大者（规范允许的近似）。顶点的窗口
- * 坐标是"缩放 × 裁剪坐标 / w + 偏移"，偏移不进偏导数；偏导数由两条边解 2×2
- * 线性方程组得到。点与线图元自己没有斜率，这里按原三角形算，同一图元的每个
- * 输出顶点加同一个 o，线上各点的深度因此仍落在偏移后的三角形平面上。
- *
- * r 是深度附件的最小可分辨差：定点深度时驱动已把它乘进 constant；浮点深度时
- * （float_r 不为 0）r = 2^(e - 23)，e 是三个顶点里最大窗口深度的指数，直接由
- * 位形构造（指数域减 23，最小取 1，即最小的规格化数）。 */
+/* 原三角形的深度偏移，单位是窗口深度（算式见 pan_nir_poly.c 的
+ * pan_nir_pm_depth_bias，与 gallium 共用）。constant、slope、clamp、float_r 四个字
+ * 按这个次序从深度偏移 sysval 读：定点深度时驱动已把最小可分辨差 r 乘进 constant，
+ * 浮点深度时 float_r 不为 0。 */
 static nir_def *
 depth_bias_offset(struct nir_builder *b, nir_def *const pos[3],
                   const struct viewport_params *vp,
                   const struct panvk_polygon_mode_gs_layout *layout)
 {
+   /* 逐个读进局部量再填结构：初始化列表里各项的求值次序不定，指令次序要固定。 */
    nir_def *constant = load_depth_bias_word(b, layout, 0);
    nir_def *slope = load_depth_bias_word(b, layout, 1);
    nir_def *clamp = load_depth_bias_word(b, layout, 2);
    nir_def *float_r = load_depth_bias_word(b, layout, 3);
 
-   nir_def *x[3], *y[3], *z[3];
+   const struct pan_nir_pm_depth_bias_params p = {
+      .scale_x = vp->scale_x,
+      .scale_y = vp->scale_y,
+      .scale_z = vp->scale_z,
+      .offset_z = vp->offset_z,
+      .constant = constant,
+      .slope = slope,
+      .clamp = clamp,
+      .float_r = float_r,
+   };
 
-   for (unsigned i = 0; i < 3; i++) {
-      nir_def *inv_w = nir_frcp(b, nir_channel(b, pos[i], 3));
-
-      x[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 0), inv_w),
-                      vp->scale_x);
-      y[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 1), inv_w),
-                      vp->scale_y);
-      z[i] = nir_fmul(b, nir_fmul(b, nir_channel(b, pos[i], 2), inv_w),
-                      vp->scale_z);
-   }
-
-   nir_def *x1 = nir_fsub(b, x[1], x[0]), *x2 = nir_fsub(b, x[2], x[0]);
-   nir_def *y1 = nir_fsub(b, y[1], y[0]), *y2 = nir_fsub(b, y[2], y[0]);
-   nir_def *z1 = nir_fsub(b, z[1], z[0]), *z2 = nir_fsub(b, z[2], z[0]);
-
-   nir_def *det = nir_fsub(b, nir_fmul(b, x1, y2), nir_fmul(b, y1, x2));
-   nir_def *dzdx = nir_fdiv(
-      b, nir_fsub(b, nir_fmul(b, z1, y2), nir_fmul(b, z2, y1)), det);
-   nir_def *dzdy = nir_fdiv(
-      b, nir_fsub(b, nir_fmul(b, z2, x1), nir_fmul(b, z1, x2)), det);
-
-   nir_def *m =
-      finite_or_zero(b, nir_fmax(b, nir_fabs(b, dzdx), nir_fabs(b, dzdy)));
-
-   nir_def *z_max = nir_imm_float(b, 0.0f);
-
-   for (unsigned i = 0; i < 3; i++) {
-      z_max = nir_fmax(
-         b, z_max,
-         finite_or_zero(b, nir_fabs(b, nir_fadd(b, z[i], vp->offset_z))));
-   }
-
-   nir_def *exponent = nir_ushr_imm(b, z_max, 23);
-   nir_def *r = nir_ishl_imm(
-      b, nir_imax(b, nir_iadd_imm(b, exponent, -23), nir_imm_int(b, 1)), 23);
-
-   nir_def *constant_term = nir_bcsel(b, nir_ine_imm(b, float_r, 0),
-                                      nir_fmul(b, constant, r), constant);
-
-   nir_def *o = nir_fadd(b, nir_fmul(b, m, slope), constant_term);
-   nir_def *fzero = nir_imm_float(b, 0.0f);
-
-   return nir_bcsel(b, nir_flt(b, fzero, clamp), nir_fmin(b, o, clamp),
-                    nir_bcsel(b, nir_flt(b, clamp, fzero),
-                              nir_fmax(b, o, clamp), o));
-}
-
-/* 一个输入顶点的位置加上深度偏移 o 之后的裁剪坐标。
- *
- * 硬件对位置做透视除法与视口变换：窗口深度 = 缩放 z × (z / w) + 偏移 z，所以
- * 窗口深度加 o 等于裁剪坐标的 z 加 (o / 缩放 z) × w。这是裁剪坐标上的线性变换，
- * 不除 w：顶点在眼后（w 不大于 0）时同样成立，跨近平面的线裁剪后各点的偏移仍是 o。
- *
- * 规范里深度偏移在裁剪之后，偏移不会让片元被近、远平面裁掉；这里偏移加在裁剪
- * 之前的坐标上，所以原来在裁剪体深度范围内的顶点（w 大于 0 且
- * ndc_min × w ≤ z ≤ w），偏移后仍夹在这个范围内。
- *
- * 两种情形按原样搬 z：o 为 0（没开深度偏移，位形要与输入完全相同）；缩放 z 为 0
- * （视口的 minDepth 等于 maxDepth，窗口深度与 z 无关，偏移无法经裁剪坐标表达）。 */
-static nir_def *
-biased_position(struct nir_builder *b, nir_def *pos, nir_def *o,
-                const struct viewport_params *vp, nir_def *ndc_min)
-{
-   nir_def *z = nir_channel(b, pos, 2);
-   nir_def *w = nir_channel(b, pos, 3);
-   nir_def *fzero = nir_imm_float(b, 0.0f);
-
-   nir_def *moved =
-      nir_fadd(b, z, nir_fmul(b, nir_fdiv(b, o, vp->scale_z), w));
-
-   nir_def *z_low = nir_fmul(b, ndc_min, w);
-   nir_def *inside = nir_iand(
-      b, nir_flt(b, fzero, w),
-      nir_iand(b, nir_fge(b, z, z_low), nir_fge(b, w, z)));
-
-   moved = nir_bcsel(b, inside, nir_fmin(b, nir_fmax(b, moved, z_low), w),
-                     moved);
-
-   nir_def *apply = nir_iand(b, nir_fneu(b, vp->scale_z, fzero),
-                             nir_fneu(b, o, fzero));
-
-   return nir_vec4(b, nir_channel(b, pos, 0), nir_channel(b, pos, 1),
-                   nir_bcsel(b, apply, moved, z), w);
+   return pan_nir_pm_depth_bias(b, pos, &p);
 }
 
 /* 把一个输入顶点的输出原样搬到当前输出顶点上。与直通几何着色器的搬法相同：
@@ -613,7 +489,7 @@ triangle_facing(struct nir_builder *b,
    /* 朝向：屏幕有向面积小于 0 是屏幕上的逆时针。正面方向取
     * VK_FRONT_FACE_COUNTER_CLOCKWISE 时逆时针是正面，取 VK_FRONT_FACE_CLOCKWISE
     * 时反过来。 */
-   nir_def *area = screen_area_sign(b, pos, vp);
+   nir_def *area = pan_nir_pm_screen_area_sign(b, pos, vp->scale_x, vp->scale_y);
    nir_def *front_ccw = nir_flt(b, area, nir_imm_float(b, 0.0f));
 
    nir_def *front_ccw_state = nir_load_push_constant(
@@ -652,7 +528,8 @@ biased_positions(struct nir_builder *b,
       .base = layout->sysval_base);
 
    for (unsigned i = 0; i < 3; i++)
-      out_pos[i] = biased_position(b, pos[i], bias, vp, ndc_min);
+      out_pos[i] = pan_nir_pm_biased_position(b, pos[i], bias, vp->scale_z,
+                                              ndc_min, true);
 }
 
 /* 一个输出顶点上由换法决定的三项：加过深度偏移的位置；三角形的朝向（平面插值

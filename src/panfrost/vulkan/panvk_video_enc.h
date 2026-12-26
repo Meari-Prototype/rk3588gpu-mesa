@@ -54,13 +54,15 @@ enum panvk_video_enc_rc_mode {
    PANVK_VIDEO_ENC_RC_VBR,
 };
 
-/* 码率模型的状态在会话里按字节容量内嵌：编码库的 VENC_RC_STATE 与 VENC_RC_FRAME
- * 不能出现在本头（本头不带编码库的头，见文件开头的说明）。容量 8576 字节 =
- * VENC_RC_STATE 8488 字节（x64 与 arm64 上同值：三个环形窗口里最大的 StatBits 占
- * 8192，另有 QpDeltaIp 之后与 IBits 之前各 4 字节的对齐填充）加 VENC_RC_FRAME
- * 56 字节（无填充）。模型状态按 8 字节对齐存放，8488 已是 8 的倍数，合计 8544 字节，
- * 余 32 字节。panvk_video_enc_rc.c 用编译期核对保证装得下：库的这两个结构变大时先在
- * 那里报错，再改这个数。 */
+/* 码率模型的状态在会话里按字节容量内嵌：vcore 编码公共层（vcore_encode.h）的
+ * struct vcore_enc_rc 与 struct vcore_enc_rc_frame 不能出现在本头（本头不带编码库与
+ * vcore 的头，见文件开头的说明）。容量 8576 字节 = struct vcore_enc_rc 8496 字节
+ * （VENC_RC_STATE 8488 字节加 configured 1 字节，按 8 字节对齐；VENC_RC_STATE 在
+ * x64、arm64 与 x86 上同值：三个环形窗口里最大的 StatBits 占 8192，另有 QpDeltaIp
+ * 之后与 IBits 之前各 4 字节的对齐填充）加 struct vcore_enc_rc_frame 64 字节
+ * （VENC_RC_FRAME 56 字节加 started、reencoded 两个标志，按 8 字节对齐），合计
+ * 8560 字节，余 16 字节。panvk_video_enc_rc.c 用编译期核对保证装得下：这两个结构
+ * 变大时先在那里报错，再改这个数。 */
 #define PANVK_VIDEO_ENC_RC_MODEL_BYTES 8576
 
 /* 码率状态：会话状态的一份。RESET 之后回 DEFAULT 与固定 QP，可选字段回 0。录制时
@@ -90,20 +92,24 @@ struct panvk_video_enc_rc_state {
    int32_t max_qp_i;         /* useMaxQp 时第 0 层的 maxQp.qpI */
    int32_t max_qp_p;         /* useMaxQp 时第 0 层的 maxQp.qpP */
 
-   /* 编码库的模型状态（VENC_RC_STATE）与当前帧的决定（VENC_RC_FRAME），按 8 字节
-    * 对齐内嵌。model_ready 为真表示模型已按配置写过初值；frame_valid 为真表示有一帧
-    * 已经 frame_start、还没有 frame_end 或 skip；frame_reencoded 为真表示本帧已重编
-    * 一次。 */
+   /* struct vcore_enc_rc（模型状态与"已写过初值"的标志），其后按 8 字节对齐放
+    * struct vcore_enc_rc_frame（当前帧的决定与"本帧已开始""本帧已重编一次"两个
+    * 标志）。只由 panvk_video_enc_rc.c 读写，单测经下面两个只读访问函数看标志。 */
    uint64_t model[PANVK_VIDEO_ENC_RC_MODEL_BYTES / 8];
-   bool model_ready;
-   bool frame_valid;
-   bool frame_reencoded;
 };
 
 /* 录制时复制的那部分：结构开头到模型状态之前的字节数。模型状态是会话自己的进度，
  * 录制不记，也不随 CONTROL 记录复制。 */
 #define PANVK_VIDEO_ENC_RC_PARAMS_BYTES \
    offsetof(struct panvk_video_enc_rc_state, model)
+
+/* 码率状态的两个只读访问（实现在 panvk_video_enc_rc.c，给单测用）：模型是否已按
+ * 配置写过初值；是否有一帧已经帧开始、还没有帧结束或丢帧。RC 为空时回假。 */
+bool
+panvk_video_enc_rc_model_ready(const struct panvk_video_enc_rc_state *rc);
+
+bool
+panvk_video_enc_rc_frame_started(const struct panvk_video_enc_rc_state *rc);
 
 /* ---- 参考状态 ---------------------------------------------------------------- */
 
@@ -216,12 +222,12 @@ struct panvk_video_enc_pass {
  *     和判本帧，写 *pass；库的 OVERFLOW 与 LENGTH_MAX 回 1（码流范围不够），其余
  *     拒绝回 -1，通过回 0。被拒时把原因写进 why；
  *   · ref_update：帧通过之后推进会话的参考状态；
- *   · rewrite（可省）：结果判定通过之后改写码流缓冲里的片 NAL。stream 是调用方从
- *     码流缓冲拷出的本帧码流副本（主机内存，不是写合并的映射），stream_cap 是副本的
- *     容量；scratch 是调用方给的暂存区（改写不能原地做：改写后可能变长），scratch_cap
- *     是它的字节数。改写后的片写回 stream（调用方通过后再拷回码流缓冲），字节数
- *     与码率位数写回 *pass。容量不够回 1，其余拒绝回 -1，通过回 0；被拒时把原因写进
- *     why。只有换算块的头置了 slice_rewrite 的帧才调它。
+ *   · rewrite（可省）：结果判定通过之后改写码流缓冲里的片 NAL。stream 是码流缓冲的
+ *     CPU 映射（写合并、不经缓存），stream_cap 是码流容量；scratch 是调用方分配的
+ *     主机工作区，scratch_cap 是它的字节数，大小按 vcore_enc_h264_poc2_host_bytes 取。
+ *     改写在工作区的副本上做（改写不能原地做：改写后可能变长），通过后结果已经在
+ *     stream 里，字节数与码率位数写回 *pass。容量不够回 1，其余拒绝回 -1，通过回 0；
+ *     被拒时把原因写进 why。只有换算块的头置了 slice_rewrite 的帧才调它。
  * 前四个接点必须都在（缺一个时执行一帧按 ERROR 处理）：少了 ref_update 的格式会编出
  * P 帧但参考状态不推进，下一帧就按错的参考编。头里要求改写而 rewrite 为 NULL 时
  * 同样按 ERROR 处理。ops 为 NULL 表示这一种格式还没有接进来，执行一帧同样按 ERROR

@@ -50,6 +50,8 @@
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_root.h"
 #include "d3d12_device.h"
+#include "d3d12_cmd_backend.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_internal_spirv.h"
 #include "d3d12_log.h"
 
@@ -389,7 +391,7 @@ d3d12_internal_shader_get(struct d3d12_device *dev, unsigned which,
 
    /* 编译入口要四套内部绑定布局（建设备第 5 步建出），后端表为空或缺入口
     * 时写原因回假。 */
-   if (dev->backend == NULL || dev->backend->shader_compile == NULL) {
+   if (dev->backend == NULL || dev->backend->shader->shader_compile == NULL) {
       D3D12_LOG_ONCE("internal shader no compile backend",
                      "d3d12_internal_shader_get: device %p has no shader "
                      "compile backend, the internal compute shader (%s) is "
@@ -403,7 +405,7 @@ d3d12_internal_shader_get(struct d3d12_device *dev, unsigned which,
     * 两个线程同时第一次用到同一份时各编一份，独占锁内登记先到的一份，后到的
     * 一份销毁。 */
    memset(&info, 0, sizeof(info));
-   hr = dev->backend->shader_compile(dev, spirv, spirv_size,
+   hr = dev->backend->shader->shader_compile(dev, spirv, spirv_size,
                                      D3D12_INTERNAL_SPIRV_ENTRY_POINT,
                                      push_bytes, &shader, &info);
    if (FAILED(hr)) {
@@ -418,8 +420,8 @@ d3d12_internal_shader_get(struct d3d12_device *dev, unsigned which,
    if ((entry->have & bit) != 0) {
       *out_shader = entry->shaders[which];
       ReleaseSRWLockExclusive(&entry->lock);
-      if (dev->backend->shader_destroy != NULL)
-         dev->backend->shader_destroy(dev, shader);
+      if (dev->backend->shader->shader_destroy != NULL)
+         dev->backend->shader->shader_destroy(dev, shader);
       return true;
    }
    entry->shaders[which] = shader;
@@ -459,9 +461,9 @@ d3d12_internal_shaders_destroy(struct d3d12_device *dev)
 
    AcquireSRWLockExclusive(&entry->lock);
    for (which = 0; which < D3D12_INTERNAL_SHADER_COUNT; which++) {
-      if (dev->backend != NULL && dev->backend->shader_destroy != NULL &&
+      if (dev->backend != NULL && dev->backend->shader->shader_destroy != NULL &&
           (entry->have & d3d12_internal_shader_desc[which].bit) != 0)
-         dev->backend->shader_destroy(dev, entry->shaders[which]);
+         dev->backend->shader->shader_destroy(dev, entry->shaders[which]);
       entry->shaders[which] = NULL;
    }
    entry->have = 0;
@@ -501,7 +503,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
       return E_FAIL;
    }
 
-   if (dev->backend == NULL || dev->backend->cmd_bind_compute_shader == NULL) {
+   if (dev->backend == NULL || dev->backend->cmd->cmd_bind_compute_shader == NULL) {
       D3D12_LOG_ONCE("internal shader no bind backend",
                      "%s: %s %p: this build has no shader bind backend, the "
                      "internal compute shader (%s) is not bound",
@@ -510,7 +512,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return E_FAIL;
    }
-   hr = dev->backend->cmd_bind_compute_shader(dev, cmdbuf, shader);
+   hr = dev->backend->cmd->cmd_bind_compute_shader(dev, cmdbuf, shader);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("internal shader bind failed",
                      "%s: %s %p: backend cmd_bind_compute_shader returned "
@@ -522,7 +524,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
       return hr;
    }
 
-   if (dev->backend->cmd_push_root == NULL) {
+   if (dev->backend->cmd->cmd_push_root == NULL) {
       D3D12_LOG_ONCE("internal shader no push backend",
                      "%s: %s %p: this build has no push backend, the internal "
                      "compute shader (%s) parameters are not pushed",
@@ -531,7 +533,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return E_FAIL;
    }
-   hr = dev->backend->cmd_push_root(dev, cmdbuf, D3D12_INTERNAL_STAGE_COMPUTE,
+   hr = dev->backend->cmd->cmd_push_root(dev, cmdbuf, D3D12_INTERNAL_STAGE_COMPUTE,
                                     push, push_bytes / 4);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("internal shader push failed",
@@ -545,7 +547,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
       return hr;
    }
 
-   if (dev->backend->cmd_dispatch == NULL) {
+   if (dev->backend->cmd->cmd_dispatch == NULL) {
       D3D12_LOG_ONCE("internal shader no dispatch backend",
                      "%s: %s %p: this build has no dispatch backend, the "
                      "internal compute shader (%s) is not dispatched",
@@ -554,7 +556,7 @@ d3d12_internal_shader_record(struct d3d12_device *dev, void *cmdbuf,
          d3d12_cmd_list_backend_failed(hCommandList, E_FAIL);
       return E_FAIL;
    }
-   hr = dev->backend->cmd_dispatch(dev, cmdbuf, groups_x, groups_y, groups_z);
+   hr = dev->backend->cmd->cmd_dispatch(dev, cmdbuf, groups_x, groups_y, groups_z);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("internal shader dispatch failed",
                      "%s: %s %p: backend cmd_dispatch returned HRESULT "
@@ -967,25 +969,25 @@ d3d12_internal_shader_dispatch_sfb(
    mirror = (uint8_t *)(((uintptr_t)mirror + 31u) & ~(uintptr_t)31u);
    memcpy(mirror, descs, sizeof(descs));
 
-   if (dev->backend == NULL || dev->backend->cmd_update_buffer == NULL ||
-       dev->backend->cmd_barrier == NULL ||
+   if (dev->backend == NULL || dev->backend->cmd->cmd_update_buffer == NULL ||
+       dev->backend->cmd->cmd_barrier == NULL ||
        dev->backend->heap_set_create == NULL ||
-       dev->backend->cmd_bind_heap_sets == NULL) {
+       dev->backend->cmd->cmd_bind_heap_sets == NULL) {
       D3D12_LOG_ONCE("sfb no descriptor backend",
                      "%s: list %p: this build has no update buffer, barrier, "
                      "heap set create or bind heap sets backend (update buffer "
                      "%p, barrier %p, set create %p, bind sets %p), the sampler "
                      "feedback transcode is not recorded",
                      entry, (void *)list,
-                     dev->backend != NULL ? (void *)dev->backend->cmd_update_buffer : NULL,
-                     dev->backend != NULL ? (void *)dev->backend->cmd_barrier : NULL,
+                     dev->backend != NULL ? (void *)dev->backend->cmd->cmd_update_buffer : NULL,
+                     dev->backend != NULL ? (void *)dev->backend->cmd->cmd_barrier : NULL,
                      dev->backend != NULL ? (void *)dev->backend->heap_set_create : NULL,
-                     dev->backend != NULL ? (void *)dev->backend->cmd_bind_heap_sets : NULL);
+                     dev->backend != NULL ? (void *)dev->backend->cmd->cmd_bind_heap_sets : NULL);
       hr = E_FAIL;
       goto fail;
    }
 
-   hr = dev->backend->cmd_update_buffer(dev, cmdbuf, buffer, offset,
+   hr = dev->backend->cmd->cmd_update_buffer(dev, cmdbuf, buffer, offset,
                                         (uint64_t)sizeof(descs), descs);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("sfb update buffer failed",
@@ -999,7 +1001,7 @@ d3d12_internal_shader_dispatch_sfb(
 
    /* 描述由传输写落到 GPU 内存，派发在计算阶段读它们：一条传输写→计算读的
     * 屏障保证可见。 */
-   hr = dev->backend->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
+   hr = dev->backend->cmd->cmd_barrier(dev, cmdbuf, D3D12_CMD_STAGE_ALL_TRANSFER,
                                   D3D12_CMD_ACCESS_TRANSFER_WRITE,
                                   D3D12_CMD_STAGE_COMPUTE_SHADER,
                                   D3D12_CMD_ACCESS_SHADER_READ);
@@ -1024,7 +1026,7 @@ d3d12_internal_shader_dispatch_sfb(
    }
 
    sets[0] = set;
-   hr = dev->backend->cmd_bind_heap_sets(dev, cmdbuf,
+   hr = dev->backend->cmd->cmd_bind_heap_sets(dev, cmdbuf,
                                          D3D12_INTERNAL_STAGE_COMPUTE, sets);
    if (FAILED(hr)) {
       D3D12_LOG_ONCE("sfb bind sets failed",

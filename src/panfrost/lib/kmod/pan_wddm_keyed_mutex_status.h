@@ -137,7 +137,9 @@ pan_wddm_keyed_mutex_release_class(uint32_t nt)
 enum pan_wddm_keyed_mutex_skip {
    /* 打开了键控互斥，或资源本来就不带 */
    PAN_WDDM_KM_SKIP_NONE = 0,
-   /* 系统 D3D12 运行时的版本不在运行时私有数据的版本表内，没有按它取句柄 */
+   /* 系统 D3D12 运行时的版本不在运行时私有数据的版本表内，没有按它取句柄；
+    * 或者是同族未核实的修订号（pan_wddm_rt_priv_runtime_class），按它取的两个
+    * 句柄打开失败（含传输缺入口），降级为不带键控互斥 */
    PAN_WDDM_KM_SKIP_RUNTIME_UNVERIFIED,
    /* 运行时私有数据的块长度不合格，或标了键控互斥而句柄为 0 */
    PAN_WDDM_KM_SKIP_MALFORMED,

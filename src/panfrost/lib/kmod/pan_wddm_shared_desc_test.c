@@ -35,6 +35,8 @@
  *      的专门原因拒绝并写出类别 4，D3D12 核对收下；类别 4 的八条规则各改一处逐条
  *      拒绝；格式 0 与纹理布局 UNDEFINED 两个"未定"取值；只建堆与缓冲两种形状。
  *      类别 0～3 的每个用例同时过两种核对，结果不同即判失败。
+ *   8. 头部与 RKG_SURF_PRIV 逐字段：14 个字段各写一个互不相同的值，整块拷进契约头的
+ *      结构后逐字段读回（编译期另有 14 条偏移断言与魔数、版本、立体位三个同值断言）。
  *
  * 输入说明：合格值的尺寸取开发板实测的 dwm 共享面（1920×1080、B8G8R8A8_UNORM、
  * 行距 7680、图像大小 8294400）与可显示计划的交换链缓冲（0x20002）；数值上限取
@@ -50,21 +52,49 @@
 #include <stdio.h>
 #include <string.h>
 
-/* 头部与契约头的 RKG_SURF_PRIV 逐字节同一布局；两个魔数与两个修饰符同值。 */
+/* 头部与契约头的 RKG_SURF_PRIV 逐字节同一布局（14 个字段的偏移逐个对照）；两个
+ * 魔数、版本、立体位与两个修饰符同值。 */
 _Static_assert(sizeof(struct pan_wddm_shared_head) == sizeof(RKG_SURF_PRIV),
                "the shared head is the RKG_SURF_PRIV layout");
+_Static_assert(offsetof(struct pan_wddm_shared_head, magic) ==
+                  offsetof(RKG_SURF_PRIV, Magic),
+               "shared head magic at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, version) ==
+                  offsetof(RKG_SURF_PRIV, Version),
+               "shared head version at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, flags) ==
+                  offsetof(RKG_SURF_PRIV, Flags),
+               "shared head flags at the RKG_SURF_PRIV offset");
 _Static_assert(offsetof(struct pan_wddm_shared_head, width) ==
                   offsetof(RKG_SURF_PRIV, Width),
                "shared head width at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, height) ==
+                  offsetof(RKG_SURF_PRIV, Height),
+               "shared head height at the RKG_SURF_PRIV offset");
 _Static_assert(offsetof(struct pan_wddm_shared_head, pitch) ==
                   offsetof(RKG_SURF_PRIV, Pitch),
                "shared head pitch at the RKG_SURF_PRIV offset");
 _Static_assert(offsetof(struct pan_wddm_shared_head, format) ==
                   offsetof(RKG_SURF_PRIV, Format),
                "shared head format at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, bind_flags) ==
+                  offsetof(RKG_SURF_PRIV, BindFlags),
+               "shared head bind flags at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, misc_flags) ==
+                  offsetof(RKG_SURF_PRIV, MiscFlags),
+               "shared head misc flags at the RKG_SURF_PRIV offset");
 _Static_assert(offsetof(struct pan_wddm_shared_head, mip_levels) ==
                   offsetof(RKG_SURF_PRIV, MipLevels),
                "shared head mip levels at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, array_size) ==
+                  offsetof(RKG_SURF_PRIV, ArraySize),
+               "shared head array size at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, sample_count) ==
+                  offsetof(RKG_SURF_PRIV, SampleCount),
+               "shared head sample count at the RKG_SURF_PRIV offset");
+_Static_assert(offsetof(struct pan_wddm_shared_head, reserved) ==
+                  offsetof(RKG_SURF_PRIV, RightOffset),
+               "shared head reserved at the RKG_SURF_PRIV.RightOffset offset");
 _Static_assert(offsetof(struct pan_wddm_shared_head, modifier) ==
                   offsetof(RKG_SURF_PRIV, Modifier),
                "shared head modifier at the RKG_SURF_PRIV offset");
@@ -72,6 +102,10 @@ _Static_assert(PAN_WDDM_SHARED_HEAD_MAGIC == 0x544B4752u,
                "'TKGR' multi-char value");
 _Static_assert(PAN_WDDM_SHARED_HEAD_MAGIC == RKG_SURF_PRIV_MAGIC,
                "the head magic is RKG_SURF_PRIV_MAGIC");
+_Static_assert(PAN_WDDM_SHARED_HEAD_VERSION == RKG_SURF_PRIV_VERSION,
+               "the head version is RKG_SURF_PRIV_VERSION");
+_Static_assert(PAN_WDDM_SHARED_HEAD_F_STEREO == RKG_SURF_PRIV_F_STEREO,
+               "the head stereo flag is RKG_SURF_PRIV_F_STEREO");
 _Static_assert(PAN_WDDM_SHARED_DESC_MAGIC == 0x44313253u,
                "'D12S' multi-char value");
 _Static_assert(PAN_WDDM_SHARED_MOD_AFBC_0X51 == RKG_SURF_MOD_AFBC,
@@ -280,6 +314,50 @@ case_pack(void)
    CHECK(pan_wddm_shared_priv_pack(&head, &desc, out,
                                    PAN_WDDM_SHARED_PRIV_BYTES - 1) == 0);
    CHECK(pan_wddm_shared_priv_pack(&head, &desc, NULL, sizeof(out)) == 0);
+}
+
+/* 头部 14 个字段各写一个互不相同的值（每个值的各字节也互不相同），按字节拷进
+ * 契约头的 RKG_SURF_PRIV 后逐字段读回：编译期断言之外再按运行时的读法确认同宽
+ * 字段没有换位，偏移 44 的格子按新名 RightOffset 与旧名 Reserved 读都是同一个值。 */
+static void
+case_head_mirror(void)
+{
+   struct pan_wddm_shared_head head;
+   RKG_SURF_PRIV surf;
+
+   memset(&head, 0, sizeof(head));
+   head.magic = 0x01020304u;
+   head.version = 0x0506u;
+   head.flags = 0x0708u;
+   head.width = 0x090A0B0Cu;
+   head.height = 0x0D0E0F10u;
+   head.pitch = 0x11121314u;
+   head.format = 0x15161718u;
+   head.bind_flags = 0x191A1B1Cu;
+   head.misc_flags = 0x1D1E1F20u;
+   head.mip_levels = 0x21222324u;
+   head.array_size = 0x25262728u;
+   head.sample_count = 0x292A2B2Cu;
+   head.reserved = 0x2D2E2F30u;
+   head.modifier = 0x3132333435363738ull;
+
+   memset(&surf, 0xA5, sizeof(surf));
+   memcpy(&surf, &head, sizeof(surf));
+   CHECK(surf.Magic == head.magic);
+   CHECK(surf.Version == head.version);
+   CHECK(surf.Flags == head.flags);
+   CHECK(surf.Width == head.width);
+   CHECK(surf.Height == head.height);
+   CHECK(surf.Pitch == head.pitch);
+   CHECK(surf.Format == head.format);
+   CHECK(surf.BindFlags == head.bind_flags);
+   CHECK(surf.MiscFlags == head.misc_flags);
+   CHECK(surf.MipLevels == head.mip_levels);
+   CHECK(surf.ArraySize == head.array_size);
+   CHECK(surf.SampleCount == head.sample_count);
+   CHECK(surf.RightOffset == head.reserved);
+   CHECK(surf.Reserved == head.reserved);
+   CHECK(surf.Modifier == head.modifier);
 }
 
 static void
@@ -1288,6 +1366,7 @@ int
 main(void)
 {
    case_pack();
+   case_head_mirror();
    case_identity();
    case_heap();
    case_resource();

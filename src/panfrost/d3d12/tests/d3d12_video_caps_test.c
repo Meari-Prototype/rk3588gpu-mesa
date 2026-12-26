@@ -41,7 +41,7 @@
  *     常量 0、运动估计 NONE 与全 0、扩展命令 0 条与五类 E_INVALIDARG、加密与
  *     内容保护四类 E_INVALIDARG（各写一行）、架构 IOCoherent TRUE、处理的受
  *     保护资源 NONE。
- *   - 编码 15 类与协商（编码库的判定与常量经 venc_d3d12.h / venc_h264.h /
+ *   - 编码 15 类与协商（换算层与编码库的判定与常量经 d3d12_video_enc_map.h / venc_h264.h /
  *     venc_h265.h 的同一份，布局块的期望按库的布局函数逐块求和）：ENCODER_
  *     CODEC 的三个标准按各自的开关分、PROFILE_LEVEL 的档与上下界、分辨率范围
  *     与倍数 2、输入格式只收 NV12、码率模式 CQP/CBR/VBR、帧内刷新与子区域只

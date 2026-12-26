@@ -14,7 +14,7 @@
 #include "util/u_debug.h"
 
 /* 批次切换的分类计时。开关是 RK_UMD_D3D9_TIMING，与 D3D9 前端的绘制计时同一个
- * 变量（d3d10umd/D3D9Timing.h）；缺省关闭，打开后每提交一个批次写一行
+ * 变量（d3d10umd/d3d9/D3D9Timing.h）；缺省关闭，打开后每提交一个批次写一行
  * "panfrost timing: batch ..."。字段与判读见
  * rk3588gpu-win/docs/d3d9/testing/apps/testing.md 的"绘制计时"一节。
  *

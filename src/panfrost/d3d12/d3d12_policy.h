@@ -8,13 +8,14 @@
  *
  * 判定的口径（判定次序、开关、拒绝名单的来源串）都在模块文档；D3D12 缺省
  * 打开，判定逻辑本体
- * 在 d3d12_policy.cpp，经 d3d10umd 的纯逻辑头 UmdPolicy.h（只包含、不修改），
+ * 在 d3d12_policy.cpp，经 win32_umd_common 的纯逻辑头 UmdDeny.h、UmdSwitch.h
+ * （只包含、不修改），
  * 本头文件只列 C 接口：
  * - d3d12_policy_decide：纯判定。输入"已读出的开关与名单原文"，输出结果，不
  *   做系统调用，供单测覆盖全部判定次序组合。
  * - d3d12_policy_gate：放行门。读环境变量与文件、判定、按 reference.md 的行
  *   格式记日志，返回是否放行。OpenAdapter12 在参数校验之后调用它。
- * UmdPolicy.h 是 C++ 头（命名空间 d3d10umd_policy），判定逻辑只写一份，所以
+ * 这两个头是 C++ 头（命名空间 d3d10umd_policy），判定逻辑只写一份，所以
  * 实现在一个 C++ 文件里、经这里的 extern "C" 接口给 C 的调用方与单测用。
  *
  * 文档：D12-LOAD-POL
@@ -71,7 +72,7 @@ struct d3d12_policy_input {
  *   "file C:\rock5t\rk_d3d12_off.txt" 或 D3D12_POLICY_OFF_DLL_LABEL；
  * - REFUSE_DENYLIST：命中的来源串：驱动内建名单表为 "table"，共享四路与 D3D
  *   用户态驱动相同："env" / "file" / "legacy-env" / "legacy-file"
- *   （UmdPolicy.h 的 DenySourceName）。 */
+ *   （UmdDeny.h 的 DenySourceName）。 */
 enum d3d12_policy_verdict {
    D3D12_POLICY_ACCEPT = 0,
    D3D12_POLICY_REFUSE_SWITCH,
@@ -86,7 +87,7 @@ struct d3d12_policy_result {
 
 /* 纯判定（README"判定次序"表的次序）：总开关 → D3D12 关闭开关 → 驱动内建名单
  * 表 → 共享拒绝名单四路 → 放行。不做系统调用、不读模块状态；名单的语法与四路
- * 先后归 UmdPolicy.h 的 ScanList 与 EvaluateDeny。in->process 为 NULL 时按空名
+ * 先后归 UmdDeny.h 的 ScanList 与 EvaluateDeny。in->process 为 NULL 时按空名
  * 处理（只拦 `*` 与 `!*`）。 */
 void
 d3d12_policy_decide(const struct d3d12_policy_input *in,

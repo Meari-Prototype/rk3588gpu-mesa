@@ -20,9 +20,9 @@
  *     -EINVAL = 参数指向的对象不成立（如别名没有后备 BO、平铺资源没有分配）。
  * 失败时所有出参一律清零。
  *
- * 前端经 /alternatename 弱链接这些入口（写法照 FE/SharedSync.cpp 的
- * d3d10umd_no_wddm_context_sync 段）：纯软件构建里 panfrost 没编入，落到前端里的空
- * 实现返回 NULL / -ENOSYS；软件屏本就不建 VideoDevice、走不到这里。
+ * 纯软件构建里 panfrost 没编入，前端由 meson 编入 FE/PanfrostStubs.c，其中的空
+ * 实现照本头的原型写（包含本头核对签名），返回 NULL / -ENOSYS；软件屏本就不建
+ * VideoDevice、走不到这里。
  */
 // 文档：VID-D11V-SUB
 

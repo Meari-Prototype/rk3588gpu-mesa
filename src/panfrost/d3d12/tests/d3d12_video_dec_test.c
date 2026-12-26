@@ -65,6 +65,7 @@
  */
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_ddi_areas.h"
 #include "d3d12_ddi_stubs.h"
@@ -3379,7 +3380,7 @@ case_av1(void)
 /* ---- 旧格式与 JPEG：角色、参考、计数、拷贝与填充的入口 ---------------------- */
 
 /* MPEG-2 的 tcela-6 第一个序列头的两张矩阵（码流次序 = Z 字形次序）：与公共层
- * vcore_decode_test.cpp 的 tcela6_intra_zz 与 tcela6_inter_zz 同一份值。 */
+ * vcore_decode_legacy_test.cpp 的 tcela6_intra_zz 与 tcela6_inter_zz 同一份值。 */
 static const uint16_t legacy_mpeg2_intra_zz[64] = {
    8, 16, 16, 19, 16, 19, 22, 22, 22, 22, 22, 22, 26, 24, 26, 27,
    27, 27, 26, 26, 26, 26, 27, 27, 27, 29, 29, 29, 34, 34, 34, 29,
@@ -3506,7 +3507,7 @@ legacy_jpeg_huffman(DXVA_HuffmanTable_MJPEG *h)
 }
 
 /* MPEG-2 一帧的输入：720×480 的帧（堆按 720×576 建），tcela-6 的 P 帧值与三片片
- * 表（与公共层 vcore_decode_test.cpp 的 mpeg2_frame_a_input 同源）；intra 为真时
+ * 表（与公共层 vcore_decode_legacy_test.cpp 的 mpeg2_frame_a_input 同源）；intra 为真时
  * 是 I 帧（bPicIntra 1、两个参考号 0xFFFF）。with_qm 为假时本帧不交量化矩阵。
  * 输出是输出纹理的 layer 层；参考数组一项（旧格式的参考按表面号，这一项不参与）。 */
 static void
@@ -3668,7 +3669,7 @@ exec_jpeg_frame_init(void)
 
 /* 合成的一帧 JPEG 码流：SOI、SOS 与熵编码段，SOS 在偏移 2，逐段走读不到 SOF（库
  * 因此不核采样因子）。本机没有 4:0:0 与 4:2:2 的样本文件，这一份与公共层
- * vcore_decode_test.cpp 的 test_jpeg_gray、test_jpeg_yuy2 同一做法。灰度图的 SOS
+ * vcore_decode_jpeg_test.cpp 的 test_jpeg_gray、test_jpeg_yuy2 同一做法。灰度图的 SOS
  * 分量数为 1（4:0:0），三分量的为 3（4:2:2 交给 YUY2）。 */
 #define JPEG_PLAIN_LEN 96u
 static uint8_t jpeg_plain_stream[JPEG_PLAIN_LEN];
@@ -3796,6 +3797,7 @@ static struct {
 } test_pushes[TEST_PUSH_CALLS];
 static unsigned test_push_count;
 static struct d3d12_device_backend test_backend;
+static struct d3d12_cmd_backend test_cmd;
 
 static HRESULT
 test_push_root(struct d3d12_device *dev, void *cmdbuf, uint32_t stages,
@@ -3821,7 +3823,9 @@ static void
 exec_push_hook_install(void)
 {
    test_backend = *dev.backend;
-   test_backend.cmd_push_root = test_push_root;
+   test_cmd = *test_backend.cmd;
+   test_cmd.cmd_push_root = test_push_root;
+   test_backend.cmd = &test_cmd;
    dev.backend = &test_backend;
    test_push_count = 0;
 }
@@ -3953,11 +3957,11 @@ exec_shader_compile_count(void)
    return n;
 }
 
-/* MPEG-4 Part 2 一帧的输入：图像参数与一片片表，字段取公共层 vcore_decode_test.cpp
- * 的 P-VOP 与 N-VOP 用例（片位置 0、位偏移 45，码流 2048 字节）。nvop 为真时是
- * N-VOP（vop_coded 0：不调库、不提交，前向参考的原生块整块拷到当前号）；否则
- * fwd 为 0xFFFF 的是 I-VOP。width 与 height 是本帧的像素宽高（MPEG-4 的 vop 尺寸
- * 不必是 16 的倍数）；layer 是输出纹理的层。 */
+/* MPEG-4 Part 2 一帧的输入：图像参数与一片片表，字段取公共层
+ * vcore_decode_legacy_test.cpp 的 P-VOP 与 N-VOP 用例（片位置 0、位偏移 45，码流
+ * 2048 字节）。nvop 为真时是 N-VOP（vop_coded 0：不调库、不提交，前向参考的原生
+ * 块整块拷到当前号）；否则 fwd 为 0xFFFF 的是 I-VOP。width 与 height 是本帧的像素
+ * 宽高（MPEG-4 的 vop 尺寸不必是 16 的倍数）；layer 是输出纹理的层。 */
 static void
 exec_mpeg4_frame_init(int nvop, uint32_t cur, uint32_t fwd, uint32_t width,
                       uint32_t height, uint32_t layer)

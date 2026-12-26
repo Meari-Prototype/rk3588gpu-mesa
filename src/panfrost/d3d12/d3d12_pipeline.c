@@ -64,19 +64,10 @@
 #include "d3d12_pipeline_trace.h"
 #include "d3d12_root_signature.h"
 #include "d3d12_shader.h"
+#include "d3d12_shader_backend.h"
 #include "d3d12_shader_cache.h"
 #include "d3d12_shader_dxbc.h"
 #include "d3d12_shader_dxil.h"
-
-/* PanVK 一侧的反序列化入口（定义在 vulkan/panvk_d3d12_shader_cache.c）。前端不
- * 包含 Vulkan 头，按调用形状另声明一次，与 d3d12_shader_cache.c 的写法相同：
- * 设备与着色器按 void * 传，返回码是 VkResult（32 位枚举），成功是 0。没有编
- * PanVK 驱动时（D3D12_WITH_PANVK_DEVICE 为假）它不存在，调用处按失败处理。 */
-#ifdef D3D12_WITH_PANVK_DEVICE
-int32_t
-panvk_d3d12_shader_deserialize(void *device, const void *data, size_t size,
-                               void **out_shader);
-#endif
 
 /* 建成的对象在头部里的标记；销毁时据此判断对象是否建成过。 */
 #define D3D12_PIPELINE_MAGIC 0x204F5350u /* 'PSO ' 按小端读成的 32 位值 */
@@ -423,19 +414,19 @@ pipeline_cached_shader_info(struct d3d12_device *dev, void *shader,
                             struct d3d12_device_shader_info *out)
 {
    if (dev == NULL || dev->backend == NULL ||
-       dev->backend->shader_cache_info == NULL) {
+       dev->backend->shader->shader_cache_info == NULL) {
       d3d12_log_once("pfnCreatePipelineState", "shader cache: no summary entry",
                      "pfnCreatePipelineState: device %p cannot read the summary "
                      "of the cached shader %p (backend %p, shader_cache_info "
                      "entry %s); the entry is treated as a cache miss",
                      (void *)dev, shader, (const void *)dev->backend,
                      dev->backend != NULL &&
-                            dev->backend->shader_cache_info != NULL
+                            dev->backend->shader->shader_cache_info != NULL
                         ? "present"
                         : "missing");
       return false;
    }
-   if (dev->backend->shader_cache_info(dev, shader, out) != S_OK) {
+   if (dev->backend->shader->shader_cache_info(dev, shader, out) != S_OK) {
       d3d12_log_once("pfnCreatePipelineState", "shader cache: summary failed",
                      "pfnCreatePipelineState: device %p cannot read the summary "
                      "of the cached shader %p; the entry is treated as a cache "
@@ -461,7 +452,7 @@ pipeline_library_compute_shader(struct d3d12_device *dev, void *pso,
    struct d3d12_pipeline_library_entry_info entry;
    const void *library = ref->hLibrary.pDrvPrivate;
    void *shader = NULL;
-   int32_t result;
+   HRESULT hr;
    char entry_key_text[D3D12_PIPELINE_CACHE_KEY_TEXT_MAX];
 
    if (library == NULL)
@@ -509,28 +500,29 @@ pipeline_library_compute_shader(struct d3d12_device *dev, void *pso,
       return false;
    }
 
-#ifdef D3D12_WITH_PANVK_DEVICE
-   result = panvk_d3d12_shader_deserialize(dev->logical_device,
-                                           entry.stages[0].data,
-                                           entry.stages[0].size, &shader);
-#else
-   result = 1; /* 本档没有 PanVK 一侧，与反序列化失败同样处理 */
-#endif
-   if (result != 0 || shader == NULL) {
+   /* 读回经后端表的 shader_deserialize（d3d12_shader_backend.h）；表项为空（不带 PanVK
+    * 的档）时与反序列化失败同样处理。 */
+   if (dev->backend != NULL && dev->backend->shader->shader_deserialize != NULL)
+      hr = dev->backend->shader->shader_deserialize(dev, entry.stages[0].data,
+                                            entry.stages[0].size, &shader);
+   else
+      hr = E_FAIL;
+   if (FAILED(hr) || shader == NULL) {
       d3d12_log_once("pfnCreatePipelineState",
                      "pipeline library: deserialize failed",
                      "pfnCreatePipelineState: pipeline state %p: "
                      "LibraryReference.hLibrary=%p PipelineIndex=%u stage "
                      "compute payload %zu bytes with key %s did not deserialize "
-                     "(VkResult %d), device %p; the pipeline state is translated "
-                     "and compiled as before",
+                     "(HRESULT 0x%08lx), device %p; the pipeline state is "
+                     "translated and compiled as before",
                      pso, library, (unsigned)ref->PipelineIndex,
-                     entry.stages[0].size, key_text, (int)result, (void *)dev);
+                     entry.stages[0].size, key_text, (unsigned long)hr,
+                     (void *)dev);
       return false;
    }
    if (!pipeline_cached_shader_info(dev, shader, out_info)) {
-      if (dev->backend != NULL && dev->backend->shader_destroy != NULL) {
-         dev->backend->shader_destroy(dev, shader);
+      if (dev->backend != NULL && dev->backend->shader->shader_destroy != NULL) {
+         dev->backend->shader->shader_destroy(dev, shader);
       } else {
          d3d12_log_once("pfnCreatePipelineState",
                         "pipeline library: no shader destroy",
@@ -888,19 +880,21 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
          /* 命中行在摘要取回成功之后才写：摘要取不回时这个条目不能用，下面按
           * 未命中仍然编译，写 miss 行，不留"命中却没有 miss"的假象。 */
          if (pipeline_cached_shader_info(dev, cached_shader, &compiled)) {
-            d3d12_log("shader cache hit: stage compute key %s", key_text);
+            d3d12_log_first_n("shader cache", "compute hit",
+                              "shader cache hit: stage compute key %s", key_text);
             panvk_shader = cached_shader;
             cache_hit = true;
          } else {
-            d3d12_log("shader cache miss: stage compute key %s", key_text);
+            d3d12_log_first_n("shader cache", "compute miss",
+                              "shader cache miss: stage compute key %s", key_text);
             /* 摘要取不回时这个条目不能用：交回后端，按未命中仍然编译。查询时
              * 已计的一次命中移到未命中，汇总行的命中数只含真正换用的着色器。 */
             d3d12_shader_cache_note_hits_discarded(dev, 1u, false);
             /* 这份值查验通过却没有用上：0118 版调一次未用回调。 */
             d3d12_shader_cache_note_value_unused(dev, hRTPipelineState,
                                                  &cache_key);
-            if (dev->backend != NULL && dev->backend->shader_destroy != NULL) {
-               dev->backend->shader_destroy(dev, cached_shader);
+            if (dev->backend != NULL && dev->backend->shader->shader_destroy != NULL) {
+               dev->backend->shader->shader_destroy(dev, cached_shader);
             } else {
                d3d12_log_once("pfnCreatePipelineState",
                               "shader cache: no shader destroy",
@@ -913,7 +907,8 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
             }
          }
       } else {
-         d3d12_log("shader cache miss: stage compute key %s", key_text);
+         d3d12_log_first_n("shader cache", "compute miss",
+                           "shader cache miss: stage compute key %s", key_text);
       }
    }
 
@@ -963,7 +958,7 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
          return E_INVALIDARG;
       }
 
-      if (dev->backend == NULL || dev->backend->shader_compile == NULL) {
+      if (dev->backend == NULL || dev->backend->shader->shader_compile == NULL) {
          d3d12_log_once("pfnCreatePipelineState", "no shader compiler",
                         "pfnCreatePipelineState: device %p has no shader "
                         "compiler (backend is %p), pipeline state %p, SPIR-V "
@@ -977,12 +972,12 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
 
       push_bytes = checked.root_signature.push_constant_dwords * 4u;
       t1 = d3d12_pipeline_now();
-      /* 编译入口接收的是 SPIR-V 码流里的入口点名字（d3d12_device.h 后端表
-       * shader_compile 的约定，vk_spirv_to_nir 按它在码流里查找）：翻译库写码流时
+      /* 编译入口接收的是 SPIR-V 码流里的入口点名字（d3d12_device.h"设备后端"一段
+       * 着色器一节写的 shader_compile 的约定，vk_spirv_to_nir 按它在码流里查找）：翻译库写码流时
        * 一律写 main（D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT，依据见该宏）。
        * translated.entry_point 是 DXIL 一侧的名字，可以与码流里的不同，
        * 仅写入日志。 */
-      hr = dev->backend->shader_compile(dev, translated.spirv,
+      hr = dev->backend->shader->shader_compile(dev, translated.spirv,
                                         translated.spirv_size,
                                         D3D12_SHADER_DXIL_SPIRV_ENTRY_POINT,
                                         push_bytes, &panvk_shader, &compiled);
@@ -1018,8 +1013,8 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
    if (d3d12_dxil_program_check_limits(compiled.workgroup_x, compiled.workgroup_y,
                                        compiled.workgroup_z,
                                        compiled.shared_size, &limits) != NULL) {
-      if (dev->backend->shader_destroy != NULL) {
-         dev->backend->shader_destroy(dev, panvk_shader);
+      if (dev->backend->shader->shader_destroy != NULL) {
+         dev->backend->shader->shader_destroy(dev, panvk_shader);
       } else {
          d3d12_log_once("pfnCreatePipelineState", "no shader destroy",
                         "pfnCreatePipelineState: pipeline state %p cannot "
@@ -1055,8 +1050,8 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
     * 编译结果交回后端：与"内存不足返回 E_OUTOFMEMORY"同一口径。 */
    cache_key_store = HeapAlloc(GetProcessHeap(), 0, sizeof(*cache_key_store));
    if (cache_key_store == NULL) {
-      if (dev->backend != NULL && dev->backend->shader_destroy != NULL) {
-         dev->backend->shader_destroy(dev, panvk_shader);
+      if (dev->backend != NULL && dev->backend->shader->shader_destroy != NULL) {
+         dev->backend->shader->shader_destroy(dev, panvk_shader);
       } else {
          d3d12_log_once("pfnCreatePipelineState", "no shader destroy",
                         "pfnCreatePipelineState: pipeline state %p cannot "
@@ -1101,30 +1096,33 @@ d3d12_pipeline_create(D3D12DDI_HDEVICE hDevice,
 
    /* 资源计数的四项由翻译时的映射回调累计，不在序列化的着色器里：缓存命中时
     * 没有翻译，这几项取不回（不从别处凑数），命中行的这一整段不写。未命中路径
-    * 的行与接入缓存之前逐字相同。 */
+    * 的行与接入缓存之前逐字相同。两种写法共用一个键，本进程前 8 个写关键行，
+    * 之后详细开关下写详细行、关闭时只计数（d3d12_log_first_n）。 */
    if (cache_hit) {
-      d3d12_log("pfnCreatePipelineState: pipeline state %p created: CS sm %u.%u%s, "
-                "hash %s, workgroup %ux%ux%u, shared %u bytes, binary %u bytes, "
-                "push %u dwords, translate %llu us, compile %llu us%s",
-                (void *)pso, sm_major, sm_minor, bytecode_text, hash,
-                pso->workgroup[0], pso->workgroup[1], pso->workgroup[2],
-                pso->shared_size, pso->binary_size,
-                pso->push_constant_dwords,
-                (unsigned long long)d3d12_pipeline_us(t0, t1_translate),
-                (unsigned long long)d3d12_pipeline_us(t1, t2),
-                library_hit ? ", pipeline library hit" : ", shader cache hit");
+      d3d12_log_first_n("pfnCreatePipelineState", "compute pso",
+                        "pfnCreatePipelineState: pipeline state %p created: CS sm %u.%u%s, "
+                        "hash %s, workgroup %ux%ux%u, shared %u bytes, binary %u bytes, "
+                        "push %u dwords, translate %llu us, compile %llu us%s",
+                        (void *)pso, sm_major, sm_minor, bytecode_text, hash,
+                        pso->workgroup[0], pso->workgroup[1], pso->workgroup[2],
+                        pso->shared_size, pso->binary_size,
+                        pso->push_constant_dwords,
+                        (unsigned long long)d3d12_pipeline_us(t0, t1_translate),
+                        (unsigned long long)d3d12_pipeline_us(t1, t2),
+                        library_hit ? ", pipeline library hit" : ", shader cache hit");
    } else {
-      d3d12_log("pfnCreatePipelineState: pipeline state %p created: CS sm %u.%u%s, "
-                "hash %s, workgroup %ux%ux%u, shared %u bytes, binary %u bytes, "
-                "push %u dwords, resources srv=%u uav=%u cbv=%u sampler=%u, "
-                "translate %llu us, compile %llu us",
-                (void *)pso, sm_major, sm_minor, bytecode_text, hash,
-                pso->workgroup[0], pso->workgroup[1], pso->workgroup[2],
-                pso->shared_size, pso->binary_size,
-                pso->push_constant_dwords, translated.srv, translated.uav,
-                translated.cbv, translated.sampler,
-                (unsigned long long)d3d12_pipeline_us(t0, t1_translate),
-                (unsigned long long)d3d12_pipeline_us(t1, t2));
+      d3d12_log_first_n("pfnCreatePipelineState", "compute pso",
+                        "pfnCreatePipelineState: pipeline state %p created: CS sm %u.%u%s, "
+                        "hash %s, workgroup %ux%ux%u, shared %u bytes, binary %u bytes, "
+                        "push %u dwords, resources srv=%u uav=%u cbv=%u sampler=%u, "
+                        "translate %llu us, compile %llu us",
+                        (void *)pso, sm_major, sm_minor, bytecode_text, hash,
+                        pso->workgroup[0], pso->workgroup[1], pso->workgroup[2],
+                        pso->shared_size, pso->binary_size,
+                        pso->push_constant_dwords, translated.srv, translated.uav,
+                        translated.cbv, translated.sampler,
+                        (unsigned long long)d3d12_pipeline_us(t0, t1_translate),
+                        (unsigned long long)d3d12_pipeline_us(t1, t2));
    }
    return S_OK;
 }
@@ -1163,8 +1161,8 @@ d3d12_pipeline_destroy(D3D12DDI_HDEVICE hDevice,
     * 入口是不可逆的那一步；随后减计数并清标记。 */
    if (pso->panvk_shader != NULL) {
       if (pso->device != NULL && pso->device->backend != NULL &&
-          pso->device->backend->shader_destroy != NULL) {
-         pso->device->backend->shader_destroy(pso->device, pso->panvk_shader);
+          pso->device->backend->shader->shader_destroy != NULL) {
+         pso->device->backend->shader->shader_destroy(pso->device, pso->panvk_shader);
       } else {
          d3d12_log_once("pfnDestroyPipelineState", "no shader destroy",
                         "pfnDestroyPipelineState: pipeline state %p cannot "

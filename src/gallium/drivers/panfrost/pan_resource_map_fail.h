@@ -362,7 +362,7 @@ pan_map_wait_segment_full(uint64_t waited_ns, uint64_t segment_ns)
    return waited_ns >= segment_ns / 2u;
 }
 
-/* 分段等待的回调。驱动（pan_resource.c 的 panfrost_ptr_map_wait_readback）与主机
+/* 分段等待的回调。驱动（pan_resource_wddm.c 的 panfrost_ptr_map_wait_readback）与主机
  * 单测用同一个循环 pan_map_wait_segmented。 */
 struct pan_map_wait_ops {
    /* 等一段（相对纳秒）。true = 到点；false = 没等到（段满、设备丢失或出错） */

@@ -37,6 +37,7 @@
 #include <windows.h>
 
 #include "VideoAv1State.h"
+#include "VideoFormatLayout.h"
 #include "vcodec_av1_vectors_data.h"
 
 #include <stdio.h>
@@ -380,7 +381,7 @@ test_layout_inputs(void)
       /* 解码器的 NV12 表面：行距 align(宽, 256)、对齐高度 align(高, 64)。 */
       const uint64_t pitch = ((uint64_t)g.width + 255u) & ~255ull;
       const uint32_t ah = (g.height + 63u) & ~63u;
-      /* 建解码器取的是输出纹理的布局（VideoFormat.h 的 vfmtComputeLayout，带
+      /* 建解码器取的是输出纹理的布局（VideoFormatLayout.h 的 vfmtComputeLayout，带
        * BIND_DECODER），与上面两式同值。 */
       struct VfmtLayout nv12, p010;
       vfmtComputeLayout(vfmtGetInfo(103u), g.width, g.height, 1, 1, &nv12);

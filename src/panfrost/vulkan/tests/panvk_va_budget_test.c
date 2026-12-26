@@ -1285,7 +1285,8 @@ test_data_heap_backend_ops(void)
    CHECK(src1 != 0, "2.003 GiB data allocation failed after growing a window");
    CHECK(grown == 1 && g.calls == 1 && data.windows == 1 &&
             data.window_start[0] == AS_WIN_END &&
-            data.window_size[0] == DATA_WIN_SIZE && data.size == DATA_WIN_SIZE,
+            data.window_size[0] == DATA_WIN_SIZE &&
+            data.size == PANVK_AS_DATA_WINDOW_USABLE,
          "grow was not triggered as expected: grown %u calls %u windows %u start 0x%"
          PRIx64, grown, g.calls, data.windows, data.window_start[0]);
    CHECK(src1 >= AS_WIN_END && src1 + OPS_SRC1 <= AS_WIN_END + DATA_WIN_SIZE,
@@ -1329,7 +1330,7 @@ test_data_heap_backend_ops(void)
    st.used = OPS_USED;
    st.largest_free = 0;
    panvk_va_stats_fill_data(&st, &data, &data_heap);
-   CHECK(st.data_windows == 1 && st.data_size == DATA_WIN_SIZE &&
+   CHECK(st.data_windows == 1 && st.data_size == PANVK_AS_DATA_WINDOW_USABLE &&
             st.data_used == OPS_SRC1 + OPS_DST &&
             st.data_largest_free ==
                util_vma_heap_get_max_free_continuous_size(&data_heap),
@@ -1384,7 +1385,8 @@ test_data_heap_limits(void)
       CHECK(data.windows == i + 1, "data windows %u, expected %u", data.windows, i + 1);
    }
    CHECK(g.calls == PANVK_AS_DATA_WINDOW_MAX &&
-            data.size == (uint64_t)PANVK_AS_DATA_WINDOW_MAX * DATA_WIN_SIZE,
+            data.size ==
+               (uint64_t)PANVK_AS_DATA_WINDOW_MAX * PANVK_AS_DATA_WINDOW_USABLE,
          "data heap grew %u windows, size 0x%" PRIx64, g.calls, data.size);
    /* 第 5 个 3 GiB：窗数封顶，不再向 kmod 申请，返回 0 让调用方回退 as.heap */
    uint32_t grown = 0;
@@ -1404,9 +1406,9 @@ test_data_heap_limits(void)
                   data.window_start[j] + data.window_size[j] <= data.window_start[i],
                "data windows %u and %u overlap", i, j);
    }
-   printf("data heap cap: %u windows of 0x%" PRIx64 " bytes = 0x%" PRIx64
+   printf("data heap cap: %u windows of 0x%" PRIx64 " usable bytes = 0x%" PRIx64
           " bytes; 5th 3 GiB allocation refused -> fallback as.heap\n",
-          data.windows, DATA_WIN_SIZE, data.size);
+          data.windows, PANVK_AS_DATA_WINDOW_USABLE, data.size);
    for (unsigned i = 0; i < data.windows; i++)
       util_vma_heap_free(&data_heap, addrs[i], chunk);
    CHECK(data.size - data_heap.free_size == 0, "data heap leaked after freeing");
@@ -1569,6 +1571,404 @@ test_format(void)
          "name %s", panvk_alloc_fail_kind_name(PANVK_ALLOC_FAIL_BO_ALLOC_HOST));
 }
 
+/* ---- 应用数据的取址次序、统计填法与多台设备共用窗口池（D12-MEM-GVA） ----
+ *
+ * D3D12 的应用堆与 Vulkan 的 vkAllocateMemory 共用 panvk_va_alloc_app：先数据堆
+ * （按需扩窗、退避），取不到再退回首窗，并交回地址来自哪本账。 */
+
+/* 进程级窗口池的假实现：几个设备共用，池里还剩 free_windows 个空窗。回调的 data
+ * 指向设备各自的 struct fake_pool_dev，经它找到共用的池。 */
+struct fake_pool {
+   uint64_t next;
+   uint32_t free_windows;
+};
+
+struct fake_pool_dev {
+   struct fake_pool *pool;
+   uint32_t calls;
+   uint64_t held[PANVK_AS_DATA_WINDOW_MAX];
+   uint32_t n_held;
+};
+
+static int
+fake_pool_grow(void *data, uint64_t *out_start, uint64_t *out_size)
+{
+   struct fake_pool_dev *d = data;
+
+   d->calls++;
+   if (d->pool->free_windows == 0)
+      return -2; /* PAN_KMOD_VM_ADD_WINDOW_EXHAUSTED */
+   d->pool->free_windows--;
+   *out_start = d->pool->next;
+   *out_size = DATA_WIN_SIZE;
+   d->pool->next += DATA_WIN_SIZE;
+   d->held[d->n_held++] = *out_start;
+   return 0;
+}
+
+/* 一台设备的地址堆状态：首窗堆、数据堆与它的策略状态 */
+struct fake_as {
+   struct util_vma_heap first;
+   uint64_t first_size;
+   uint64_t first_peak;
+   struct util_vma_heap data_heap;
+   struct panvk_data_heap data;
+};
+
+static void
+fake_as_init(struct fake_as *as, uint64_t first_start)
+{
+   memset(as, 0, sizeof(*as));
+   util_vma_heap_init(&as->first, first_start, AS_WIN_HEAP);
+   as->first_size = AS_WIN_HEAP;
+   util_vma_heap_init(&as->data_heap, 0, 0);
+}
+
+static void
+fake_as_finish(struct fake_as *as)
+{
+   util_vma_heap_finish(&as->first);
+   util_vma_heap_finish(&as->data_heap);
+}
+
+static uint64_t
+fake_as_alloc_app(struct fake_as *as, uint64_t size, struct fake_pool_dev *dev,
+                  enum panvk_va_heap_source *source)
+{
+   return panvk_va_alloc_app(&as->first, as->first_size, &as->first_peak,
+                             &as->data_heap, &as->data, size, 65536,
+                             fake_pool_grow, dev, NULL, source);
+}
+
+static void
+test_app_alloc_order(void)
+{
+   struct util_vma_heap first, data_heap;
+   struct panvk_data_heap data = {0};
+   struct fake_win_grow g = { .next = AS_WIN_END };
+   enum panvk_va_heap_source source = PANVK_VA_SOURCE_NONE;
+   uint64_t first_peak = 0, a, b, c;
+   uint32_t grown = 0;
+
+   util_vma_heap_init(&first, AS_WIN_START, AS_WIN_HEAP);
+   util_vma_heap_init(&data_heap, 0, 0);
+
+   /* 1. 第一次应用分配：扩出第 1 个数据窗，地址在数据窗里，来源 DATA，首窗不动 */
+   a = panvk_va_alloc_app(&first, AS_WIN_HEAP, &first_peak, &data_heap, &data,
+                          0x7E30000ull, 65536, fake_grow_window, &g, &grown,
+                          &source);
+   CHECK(a >= AS_WIN_END && a + 0x7E30000ull <= AS_WIN_END + DATA_WIN_SIZE &&
+            source == PANVK_VA_SOURCE_DATA && grown == 1 && first_peak == 0 &&
+            first.free_size == AS_WIN_HEAP,
+         "first application allocation: va 0x%" PRIx64 " source %d grown %u "
+         "first peak 0x%" PRIx64, a, (int)source, grown, first_peak);
+
+   /* 2. 数据窗剩下的放不下、扩窗回 EXHAUSTED：退回首窗，来源 FIRST，首窗峰值记下 */
+   g.fail = true;
+   c = panvk_va_alloc_app(&first, AS_WIN_HEAP, &first_peak, &data_heap, &data,
+                          0xF8800000ull, 65536, fake_grow_window, &g, &grown,
+                          &source);
+   CHECK(c >= AS_WIN_START && c + 0xF8800000ull <= AS_WIN_END &&
+            source == PANVK_VA_SOURCE_FIRST && first_peak == 0xF8800000ull &&
+            data.grow_failures == 1 && grown == 0,
+         "data heap exhausted: the allocation falls back to the first "
+         "window: va 0x%" PRIx64 " source %d first peak 0x%" PRIx64, c,
+         (int)source, first_peak);
+
+   /* 两本账都放不下：返回 0，来源 NONE */
+   b = panvk_va_alloc_app(&first, AS_WIN_HEAP, &first_peak, &data_heap, &data,
+                          0xFC000000ull, 65536, fake_grow_window, &g, &grown,
+                          &source);
+   CHECK(b == 0 && source == PANVK_VA_SOURCE_NONE,
+         "an allocation that fits neither heap fails: va 0x%" PRIx64
+         " source %d", b, (int)source);
+   g.fail = false;
+
+   /* 3. 释放的分账：数据窗的段回数据堆，首窗的段回首窗 */
+   {
+      struct panvk_va_replay_table empty = {0};
+      struct util_vma_heap pool;
+      enum panvk_va_replay_class cls;
+
+      util_vma_heap_init(&pool, 0, 0);
+      CHECK(panvk_va_free_app(&first, &pool, &empty, &data_heap, &data, a,
+                              0x7E30000ull, &cls) == PANVK_VA_SOURCE_DATA &&
+               cls == PANVK_VA_REPLAY_CLASS_MAIN,
+            "a data-window address goes back to the data heap");
+      CHECK(panvk_va_free_app(&first, &pool, &empty, &data_heap, &data, c,
+                              0xF8800000ull, &cls) == PANVK_VA_SOURCE_FIRST,
+            "a first-window address goes back to the first-window heap");
+      CHECK(first.free_size == AS_WIN_HEAP &&
+               data_heap.free_size == data.size,
+            "both heaps are empty again: first free 0x%" PRIx64
+            " data free 0x%" PRIx64 " of 0x%" PRIx64, first.free_size,
+            data_heap.free_size, data.size);
+      util_vma_heap_finish(&pool);
+   }
+
+   util_vma_heap_finish(&first);
+   util_vma_heap_finish(&data_heap);
+}
+
+/* 相邻的两个数据窗：util_vma_heap 会把相邻的空洞并起来，分配不能因此跨过两窗的
+ * 边界（两窗是 VidMm 的两次独立预留）。每窗顶部 PANVK_AS_DATA_WINDOW_GUARD 不进堆，
+ * 两窗的空洞永远隔开：第 1 窗顶部那一段把它与紧挨着的第 2 窗隔开。 */
+static void
+test_data_windows_never_straddle(void)
+{
+   struct util_vma_heap data_heap;
+   struct panvk_data_heap data = {0};
+   struct fake_win_grow g = { .next = AS_WIN_END };
+   uint64_t big, rest[2], probe;
+   uint32_t grown = 0;
+
+   util_vma_heap_init(&data_heap, 0, 0);
+   /* 第 1 窗灌进来，整窗分出去 */
+   big = panvk_data_va_alloc(&data_heap, &data, PANVK_AS_DATA_WINDOW_USABLE,
+                             65536, fake_grow_window, &g, &grown);
+   CHECK(big == AS_WIN_END && grown == 1 &&
+            data.size == PANVK_AS_DATA_WINDOW_USABLE,
+         "one whole data window: va 0x%" PRIx64 " size 0x%" PRIx64, big,
+         data.size);
+   /* 第 2 窗紧挨着第 1 窗：分走它的顶部大半 */
+   rest[0] = panvk_data_va_alloc(&data_heap, &data, 0xC0000000ull, 65536,
+                                 fake_grow_window, &g, &grown);
+   CHECK(rest[0] >= AS_WIN_END + DATA_WIN_SIZE && grown == 1 &&
+            data.windows == 2 &&
+            data.window_start[1] == AS_WIN_END + DATA_WIN_SIZE,
+         "second adjacent window: va 0x%" PRIx64, rest[0]);
+   /* 放掉第 1 窗的整块：它的空洞与第 2 窗底部的空洞只隔着第 1 窗顶部那一段 */
+   util_vma_heap_free(&data_heap, big, PANVK_AS_DATA_WINDOW_USABLE);
+   /* 第 2 窗剩下约 1 GiB：要一块比它大、比第 1 窗小的，只能整块落在第 1 窗里 */
+   probe = panvk_data_va_alloc(&data_heap, &data, 0x60000000ull, 65536,
+                               fake_grow_window, &g, &grown);
+   rest[1] = probe;
+   CHECK(probe != 0 && panvk_data_va_contains(&data, probe, 0x60000000ull),
+         "an allocation never straddles two adjacent data windows: va 0x%"
+         PRIx64 " (windows at 0x%" PRIx64 " and 0x%" PRIx64 ")", probe,
+         data.window_start[0], data.window_start[1]);
+   CHECK(util_vma_heap_get_max_free_continuous_size(&data_heap) <
+            PANVK_AS_DATA_WINDOW_SIZE,
+         "no free hole spans two windows");
+   util_vma_heap_free(&data_heap, rest[0], 0xC0000000ull);
+   util_vma_heap_free(&data_heap, rest[1], 0x60000000ull);
+   CHECK(data.size - data_heap.free_size == 0,
+         "data heap leaked 0x%" PRIx64 " bytes", data.size - data_heap.free_size);
+   util_vma_heap_finish(&data_heap);
+}
+
+/* 大对齐的整窗分配（D12-MEM-GVA 第 2 轮）：隔离段在窗顶，空洞从 4 GiB 对齐的窗
+ * 起点 ws 起，util_vma_heap 自顶向下取址、起点向下按对齐取整后仍落在 ws 上。
+ * 三种情形依次核：0xFFF00000@2M（Vulkan 2 MiB 对齐的 vkAllocateMemory，
+ * (4 GiB-2 MiB, 4 GiB-64 KiB] 一档）、0xFFE00000@4M 与 0xFFFF0000@4M（4 MiB 对齐的
+ * MSAA 应用堆，前端按 [0, USABLE) 判为放得下）。每种先在新开的第 1 窗里取，地址
+ * 必须等于 ws；再在紧挨着的第 2 窗里取一次，地址等于第 2 窗起点，两块都只落在
+ * 各自的窗里、不跨界。扩窗回调只放行需要的窗数（max_calls），取不到时直接回 0，
+ * 不会悄悄扩到下一个窗而误判为通过。最后按地址开窗（panvk_data_va_add_window）
+ * 的窗走同一核对。隔离段放回窗底时这三种都取不到。 */
+static void
+test_data_window_big_alignment(void)
+{
+   static const struct {
+      uint64_t size, alignment;
+   } cases[] = {
+      { 0xFFF00000ull, 2ull << 20 },
+      { 0xFFE00000ull, 4ull << 20 },
+      { PANVK_AS_DATA_WINDOW_USABLE, 4ull << 20 },
+   };
+
+   CHECK(PANVK_AS_DATA_WINDOW_USABLE == 0xFFFF0000ull,
+         "a data window holds 0xFFFF0000 bytes");
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      const uint64_t size = cases[i].size, alignment = cases[i].alignment;
+      struct util_vma_heap data_heap;
+      struct panvk_data_heap data = {0};
+      /* 只放行 1 个窗：第 1 窗放不下时回 0，不扩到第 2 窗 */
+      struct fake_win_grow g = { .next = AS_WIN_END, .max_calls = 1 };
+      uint64_t va[2] = {0, 0};
+      uint32_t grown = 0;
+
+      util_vma_heap_init(&data_heap, 0, 0);
+      va[0] = panvk_data_va_alloc(&data_heap, &data, size, alignment,
+                                  fake_grow_window, &g, &grown);
+      CHECK(va[0] == AS_WIN_END && grown == 1 && data.windows == 1 &&
+               g.calls == 1 &&
+               panvk_data_va_contains(&data, va[0], size) &&
+               va[0] + size <= data.window_start[0] + data.window_size[0] -
+                                  PANVK_AS_DATA_WINDOW_GUARD,
+            "0x%" PRIx64 " bytes at 0x%" PRIx64 " alignment fit a fresh "
+            "window at its start: va 0x%" PRIx64 " (window 0x%" PRIx64
+            ") grown %u grow calls %u", size, alignment, va[0],
+            data.window_start[0], grown, g.calls);
+
+      /* 第 2 窗紧挨着第 1 窗：再放行 1 个窗，同样的块取在第 2 窗起点 */
+      g.max_calls = 2;
+      va[1] = panvk_data_va_alloc(&data_heap, &data, size, alignment,
+                                  fake_grow_window, &g, &grown);
+      CHECK(va[1] == AS_WIN_END + DATA_WIN_SIZE && grown == 1 &&
+               data.windows == 2 && g.calls == 2 &&
+               data.window_start[1] == AS_WIN_END + DATA_WIN_SIZE &&
+               panvk_data_va_contains(&data, va[1], size),
+            "0x%" PRIx64 " bytes at 0x%" PRIx64 " alignment fit the adjacent "
+            "second window at its start: va 0x%" PRIx64 " grown %u",
+            size, alignment, va[1], grown);
+      /* 两块各在自己的窗里：第 1 块不伸进第 2 窗，第 2 块不伸出窗顶隔离段 */
+      CHECK(va[0] + size <= data.window_start[1] &&
+               va[1] >= data.window_start[1] &&
+               va[1] + size <= data.window_start[1] + data.window_size[1] -
+                                  PANVK_AS_DATA_WINDOW_GUARD,
+            "the two blocks stay inside their own windows: [0x%" PRIx64
+            ", 0x%" PRIx64 ") and [0x%" PRIx64 ", 0x%" PRIx64 ")", va[0],
+            va[0] + size, va[1], va[1] + size);
+
+      /* 取不到时地址是 0（隔离段放回窗底就是这样），不还 */
+      for (unsigned k = 0; k < 2; k++) {
+         if (va[k] != 0)
+            util_vma_heap_free(&data_heap, va[k], size);
+      }
+      CHECK(data.size - data_heap.free_size == 0,
+            "data heap leaked 0x%" PRIx64 " bytes",
+            data.size - data_heap.free_size);
+      util_vma_heap_finish(&data_heap);
+   }
+
+   /* 按地址开的窗（D3D12 回放）：同样从窗起点取到最大的一块 */
+   {
+      const uint64_t ws = 0x500000000ull;
+      struct util_vma_heap data_heap;
+      struct panvk_data_heap data = {0};
+      uint64_t va;
+
+      util_vma_heap_init(&data_heap, 0, 0);
+      CHECK(panvk_data_va_add_window(&data_heap, &data, ws, DATA_WIN_SIZE),
+            "a data window opens at 0x%" PRIx64, ws);
+      va = util_vma_heap_alloc(&data_heap, PANVK_AS_DATA_WINDOW_USABLE,
+                               4ull << 20);
+      CHECK(va == ws && panvk_data_va_contains(&data, va,
+                                               PANVK_AS_DATA_WINDOW_USABLE),
+            "a window opened at its address holds 0xFFFF0000 bytes at 4 MiB "
+            "alignment from its start: va 0x%" PRIx64, va);
+      if (va)
+         util_vma_heap_free(&data_heap, va, PANVK_AS_DATA_WINDOW_USABLE);
+      util_vma_heap_finish(&data_heap);
+   }
+}
+
+/* 统计填法：首窗与数据堆的已用量、峰值每次都填，最大空洞只在要求时算 */
+static void
+test_stats_fill(void)
+{
+   struct fake_as as;
+   struct fake_win_grow g = { .next = AS_WIN_END };
+   struct panvk_va_stats st;
+   uint64_t a, b;
+
+   fake_as_init(&as, AS_WIN_START);
+   a = util_vma_heap_alloc(&as.first, 0x10000000ull, 65536);
+   as.first_peak = 0x10000000ull;
+   b = panvk_data_va_alloc(&as.data_heap, &as.data, 0x20000000ull, 65536,
+                           fake_grow_window, &g, NULL);
+   CHECK(a != 0 && b != 0, "setup allocations");
+
+   memset(&st, 0xA5, sizeof(st));
+   st = (struct panvk_va_stats){0};
+   panvk_va_stats_fill_first(&st, AS_WIN_START, AS_WIN_HEAP, as.first_peak,
+                             &as.first, false);
+   panvk_va_stats_fill_data_opt(&st, &as.data, &as.data_heap, false);
+   CHECK(st.start == AS_WIN_START && st.size == AS_WIN_HEAP &&
+            st.used == 0x10000000ull && st.peak == 0x10000000ull &&
+            st.largest_free == 0 && st.data_windows == 1 &&
+            st.data_size == PANVK_AS_DATA_WINDOW_USABLE &&
+            st.data_used == 0x20000000ull && st.data_peak == 0x20000000ull &&
+            st.data_largest_free == 0,
+         "stats without the largest free blocks: used 0x%" PRIx64
+         " largest 0x%" PRIx64 " data used 0x%" PRIx64 " data largest 0x%"
+         PRIx64, st.used, st.largest_free, st.data_used, st.data_largest_free);
+
+   panvk_va_stats_fill_first(&st, AS_WIN_START, AS_WIN_HEAP, as.first_peak,
+                             &as.first, true);
+   panvk_va_stats_fill_data_opt(&st, &as.data, &as.data_heap, true);
+   CHECK(st.largest_free == AS_WIN_HEAP - 0x10000000ull &&
+            st.data_largest_free ==
+               PANVK_AS_DATA_WINDOW_USABLE - 0x20000000ull,
+         "stats with the largest free blocks: 0x%" PRIx64 " and 0x%" PRIx64,
+         st.largest_free, st.data_largest_free);
+   fake_as_finish(&as);
+}
+
+/* 多台设备共用一个进程级窗口池，池里只剩 1 个空窗（事实 I）。 */
+static void
+test_multi_device_window_pool(void)
+{
+   struct fake_pool pool = { .next = 0x300000000ull, .free_windows = 1 };
+   struct fake_pool_dev da = { .pool = &pool }, db = { .pool = &pool };
+   struct fake_as a, b;
+   enum panvk_va_heap_source source;
+   uint64_t va_a, va_b1, va_b2, va_b3;
+   const uint64_t a_first = 0x102000000ull; /* A 的首窗 */
+   const uint64_t b_first = 0x202000000ull; /* B 的首窗 */
+
+   fake_as_init(&a, a_first);
+   fake_as_init(&b, b_first);
+
+   /* 1. A 的应用分配拿到池里唯一的空窗 */
+   va_a = fake_as_alloc_app(&a, 0x7E30000ull, &da, &source);
+   CHECK(va_a >= 0x300000000ull && va_a < 0x400000000ull &&
+            source == PANVK_VA_SOURCE_DATA && pool.free_windows == 0,
+         "device A takes the last free window: va 0x%" PRIx64, va_a);
+
+   /* 2. B 的应用分配：扩窗回 EXHAUSTED，退回 B 自己的首窗，来源 FIRST */
+   va_b1 = fake_as_alloc_app(&b, 0x7E30000ull, &db, &source);
+   CHECK(va_b1 >= b_first && va_b1 + 0x7E30000ull <= b_first + AS_WIN_HEAP &&
+            source == PANVK_VA_SOURCE_FIRST && db.calls == 1 &&
+            b.data.grow_failures == 1,
+         "device B falls back to its first window: va 0x%" PRIx64
+         " source %d calls %u failures %u", va_b1, (int)source, db.calls,
+         b.data.grow_failures);
+
+   /* 3. 退避期内 B 的下一次应用分配不调回调，直接退回首窗 */
+   va_b2 = fake_as_alloc_app(&b, 0x100000ull, &db, &source);
+   CHECK(va_b2 >= b_first && source == PANVK_VA_SOURCE_FIRST && db.calls == 1,
+         "device B backs off: callback calls %u", db.calls);
+
+   /* 4. A 拆掉，窗还给池；B 过了退避再分配，扩窗成功，地址在新数据窗里 */
+   util_vma_heap_free(&a.data_heap, va_a, 0x7E30000ull);
+   pool.free_windows += da.n_held;
+   pool.next = da.held[0];
+   fake_as_finish(&a);
+   for (unsigned i = 0; i < 8 && b.data.grow_skip; i++) {
+      uint64_t skip = fake_as_alloc_app(&b, 0x10000ull, &db, &source);
+
+      CHECK(source == PANVK_VA_SOURCE_FIRST, "during back-off B stays in its "
+            "first window");
+      util_vma_heap_free(&b.first, skip, 0x10000ull);
+   }
+   va_b3 = fake_as_alloc_app(&b, 0x7E30000ull, &db, &source);
+   CHECK(va_b3 >= 0x300000000ull && va_b3 < 0x400000000ull &&
+            source == PANVK_VA_SOURCE_DATA && db.calls == 2 &&
+            b.data.windows == 1 && b.data.grow_failures == 0,
+         "device B grows a window after A released it: va 0x%" PRIx64
+         " calls %u", va_b3, db.calls);
+
+   /* 5. B 退回首窗时取的那段按地址还回 B 的首窗堆，不进数据堆 */
+   {
+      struct panvk_va_replay_table empty = {0};
+      struct util_vma_heap pool_heap;
+      const uint64_t first_free = b.first.free_size;
+      const uint64_t data_free = b.data_heap.free_size;
+
+      util_vma_heap_init(&pool_heap, 0, 0);
+      CHECK(panvk_va_free_app(&b.first, &pool_heap, &empty, &b.data_heap,
+                              &b.data, va_b1, 0x7E30000ull, NULL) ==
+               PANVK_VA_SOURCE_FIRST &&
+               b.first.free_size == first_free + 0x7E30000ull &&
+               b.data_heap.free_size == data_free,
+            "the fallback range goes back to B's first-window heap");
+      util_vma_heap_finish(&pool_heap);
+   }
+   fake_as_finish(&b);
+}
+
 int
 main(void)
 {
@@ -1584,6 +1984,11 @@ main(void)
    test_replay_page_fault();
    test_data_heap_backend_ops();
    test_data_heap_limits();
+   test_app_alloc_order();
+   test_data_windows_never_straddle();
+   test_data_window_big_alignment();
+   test_stats_fill();
+   test_multi_device_window_pool();
    test_format();
 
    if (failures) {

@@ -25,12 +25,19 @@
  *      纹理、不带键控互斥的 KMT 纹理、带键控互斥的 NT 纹理）、D3D9Ex 的 88 字节
  *      原文、本驱动打包的 280 字节；以及长度为 0 的块、长度越界的块、标了键控互斥
  *      而句柄为 0、不足 8 字节与空指针。
- *   4. 与 D3D12 自建对象的原文比对：开发板实测 ARM64 与 x64 进程里 D3D12 自建的
- *      堆、提交缓冲与提交纹理各 280 字节，按同一对象的描述块打包后逐双字比；运行时
- *      不读的位置与结构填充不比，有意不同的字段逐项写值与理由。
- *   5. 版本表（开发板 ARM64X  认识；修订号差 1、开发板 x86 与
- *      Agility 运行时不认识）与打开形态的核对（Vulkan 导出的纹理或整块内存、运行时
- *      没交资源私有内存）。
+ *   4. 与 D3D12 自建对象的原文比对（pan_wddm_rt_priv_compare，规则在头文件）：遍历
+ *      样本库 pan_wddm_rt_priv_samples.h（开发板 ARM64 与 x64 进程里 D3D12 自建的
+ *      堆、提交缓冲与提交纹理各 280 字节），每行比对一致、比的个数合乎该类（缓冲类
+ *      40、纹理类 39），每行"有意不同"的偏移逐项核本驱动的值、原文确实不同；同一
+ *      运行时同一对象两个进程之间不同的双字都在不比的范围里；版本表的每一行都有
+ *      缓冲类与纹理类两类比对一致的样本（版本门槛）。反例：改一个要比的双字比出
+ *      不同（偏移与两边的值）、改不比的或有意不同的双字仍一致；长度 279、缺堆块头
+ *      或资源块头、描述块带 VK_EXPORT、带渲染目标或多重采样的纹理、不带资源与空
+ *      指针不可比。
+ *   5. 版本的三档（开发板 ARM64X 10.0.26100.9457 核实；修订号差 1、开发板 x86
+ *      9278 与电脑上的 9818 同族，ref 指 ARM64X 那一行；Agility 1.620.2.0、不同
+ *      生成号 26200、0 与 ms/ls 对调表外）与精确匹配的原有断言；打开形态的核对
+ *      （Vulkan 导出的纹理或整块内存、运行时没交资源私有内存）。
  * 文档：VK-DEV-W32X
  */
 // 文档：VK-DEV-W32X
@@ -40,6 +47,7 @@
 #include <string.h>
 
 #include "pan_wddm_rt_priv.h"
+#include "pan_wddm_rt_priv_samples.h"
 
 static int fails;
 
@@ -640,288 +648,279 @@ test_keyed_mutex(void)
          PAN_WDDM_RT_KEYED_NONE);
 }
 
-/* ---- 4. 与 D3D12 自建对象的原文比对 ------------------------------------------ */
+/* ---- 4. 与 D3D12 自建对象的原文比对（样本库） --------------------------------- */
 
-/*
- * 开发板实测：系统运行时 ARM64X  在 ARM64 与 x64 两个进程里 D3D12
- * 自建的共享对象的运行时私有数据，各 280 字节（vkxprobe d12share 一组的
- * rt_bytes=280 dwords= 行）：
- *   - heap：CreateHeap 256 KiB 默认堆，ALLOW_ONLY_BUFFERS；
- *   - buffer：CreateCommittedResource 64 KiB 缓冲；
- *   - tex_plain64：CreateCommittedResource 64x64 R8G8B8A8_UNORM，不带渲染目标。
- * 同一行另打的描述块（D3D12 用户态驱动为同一对象写的）作打包的输入。
- */
-/* heap 的 ARM64 原文 */
-static const uint32_t f6_heap_arm64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x01000014u, 0x00000000u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x0033004eu, 0x00550032u, 0x0044002eu, 0x004c004cu, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x00000000u,
-   0x00040000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x000000c1u, 0x00000000u,
-   0x00000002u, 0x00000000u, 0x00000068u, 0x00000006u, 0x00000001u, 0x00000000u,
-   0x00000001u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00040000u, 0x00000000u,
-   0x00000001u, 0x00010001u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000001u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000002u, 0xffffc015u,
-};
-/* buffer 的 ARM64 原文 */
-static const uint32_t f6_buffer_arm64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00001e80u,
-   0x00000000u, 0x00000000u, 0x73f0e0c0u, 0x000000d2u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00010000u, 0x00000000u, 0x00010000u, 0x00000000u,
-   0x00000001u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000001u, 0x00000000u,
-   0x00010000u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x00000000u,
-   0x00010000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x000000c1u, 0x00000000u,
-   0x10000102u, 0x00000000u, 0x00000068u, 0x00000006u, 0x00000001u, 0x00000000u,
-   0x00000001u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00010000u, 0x00000000u,
-   0x00000001u, 0x00010001u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000001u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-};
-/* tex_plain64 的 ARM64 原文 */
-static const uint32_t f6_tex_plain64_arm64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x7e6b6ca0u, 0x00007ff9u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x00001e80u, 0x00000001u, 0x00000000u, 0x00010000u, 0x00000000u,
-   0x00000009u, 0x00000000u, 0x7f1441f0u, 0x00000283u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x000000d2u,
-   0x00010000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x00000045u, 0x00000000u,
-   0x10000102u, 0x00000000u, 0x00000068u, 0x00000006u, 0x00000001u, 0x00000000u,
-   0x00000003u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00000040u, 0x00000000u,
-   0x00000040u, 0x00010001u, 0x0000001cu, 0x00000001u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-};
-/* heap 的 x64 原文 */
-static const uint32_t f6_heap_x64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x728fac8au, 0xffff28a3u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x00007ff8u, 0xf6723ae0u, 0x00007ff9u, 0xf66f0000u, 0x00007ff9u,
-   0x00000001u, 0x00000000u, 0xfaa84000u, 0x00007ff9u, 0xf66f0000u, 0x00007ff9u,
-   0x0000f7e0u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x00000000u,
-   0x00040000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x000000c1u, 0x00000000u,
-   0x00000002u, 0x00000000u, 0x00000068u, 0x00000006u, 0x00000001u, 0x000000b1u,
-   0x00000001u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00040000u, 0x00000000u,
-   0x00000001u, 0x00010001u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000001u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000002u, 0x00000000u,
-};
-/* buffer 的 x64 原文 */
-static const uint32_t f6_buffer_x64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x7d8c568bu, 0x00007ff9u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x0000023cu, 0x00000026u, 0x00000000u, 0xbb8fdf60u, 0x000000b1u,
-   0x00000001u, 0x00007ff7u, 0xbb8fe3e0u, 0x000000b1u, 0x0000000fu, 0x00000207u,
-   0x00000000u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x00000000u,
-   0x00010000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x000000c1u, 0x00000000u,
-   0x10000102u, 0x000000b1u, 0x00000068u, 0x00000006u, 0x00000001u, 0x00010001u,
-   0x00000001u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00010000u, 0x00000000u,
-   0x00000001u, 0x00010001u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000001u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x000000b1u,
-};
-/* tex_plain64 的 x64 原文 */
-static const uint32_t f6_tex_plain64_x64[70] = {
-   0x00000068u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00007ff9u,
-   0x00000000u, 0x00000000u, 0x7d8c568bu, 0x00007ff9u, 0x00000001u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000026u, 0x00000000u, 0xbb8fdf60u, 0x000000b1u,
-   0x00000001u, 0x00007ff7u, 0xbb8fe3e0u, 0x000000b1u, 0x00000014u, 0x00000207u,
-   0x00000000u, 0x00000000u, 0x00000048u, 0x00000006u, 0x00000000u, 0x00000000u,
-   0x00010000u, 0x00000000u, 0x00000001u, 0x00000000u, 0x00000000u, 0x00000001u,
-   0x00000001u, 0x00000001u, 0x00010000u, 0x00000000u, 0x00000045u, 0x00000000u,
-   0x10000102u, 0x0000023du, 0x00000068u, 0x00000006u, 0x00000001u, 0x00010001u,
-   0x00000003u, 0x00007ff9u, 0x00010000u, 0x00000000u, 0x00000040u, 0x00000000u,
-   0x00000040u, 0x00010001u, 0x0000001cu, 0x00000001u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
-   0x00000000u, 0x00000000u, 0x00000000u, 0x000000b1u,
-};
+/* 每类可比对象按现有规则比的双字个数：70 个双字里旧式描述块不比 21 个、填充不比
+ * 7 个，余 42 个；再去掉该类有意不同的（缓冲类 3 个、纹理类 4 个） */
+static uint32_t
+expected_compared(enum pan_wddm_rt_cmp_class cls)
+{
+   return cls == PAN_WDDM_RT_CMP_BUFFER    ? 42u - 3u
+          : cls == PAN_WDDM_RT_CMP_TEXTURE ? 42u - 4u
+                                           : 0u;
+}
 
-/* 同一行打的描述块字段（ARM64 与 x64 逐字相同）。
- * 描述块是第 1 版，没有 buffer_byte_size：缓冲按第 2 版的口径记 Width */
+/* 样本里有意不同的一项：本样本列了 off 时交回那一项，没列时回 NULL */
+static const struct pan_wddm_rt_sample_own *
+sample_own(const struct pan_wddm_rt_sample *s, uint32_t off)
+{
+   for (unsigned k = 0; k < PAN_WDDM_RT_SAMPLE_OWN_MAX && s->own[k].off != 0; k++) {
+      if (s->own[k].off == off)
+         return &s->own[k];
+   }
+   return NULL;
+}
+
+/* 一行样本：按头文件的规则比对一致、比的个数合乎该类；"有意不同"逐项严格核：
+ * 本驱动的值等于表里写的、原文确实不同、表里不留多余的行（每一项都在头文件的
+ * 有意不同表里），该类有意不同而本样本没列的偏移两边必须相同 */
 static void
-f6_desc(struct pan_wddm_shared_desc *d, const char *name)
-{
-   memset(d, 0, sizeof(*d));
-   d->magic = PAN_WDDM_SHARED_DESC_MAGIC;
-   d->version = PAN_WDDM_SHARED_DESC_VERSION;
-   d->size = (uint16_t)sizeof(*d);
-   d->heap_alignment = 65536;
-   d->heap_memory_pool = 0;
-   d->heap_cpu_page_property = PAN_WDDM_SHARED_CPU_PAGE_NOT_AVAILABLE;
-   d->depth_or_array_size = 1;
-   d->mip_levels = 1;
-   d->sample_count = 1;
-   d->layout = PAN_WDDM_SHARED_TEXTURE_LAYOUT_ROW_MAJOR;
-   if (strcmp(name, "tex_plain64") == 0) {
-      d->flags = 0x7;
-      d->heap_byte_size = 65536;
-      d->heap_flags = 0xa6;
-      d->resource_type = PAN_WDDM_SHARED_RT_TEXTURE2D;
-      d->format = 28;
-      d->width = 64;
-      d->height = 64;
-      d->resource_flags = 0x10;
-      d->plane_count = 1;
-      d->image_size = 16384;
-      d->row_pitch = 256;
-   } else {
-      const int heap = strcmp(name, "heap") == 0;
-
-      d->flags = 0x1;
-      d->heap_byte_size = heap ? 262144 : 65536;
-      d->heap_flags = heap ? 0x26 : 0xa6;
-      d->resource_type = PAN_WDDM_SHARED_RT_BUFFER;
-      d->width = (uint32_t)d->heap_byte_size;
-      d->buffer_byte_size = d->heap_byte_size;
-      d->height = 1;
-      d->resource_flags = 0x90;
-   }
-}
-
-/*
- * 不比的双字（字节偏移）。依据是运行时的读法（pan_wddm_rt_priv.h 的文件头注），
- * 不是"值不同"：
- *   - 旧式描述块里除长度、类型、0x1C、0x28、0x30 以外的双字：有堆块时运行时只用
- *     后三项。类型 0 时它只拷前 0x38 字节，0x38 起不进 SKernelOwnedData；0x1C 为
- *     0 时 0x20、0x24 不读。开发板原文里这些位置是进程地址与栈上残留（ARM64 的
- *     heap 一份在 0x34 起是 UTF-16 串），两个进程不同。
- *   - 结构里的对齐填充：堆块与资源块的 0x0C（子类型之后、UINT64 之前）；堆块
- *     0x2C（D3D12_HEAP_PROPERTIES 之后、Alignment 之前）；资源块 0x14（Dimension
- *     之后、Alignment 之前）；两块末尾内部标志之后的 4 字节。D3D12_HEAP_DESC 与
- *     D3D12_RESOURCE_DESC1 按 UINT64 对齐 [SDK: um/d3d12.h]。
- */
-static int
-f6_skip(uint32_t off)
-{
-   if (off < PAN_WDDM_RT_CHUNK_LEGACY_BYTES)
-      return off != 0x00 && off != 0x04 && off != PAN_WDDM_RT_LEGACY_OFF_KEYED &&
-             off != PAN_WDDM_RT_LEGACY_OFF_FLAG_28 &&
-             off != PAN_WDDM_RT_LEGACY_OFF_FLAG_30;
-   switch (off) {
-   case 0x68 + 0x0C: /* 堆块：子类型之后的填充 */
-   case 0x68 + 0x2C: /* 堆块：Properties 之后的填充 */
-   case 0x68 + 0x44: /* 堆块：内部堆标志之后的填充 */
-   case 0xB0 + 0x0C: /* 资源块：子类型之后的填充 */
-   case 0xB0 + 0x14: /* 资源块：Dimension 之后的填充 */
-   case 0xB0 + 0x64: /* 资源块：内部资源标志之后的填充 */
-      return 1;
-   default:
-      return 0;
-   }
-}
-
-/* 比的双字里本驱动有意写成不同值的：偏移、本驱动的值与理由 */
-struct f6_own {
-   uint32_t off;
-   uint32_t own;
-   const char *why;
-};
-
-/* 堆块的 API 堆标志：运行时记应用给的"不允许"位（ALLOW_ONLY_BUFFERS 0xC1、
- * 提交纹理 0x45），交给 D3D12 用户态驱动的 DDI 堆标志是三类都允许（0x26 或
- * 0xA6），描述块里没有这些位；PanVK 的导出三类都允许，写 SHARED */
-#define F6_WHY_HEAP_FLAGS "API heap deny bits are not in the DDI heap flags"
-/* 内部堆标志：0x2 由读方按 0x28 另加，0x100 的含义没有查明，本驱动只写隐含堆位 */
-#define F6_WHY_INTERNAL "internal heap flags 0x2 and 0x100 are not written"
-
-static const struct f6_own f6_own_heap[] = {
-   { 0xA0, 0x00000001u, F6_WHY_HEAP_FLAGS },
-   { 0xA8, 0x00000000u, F6_WHY_INTERNAL },
-   { 0, 0, NULL },
-};
-static const struct f6_own f6_own_buffer[] = {
-   { 0xA0, 0x00000001u, F6_WHY_HEAP_FLAGS },
-   { 0xA8, 0x00000000u, F6_WHY_INTERNAL },
-   /* 提交缓冲交回资源；本驱动的缓冲描述块是导出的整块内存，总按堆打开 */
-   { 0x110, PAN_WDDM_RT_RES_INTERNAL_OPEN_AS_HEAP,
-     "a buffer description is opened as a heap" },
-   { 0, 0, NULL },
-};
-static const struct f6_own f6_own_tex[] = {
-   { 0xA0, 0x00000001u, F6_WHY_HEAP_FLAGS },
-   { 0xA8, PAN_WDDM_RT_HEAP_INTERNAL_IMPLICIT, F6_WHY_INTERNAL },
-   /* 运行时记解析后的 64 KiB 对齐；本驱动写资源描述的 Alignment。这份描述块的
-    * 布局是 ROW_MAJOR，按 D3D12_RESOURCE_DESC 的文档只有 UNKNOWN 布局可取 4 KiB
-    * 小资源对齐，所以写 0（缺省对齐，见 pan_wddm_rt_priv_small_texture） */
-   { 0xC8, 0,
-     "a row-major texture takes the default alignment" },
-   /* 描述块记 DDI 的 Layout：运行时按 pfnCheckResourceAllocationInfo 的答复交
-    * ROW_MAJOR（1），运行时私有数据记 API 的 UNKNOWN（0）。PanVK 导出的纹理描述块
-    * 记 UNDEFINED，打包得 UNKNOWN（test_pack_texture 核） */
-   { 0xEC, PAN_WDDM_RT_LAYOUT_ROW_MAJOR,
-     "the description records the DDI layout" },
-   { 0, 0, NULL },
-};
-
-/* 逐双字比对一类对象，返回比了且相等的双字个数 */
-static unsigned
-f6_compare(const char *name, const uint32_t *arm64, const uint32_t *x64,
-           const struct f6_own *own)
+test_sample_row(const struct pan_wddm_rt_sample *s)
 {
    struct pan_wddm_shared_desc d;
-   unsigned char rt[PAN_WDDM_RT_PRIV_BYTES];
-   unsigned equal = 0;
+   struct pan_wddm_rt_cmp cmp;
+   unsigned char mine[PAN_WDDM_RT_PRIV_BYTES];
+   enum pan_wddm_rt_cmp_result r;
 
-   f6_desc(&d, name);
-   CHECK(pan_wddm_rt_priv_pack(&d, 1, rt, sizeof(rt)));
+   s->desc(&d);
+   r = pan_wddm_rt_priv_compare(&d, s->dwords, PAN_WDDM_RT_PRIV_BYTES, &cmp);
+   if (r != PAN_WDDM_RT_CMP_EQUAL ||
+       cmp.compared != expected_compared(cmp.cls)) {
+      fprintf(stderr, "FAIL sample %s %s %s: result=%d compared=%u (expected "
+              "equal, %u) why_not=%s first different 0x%03x mine=0x%08x "
+              "runtime=0x%08x\n", s->runtime, s->process, s->object, (int)r,
+              (unsigned)cmp.compared, (unsigned)expected_compared(cmp.cls),
+              cmp.why_not ? cmp.why_not : "-", (unsigned)cmp.bad_off,
+              (unsigned)cmp.mine, (unsigned)cmp.theirs);
+      fails++;
+   }
+   CHECK(cmp.cls != PAN_WDDM_RT_CMP_NONE);
+   CHECK(pan_wddm_rt_priv_pack(&d, 1, mine, sizeof(mine)));
 
-   for (uint32_t i = 0; i < PAN_WDDM_RT_PRIV_BYTES / 4; i++) {
-      const uint32_t off = i * 4;
-      const uint32_t mine = pan_wddm_rt_get32(rt, off);
-      const struct f6_own *o = own;
+   for (unsigned k = 0; k < PAN_WDDM_RT_SAMPLE_OWN_MAX && s->own[k].off != 0; k++) {
+      const uint32_t off = s->own[k].off;
+      const uint32_t m = pan_wddm_rt_get32(mine, off);
+      const uint32_t t = s->dwords[off / 4u];
+      const char *why = NULL;
 
-      /* 两个进程不同的双字必须都在不比的范围里：运行时用的字段与进程无关 */
-      if (arm64[i] != x64[i] && !f6_skip(off)) {
-         fprintf(stderr, "FAIL %s: dword at 0x%03x differs between processes "
-                 "(0x%08x, 0x%08x) but is compared\n", name, (unsigned)off,
-                 (unsigned)arm64[i], (unsigned)x64[i]);
+      if (!pan_wddm_rt_priv_cmp_own(cmp.cls, off, &why) || m != s->own[k].mine ||
+          t == s->own[k].mine) {
+         fprintf(stderr, "FAIL sample %s %s %s: own 0x%03x mine=0x%08x "
+                 "runtime=0x%08x, expected mine=0x%08x different from the "
+                 "runtime (%s)\n", s->runtime, s->process, s->object,
+                 (unsigned)off, (unsigned)m, (unsigned)t,
+                 (unsigned)s->own[k].mine, why ? why : "not in the rule table");
          fails++;
-      }
-      if (f6_skip(off))
-         continue;
-
-      while (o->why != NULL && o->off != off)
-         o++;
-      if (o->why != NULL) {
-         /* 有意不同：本驱动的值、且原文确实不同（表里不留多余的行） */
-         if (mine != o->own || arm64[i] == o->own) {
-            fprintf(stderr, "FAIL %s: 0x%03x mine=0x%08x board=0x%08x, "
-                    "expected mine=0x%08x (%s)\n", name, (unsigned)off,
-                    (unsigned)mine, (unsigned)arm64[i], (unsigned)o->own,
-                    o->why);
-            fails++;
-         }
-         continue;
-      }
-      if (mine != arm64[i] || mine != x64[i]) {
-         fprintf(stderr, "FAIL %s: 0x%03x mine=0x%08x board arm64=0x%08x "
-                 "x64=0x%08x\n", name, (unsigned)off, (unsigned)mine,
-                 (unsigned)arm64[i], (unsigned)x64[i]);
-         fails++;
-      } else {
-         equal++;
       }
    }
-   return equal;
+   for (uint32_t off = 0; off < PAN_WDDM_RT_PRIV_BYTES; off += 4u) {
+      if (pan_wddm_rt_priv_cmp_own(cmp.cls, off, NULL) && !sample_own(s, off) &&
+          pan_wddm_rt_get32(mine, off) != s->dwords[off / 4u]) {
+         fprintf(stderr, "FAIL sample %s %s %s: 0x%03x differs (mine=0x%08x "
+                 "runtime=0x%08x) but the sample does not list it\n",
+                 s->runtime, s->process, s->object, (unsigned)off,
+                 (unsigned)pan_wddm_rt_get32(mine, off),
+                 (unsigned)s->dwords[off / 4u]);
+         fails++;
+      }
+   }
 }
 
 static void
-test_board_f6(void)
+test_samples(void)
 {
-   /* 70 个双字：旧式描述块 26 个里比 5 个（21 个不比），填充 6 个不比，余 43 个；
-    * 再去掉各自有意不同的行 */
-   CHECK(f6_compare("heap", f6_heap_arm64, f6_heap_x64, f6_own_heap) ==
-         43 - 2);
-   CHECK(f6_compare("buffer", f6_buffer_arm64, f6_buffer_x64, f6_own_buffer) ==
-         43 - 3);
-   CHECK(f6_compare("tex_plain64", f6_tex_plain64_arm64, f6_tex_plain64_x64,
-                    f6_own_tex) == 43 - 4);
+   const struct pan_wddm_rt_known_runtime *row;
+
+   CHECK(PAN_WDDM_RT_SAMPLE_COUNT == 6);
+   for (size_t i = 0; i < PAN_WDDM_RT_SAMPLE_COUNT; i++)
+      test_sample_row(&pan_wddm_rt_samples[i]);
+
+   /* 同一运行时同一对象的两个进程：不同的双字必须都在不比的范围里（运行时用的
+    * 字段与进程无关） */
+   for (size_t i = 0; i < PAN_WDDM_RT_SAMPLE_COUNT; i++) {
+      for (size_t j = i + 1; j < PAN_WDDM_RT_SAMPLE_COUNT; j++) {
+         const struct pan_wddm_rt_sample *a = &pan_wddm_rt_samples[i];
+         const struct pan_wddm_rt_sample *b = &pan_wddm_rt_samples[j];
+
+         if (a->ms != b->ms || a->ls != b->ls || strcmp(a->object, b->object) != 0)
+            continue;
+         for (uint32_t w = 0; w < PAN_WDDM_RT_PRIV_DWORDS; w++) {
+            if (a->dwords[w] != b->dwords[w] && !pan_wddm_rt_priv_cmp_skip(w * 4u)) {
+               fprintf(stderr, "FAIL sample %s %s: dword at 0x%03x differs "
+                       "between %s and %s (0x%08x, 0x%08x) but is compared\n",
+                       a->runtime, a->object, (unsigned)(w * 4u), a->process,
+                       b->process, (unsigned)a->dwords[w],
+                       (unsigned)b->dwords[w]);
+               fails++;
+            }
+         }
+      }
+   }
+
+   /* 版本门槛：版本表的每一行在样本库里都有同 ms/ls 的缓冲类与纹理类原文，且都
+    * 比对一致。在表里加行而不贴样本时这里失败 */
+   for (size_t i = 0; (row = pan_wddm_rt_priv_runtime_row(i)) != NULL; i++) {
+      unsigned have[3] = { 0, 0, 0 };
+
+      for (size_t k = 0; k < PAN_WDDM_RT_SAMPLE_COUNT; k++) {
+         const struct pan_wddm_rt_sample *s = &pan_wddm_rt_samples[k];
+         struct pan_wddm_shared_desc d;
+         struct pan_wddm_rt_cmp cmp;
+
+         if (s->ms != row->ms || s->ls != row->ls)
+            continue;
+         s->desc(&d);
+         if (pan_wddm_rt_priv_compare(&d, s->dwords, PAN_WDDM_RT_PRIV_BYTES,
+                                      &cmp) == PAN_WDDM_RT_CMP_EQUAL)
+            have[cmp.cls]++;
+      }
+      if (have[PAN_WDDM_RT_CMP_BUFFER] == 0 || have[PAN_WDDM_RT_CMP_TEXTURE] == 0) {
+         fprintf(stderr, "FAIL version table row %s (ms=0x%08x ls=0x%08x): the "
+                 "sample library has %s%s%s compared equal\n", row->name,
+                 (unsigned)row->ms, (unsigned)row->ls,
+                 have[PAN_WDDM_RT_CMP_BUFFER] ? "" : "no buffer-class sample",
+                 !have[PAN_WDDM_RT_CMP_BUFFER] && !have[PAN_WDDM_RT_CMP_TEXTURE]
+                    ? " and "
+                    : "",
+                 have[PAN_WDDM_RT_CMP_TEXTURE] ? "" : "no texture-class sample");
+         fails++;
+      }
+   }
+}
+
+/* 取样本库里第一份 obj 的原文与描述块 */
+static const struct pan_wddm_rt_sample *
+sample_find(const char *obj)
+{
+   for (size_t i = 0; i < PAN_WDDM_RT_SAMPLE_COUNT; i++) {
+      if (strcmp(pan_wddm_rt_samples[i].object, obj) == 0)
+         return &pan_wddm_rt_samples[i];
+   }
+   return NULL;
+}
+
+/* 比对的反例：每类各取一份样本 */
+static void
+test_compare_negative(void)
+{
+   static const char *const objects[] = { "buffer", "tex_plain64" };
+
+   for (unsigned n = 0; n < 2; n++) {
+      const struct pan_wddm_rt_sample *s = sample_find(objects[n]);
+      uint32_t rt[PAN_WDDM_RT_PRIV_DWORDS];
+      struct pan_wddm_shared_desc d;
+      struct pan_wddm_rt_cmp cmp;
+      const uint32_t width = 0xB0u + PAN_WDDM_RT_RES_OFF_WIDTH;
+      const uint32_t own = 0xA0u;
+
+      CHECK(s != NULL);
+      if (s == NULL)
+         continue;
+      s->desc(&d);
+
+      /* 改一个要比的双字（资源块 Width）：比出不同，偏移与两边的值对 */
+      memcpy(rt, s->dwords, sizeof(rt));
+      rt[width / 4u] += 1u;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_DIFFERENT);
+      CHECK(cmp.bad_off == width);
+      CHECK(cmp.theirs == s->dwords[width / 4u] + 1u);
+      CHECK(cmp.mine == s->dwords[width / 4u]);
+      CHECK(cmp.compared == expected_compared(cmp.cls));
+
+      /* 改一个不比的双字（旧式块 0x08，进程地址）：仍然一致 */
+      memcpy(rt, s->dwords, sizeof(rt));
+      CHECK(pan_wddm_rt_priv_cmp_skip(0x08));
+      rt[0x08 / 4u] ^= 0x5a5a5a5au;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_EQUAL);
+
+      /* 堆块 0x3C（绝对 0xA4，D3D12_HEAP_DESC 的尾部填充）是运行时没清的填充：
+       * 电脑 10.0.26100.9818 同建法的堆与缓冲读到 1（x64）与 0x00ffffff（x86），
+       * 两个值都要仍然一致 */
+      CHECK(pan_wddm_rt_priv_cmp_skip(0xA4));
+      memcpy(rt, s->dwords, sizeof(rt));
+      rt[0xA4 / 4u] = 1u;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_EQUAL);
+      rt[0xA4 / 4u] = 0x00ffffffu;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_EQUAL);
+
+      /* 改一个有意不同的双字（堆块 Flags）：仍然一致 */
+      memcpy(rt, s->dwords, sizeof(rt));
+      CHECK(pan_wddm_rt_priv_cmp_own(cmp.cls, own, NULL));
+      rt[own / 4u] = 0x12345678u;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_EQUAL);
+
+      /* 长度 279：不可比 */
+      memcpy(rt, s->dwords, sizeof(rt));
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, PAN_WDDM_RT_PRIV_BYTES - 1u, &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL);
+
+      /* 缺堆块头、缺资源块头：不可比 */
+      rt[0x68u / 4u] = 0;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL && strstr(cmp.why_not, "heap") != NULL);
+      memcpy(rt, s->dwords, sizeof(rt));
+      rt[0xB4u / 4u] = 4u;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL && strstr(cmp.why_not, "resource") != NULL);
+
+      /* 描述块带 VK_EXPORT（Vulkan 导出的，不是 D3D12 自建）：不可比 */
+      memcpy(rt, s->dwords, sizeof(rt));
+      d.flags |= PAN_WDDM_SHARED_DESC_F_VK_EXPORT;
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL && strstr(cmp.why_not, "Vulkan") != NULL);
+      s->desc(&d);
+
+      /* 空指针 */
+      CHECK(pan_wddm_rt_priv_compare(NULL, rt, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL);
+      CHECK(pan_wddm_rt_priv_compare(&d, NULL, sizeof(rt), &cmp) ==
+            PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+      CHECK(cmp.why_not != NULL);
+      /* out 可以为空 */
+      CHECK(pan_wddm_rt_priv_compare(&d, rt, sizeof(rt), NULL) ==
+            PAN_WDDM_RT_CMP_EQUAL);
+   }
+
+   /* 纹理类之外的纹理：带渲染目标、多重采样、布局 UNDEFINED（PanVK 导出的那种）
+    * 都不可比；不带资源的描述块不可比 */
+   {
+      const struct pan_wddm_rt_sample *s = sample_find("tex_plain64");
+      struct pan_wddm_shared_desc d;
+      struct pan_wddm_rt_cmp cmp;
+
+      CHECK(s != NULL);
+      if (s != NULL) {
+         s->desc(&d);
+         d.resource_flags |= PAN_WDDM_SHARED_RF_RENDER_TARGET;
+         CHECK(pan_wddm_rt_priv_cmp_class(&d) == PAN_WDDM_RT_CMP_NONE);
+         CHECK(pan_wddm_rt_priv_compare(&d, s->dwords, PAN_WDDM_RT_PRIV_BYTES,
+                                        &cmp) == PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+         CHECK(cmp.why_not != NULL);
+         s->desc(&d);
+         d.sample_count = 4;
+         CHECK(pan_wddm_rt_priv_compare(&d, s->dwords, PAN_WDDM_RT_PRIV_BYTES,
+                                        &cmp) == PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+         CHECK(cmp.why_not != NULL);
+         s->desc(&d);
+         d.layout = PAN_WDDM_SHARED_TEXTURE_LAYOUT_UNDEFINED;
+         CHECK(pan_wddm_rt_priv_cmp_class(&d) == PAN_WDDM_RT_CMP_NONE);
+         s->desc(&d);
+         d.flags = 0;
+         CHECK(pan_wddm_rt_priv_compare(&d, s->dwords, PAN_WDDM_RT_PRIV_BYTES,
+                                        &cmp) == PAN_WDDM_RT_CMP_NOT_COMPARABLE);
+         CHECK(cmp.why_not != NULL);
+      }
+   }
 }
 
 /* ---- 5. 版本表与打开形态 ------------------------------------------------------ */
@@ -929,19 +928,52 @@ test_board_f6(void)
 static void
 test_runtime_known(void)
 {
-   const struct pan_wddm_rt_known_runtime *k;
+   const struct pan_wddm_rt_known_runtime *k, *ref;
+   static const struct {
+      uint32_t ms, ls;
+      enum pan_wddm_rt_runtime_class cls;
+   } cases[] = {
+      /* 开发板 System32\D3D12Core.dll 10.0.26100.9457 */
+      { 0x000A0000u, 0x65F424F1u, PAN_WDDM_RT_RUNTIME_VERIFIED },
+      /* 修订号差 1 */
+      { 0x000A0000u, 0x65F424F2u, PAN_WDDM_RT_RUNTIME_SAME_FAMILY },
+      /* 开发板 SysWOW64\D3D12Core.dll 10.0.26100.9278 */
+      { 0x000A0000u, 0x65F4243Eu, PAN_WDDM_RT_RUNTIME_SAME_FAMILY },
+      /* 电脑上的 System32\D3D12Core.dll 10.0.26100.9818 */
+      { 0x000A0000u, 0x65F4265Au, PAN_WDDM_RT_RUNTIME_SAME_FAMILY },
+      /* 驱动包里的 Agility 运行时 1.620.2.0 */
+      { 0x0001026Cu, 0x00020000u, PAN_WDDM_RT_RUNTIME_UNKNOWN },
+      /* 不同生成号 10.0.26200.1 */
+      { 0x000A0000u, 0x66580001u, PAN_WDDM_RT_RUNTIME_UNKNOWN },
+      { 0u, 0u, PAN_WDDM_RT_RUNTIME_UNKNOWN },
+      /* ms 与 ls 对调 */
+      { 0x65F424F1u, 0x000A0000u, PAN_WDDM_RT_RUNTIME_UNKNOWN },
+   };
 
-   /* 开发板 System32\D3D12Core.dll  */
+   /* 精确匹配的原有断言 */
    k = pan_wddm_rt_priv_runtime_known(0x000A0000u, 0x65F424F1u);
    CHECK(k != NULL && strcmp(k->name, "ARM64X 10.0.26100.9457") == 0);
-   /* 修订号差 1 */
    CHECK(pan_wddm_rt_priv_runtime_known(0x000A0000u, 0x65F424F2u) == NULL);
-   /* 开发板 SysWOW64\D3D12Core.dll （没有自建对象的原文） */
    CHECK(pan_wddm_rt_priv_runtime_known(0x000A0000u, 0x65F4243Eu) == NULL);
-   /* 驱动包里的 Agility 运行时 1.620.2.0（同上） */
    CHECK(pan_wddm_rt_priv_runtime_known(0x0001026Cu, 0x00020000u) == NULL);
    CHECK(pan_wddm_rt_priv_runtime_known(0, 0) == NULL);
    CHECK(pan_wddm_rt_priv_runtime_known(0x65F424F1u, 0x000A0000u) == NULL);
+   CHECK(pan_wddm_rt_priv_runtime_row(0) == k);
+   CHECK(pan_wddm_rt_priv_runtime_row(1) == NULL);
+
+   /* 三档：同族与核实时 ref 指 ARM64X 那一行，表外时为 NULL；ref 可以为空 */
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      ref = (const struct pan_wddm_rt_known_runtime *)&cases;
+      if (pan_wddm_rt_priv_runtime_class(cases[i].ms, cases[i].ls, &ref) !=
+             cases[i].cls ||
+          (cases[i].cls == PAN_WDDM_RT_RUNTIME_UNKNOWN ? ref != NULL : ref != k)) {
+         fprintf(stderr, "FAIL runtime class ms=0x%08x ls=0x%08x: expected %d\n",
+                 (unsigned)cases[i].ms, (unsigned)cases[i].ls, (int)cases[i].cls);
+         fails++;
+      }
+      CHECK(pan_wddm_rt_priv_runtime_class(cases[i].ms, cases[i].ls, NULL) ==
+            cases[i].cls);
+   }
 }
 
 static void
@@ -993,7 +1025,8 @@ main(void)
    test_small_alignment();
    test_pack_cpu_visible();
    test_keyed_mutex();
-   test_board_f6();
+   test_samples();
+   test_compare_negative();
    test_runtime_known();
    test_open_shape();
 

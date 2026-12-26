@@ -86,7 +86,7 @@ int
 main(void)
 {
    /* 0. 命令缓冲句柄的布局：字节数 size 放在分配句柄之后的 4 字节里，64 位与
-    *    32 位指针下结构都是 32 字节（前端的镜像 vd_cmdbuf 按同一布局读写）。 */
+    *    32 位指针下结构都是 32 字节（前端直接用本结构，按同一布局读写）。 */
    check_u32("cmdbuf offsetof(size)",
              (uint32_t)offsetof(struct pan_wddm_kmod_video_cmdbuf, size), 12u);
    check_u32("cmdbuf offsetof(gpu_va)",

@@ -1259,6 +1259,48 @@ destroy_group:
                   "15c: group_submit rejects the WORKER_QUEUE role");
          }
 
+         /* 15d. 延后段的暂存块与逻辑设备的 kmod 两项都经 panvk_d3d12.h 的入口取
+          * （panvk_d3d12_internal_priv_bo_create 与 _device_kmod），视频队列文件不再
+          * 包含 panvk_priv_bo.h 与 panvk_device.h：暂存块同时有 CPU 映射与 GPU 地址，
+          * 句柄就是这台逻辑设备上的内部 BO；逻辑设备沿用物理设备预设的 kmod 设备，
+          * 进程 VM 已建；0 字节的暂存块按参数不合法拒绝。 */
+         if (group != NULL) {
+            struct pan_kmod_dev *kdev = NULL;
+            struct pan_kmod_vm *kvm = NULL;
+            void *cpu = NULL;
+            uint64_t gpu_va = 0;
+            void *handle = NULL;
+
+            panvk_d3d12_internal_device_kmod(dldev, &kdev, &kvm);
+            CHECK(kdev != NULL && kvm != NULL && kdev == dldev->kmod.dev &&
+                     kvm == dldev->kmod.vm,
+                  "15d: the device kmod entry returns the logical device's "
+                  "kmod device and VM");
+            panvk_d3d12_internal_device_kmod(NULL, &kdev, &kvm);
+            CHECK(kdev == NULL && kvm == NULL,
+                  "15d: a NULL logical device yields no kmod device and no VM");
+
+            hr = d3d12_panvk_video_scratch_create(group, 4096, &cpu, &gpu_va,
+                                                  &handle);
+            CHECK(hr == S_OK && cpu != NULL && gpu_va != 0 && handle != NULL,
+                  "15d: the deferred scratch block has a CPU mapping and a GPU "
+                  "address");
+            if (hr == S_OK && handle != NULL) {
+               const struct panvk_priv_bo *bo = handle;
+
+               CHECK(bo->dev == dldev && bo->addr.host == cpu &&
+                        bo->addr.dev == gpu_va,
+                     "15d: the scratch handle is the logical device's internal "
+                     "BO with the same mapping and GPU address");
+               memset(cpu, 0x5a, 4096);
+               d3d12_panvk_video_scratch_destroy(group, handle);
+            }
+            CHECK(d3d12_panvk_video_scratch_create(group, 0, &cpu, &gpu_va,
+                                                   &handle) == E_INVALIDARG &&
+                     cpu == NULL && gpu_va == 0 && handle == NULL,
+                  "15d: a zero-byte scratch block is refused");
+         }
+
          if (group != NULL) {
             d3d12_panvk_video_group_destroy(&ddev, group, false);
             group = NULL;

@@ -28,14 +28,52 @@
 #include "../lib/kmod/pan_kmod_alloc_failure.h"
 #include "util/vma.h"
 
+/* 预留范围表与按地址分账（panvk_va_free_app 的释放判定要用）。同目录相对路径，
+ * 它只依赖 util/vma.h。 */
+#include "panvk_va_replay.h"
+
 /* 环的槽数上限，等于 v10 迭代器计分板的格数上限（PANVK_SB_ITER_COUNT） */
 #define PANVK_WLS_RING_MAX_SLOTS 5
 
 /* rk3588gpu-win：独立数据 VA 堆（device->as.data_heap）最多按需申请几个 4 GiB
  * 整窗。4 个窗 = 16 GiB，覆盖本机 12 GiB 物理内存 3/4 报出的 9169 MiB 显存堆
  * 加上碎片；共享窗口池有 64 个窗（PAN_WDDM_VA_WINDOW_MAX），单设备上限取 4 个
- * 不会把整池撑爆（同进程 9 个逻辑设备最多 36 个数据窗，且按需才申请）。 */
+ * 不会把整池撑爆（同进程 9 个逻辑设备最多 36 个数据窗，且按需才申请）。
+ * 数据堆收的是应用数据：Vulkan 的 vkAllocateMemory 与 D3D12 运行时交下的应用堆
+ * （CreateHeap、提交资源的隐含堆、放置资源所在的堆、交换链的可显示堆）；D3D12
+ * 回放按地址开的数据窗（panvk_as_add_data_window_at）同样计入这个上限。每台建过
+ * 应用分配的存活设备至少占 2 个窗（首窗加第一个数据窗），共享表满时扩窗回
+ * EXHAUSTED，应用分配退回首窗（panvk_va_alloc_app），与改前的行为相同。
+ * D3D12 内部逻辑设备经 Vulkan API 建的内部缓冲也走 vkAllocateMemory：启用了变换
+ * 反馈时，建设备那一刻的 XFB 空槽缓冲（panvk_d3d12_xfb_null_buffer_create）就扩出
+ * 第一个数据窗，早于运行时交下预留范围（d3d12_device_reserve_ranges）与第一块
+ * 应用堆，所以这样的 D3D12 设备一建成就占 2 个窗。它落在第 1 个数据窗顶部隔离段
+ * 下面的 4 KiB 里，录制端与回放端位置相同，不挡回放按地址预留。 */
 #define PANVK_AS_DATA_WINDOW_MAX 4u
+
+/* 一个数据窗的长度：kmod 的整窗（PAN_WDDM_VA_WINDOW_SIZE），没有底部 32 MiB。 */
+#define PANVK_AS_DATA_WINDOW_SIZE (4ull * 1024 * 1024 * 1024)
+
+/* 每个数据窗顶部不灌进数据堆的一段（64 KiB，D3D12 堆的粒度），即
+ * [ws + wz - GUARD, ws + wz)。kmod 给的数据窗常是相邻的 4 GiB 窗（同一个 VM 的
+ * 第 1、2 个数据窗多半是 0x200000000 与 0x300000000）；util_vma_heap 会把相邻的
+ * 空洞并成一个，分配就可能跨过两窗的边界，而两窗是 VidMm 的两次独立预留，跨界的
+ * 一段既映射不上，释放时按窗判定（panvk_data_va_contains）也找不到它所在的窗。
+ * 每窗顶部留一段不进堆，两窗的空洞就永远隔开（上下哪一侧相邻都一样）。
+ *
+ * 放在顶部而不是底部：util_vma_heap 自顶向下取址，并把起点向下按对齐取整。窗起点
+ * 是 4 GiB 对齐的（kmod 申请的整窗见 pan_wddm_vm.c"整窗必须 4 GiB 对齐"，按地址
+ * 开的窗是 seg & ~(window - 1)），空洞从 ws 起，任何不超过 4 GiB 的对齐都从 ws
+ * 起算，一块 size 字节的分配只要 size <= USABLE 就能取在 ws 上。放在底部时空洞从
+ * ws + 64 KiB 起，对齐大于 64 KiB 的分配向下取整会落到 ws、出了空洞，实际能放下
+ * 的长度变成 4 GiB 减对齐（2 MiB 对齐的 vkAllocateMemory、4 MiB 对齐的 MSAA 堆都
+ * 少放一个对齐单位），与前端按 [0, USABLE) 的判定也对不上。
+ *
+ * 一个数据窗可用的字节数因此是 PANVK_AS_DATA_WINDOW_SIZE -
+ * PANVK_AS_DATA_WINDOW_GUARD（PANVK_AS_DATA_WINDOW_USABLE），与对齐无关。 */
+#define PANVK_AS_DATA_WINDOW_GUARD (64ull * 1024)
+#define PANVK_AS_DATA_WINDOW_USABLE \
+   (PANVK_AS_DATA_WINDOW_SIZE - PANVK_AS_DATA_WINDOW_GUARD)
 
 /* 数据窗申请回调：成功回 0 并写出新窗 [*out_start, *out_start + *out_size)；
  * 后端不支持（退路 [1 GiB, 4 GiB) 单窗、非 WDDM）回 PANVK_DATA_WINDOW_UNSUPPORTED；
@@ -58,7 +96,9 @@ struct panvk_data_heap {
    uint64_t window_start[PANVK_AS_DATA_WINDOW_MAX];
    uint64_t window_size[PANVK_AS_DATA_WINDOW_MAX];
    uint32_t windows;
-   uint64_t size;      /* 灌入数据堆的总字节数（= 全部窗口大小之和） */
+   /* 灌入数据堆的总字节数（= 每窗大小减顶部 PANVK_AS_DATA_WINDOW_GUARD 之和；
+    * 已用量 = size - heap.free_size，见 panvk_data_va_insert_window） */
+   uint64_t size;
    uint64_t peak;      /* 数据堆已用量峰值（= size - heap.free_size 的最大值） */
    bool unsupported;   /* grow 回过 UNSUPPORTED：回退 as.heap，不再申请数据窗 */
    /* 扩窗失败退避：EXHAUSTED 等非 UNSUPPORTED 失败可能随别的设备释放窗而恢复，
@@ -82,6 +122,21 @@ panvk_data_va_contains(const struct panvk_data_heap *st, uint64_t address,
          return true;
    }
    return false;
+}
+
+/* 把整窗 [ws, ws + wz) 灌进数据堆并记进窗口数组：顶部 PANVK_AS_DATA_WINDOW_GUARD
+ * 不灌（见它的说明，灌进去的是 [ws, ws + wz - GUARD)），窗口数组记整窗（释放时
+ * 按整窗判定）。调用方已核过窗数、ws 非 0、wz 大于顶部那一段且不回绕。 */
+static inline void
+panvk_data_va_insert_window(struct util_vma_heap *heap,
+                            struct panvk_data_heap *st, uint64_t ws,
+                            uint64_t wz)
+{
+   util_vma_heap_free(heap, ws, wz - PANVK_AS_DATA_WINDOW_GUARD);
+   st->window_start[st->windows] = ws;
+   st->window_size[st->windows] = wz;
+   st->windows++;
+   st->size += wz - PANVK_AS_DATA_WINDOW_GUARD;
 }
 
 /* 从数据堆（heap 是 device->as.data_heap）分配一段；装不下或首次分配时向 grow
@@ -114,7 +169,7 @@ panvk_data_va_alloc(struct util_vma_heap *heap, struct panvk_data_heap *st,
          st->grow_skip = 0;
          break;
       }
-      if (ret != 0 || !ws || !wz) {
+      if (ret != 0 || !ws || wz <= PANVK_AS_DATA_WINDOW_GUARD || ws + wz < ws) {
          /* 非 UNSUPPORTED 失败（EXHAUSTED / 暂时失败）：退避，后面的分配先
           * 回退 as.heap，过 grow_skip 次才再向 kmod 试一次 */
          st->grow_failures++;
@@ -125,12 +180,8 @@ panvk_data_va_alloc(struct util_vma_heap *heap, struct panvk_data_heap *st,
       }
       st->grow_failures = 0;
       st->grow_skip = 0;
-      /* 把 kmod 给的新整窗灌进数据堆，重试本次分配 */
-      util_vma_heap_free(heap, ws, wz);
-      st->window_start[st->windows] = ws;
-      st->window_size[st->windows] = wz;
-      st->windows++;
-      st->size += wz;
+      /* 把 kmod 给的新整窗灌进数据堆（顶部一段不灌），重试本次分配 */
+      panvk_data_va_insert_window(heap, st, ws, wz);
       if (out_windows_grown)
          (*out_windows_grown)++;
       address = util_vma_heap_alloc(heap, size, alignment);
@@ -143,6 +194,116 @@ panvk_data_va_alloc(struct util_vma_heap *heap, struct panvk_data_heap *st,
          st->peak = used;
    }
    return address;
+}
+
+/* 一段 GPU 地址取自哪本账。D3D12 导入经 out_info 交回前端，写进建成行与失败行。
+ * 释放不靠它：panvk_va_free_app 按地址判定。 */
+enum panvk_va_heap_source {
+   PANVK_VA_SOURCE_NONE = 0,
+   /* 首窗 as.heap（驱动内部对象；应用分配在数据堆不可用或用尽时也退回这里） */
+   PANVK_VA_SOURCE_FIRST,
+   /* 独立数据堆 as.data_heap */
+   PANVK_VA_SOURCE_DATA,
+   /* 预留池 as.pool：按给定地址取址时整段落在一条预留范围里 */
+   PANVK_VA_SOURCE_POOL,
+};
+
+/* 数据堆里是否已有起点为 ws 的窗。 */
+static inline bool
+panvk_data_va_has_window(const struct panvk_data_heap *st, uint64_t ws)
+{
+   for (uint32_t i = 0; i < st->windows; i++) {
+      if (st->window_start[i] == ws)
+         return true;
+   }
+   return false;
+}
+
+/* 把一个整窗 [ws, ws + wz) 灌进数据堆并记进窗口数组（按地址开数据窗用，顶部
+ * PANVK_AS_DATA_WINDOW_GUARD 不灌）。窗数已到 PANVK_AS_DATA_WINDOW_MAX、ws 为 0、
+ * wz 不大于顶部那一段、终点回绕、或这个窗已在数据堆里时返回假，堆与状态都不变。
+ * 调用方持 as.lock。 */
+static inline bool
+panvk_data_va_add_window(struct util_vma_heap *heap, struct panvk_data_heap *st,
+                         uint64_t ws, uint64_t wz)
+{
+   if (st->windows >= PANVK_AS_DATA_WINDOW_MAX || ws == 0 ||
+       wz <= PANVK_AS_DATA_WINDOW_GUARD || ws + wz < ws ||
+       panvk_data_va_has_window(st, ws))
+      return false;
+
+   panvk_data_va_insert_window(heap, st, ws, wz);
+   return true;
+}
+
+/* 应用数据的取址次序（Vulkan 的 vkAllocateMemory 与 D3D12 的应用堆共用）：
+ *   1. 先从数据堆取（panvk_data_va_alloc：装不下时按需扩窗，扩窗失败按退避跳过）；
+ *   2. 取不到再退回首窗 first_heap，并更新首窗峰值 *first_peak（first_size 是首窗
+ *      长度，已用量 = first_size - first_heap->free_size）。
+ * *out_source 交回地址来自哪本账（DATA 或 FIRST，失败时 NONE），可为 NULL；
+ * *out_windows_grown 同 panvk_data_va_alloc，可为 NULL。返回 0 表示两本账都取不到。
+ * 调用方持 as.lock；日志由调用方在锁外按状态变化写。 */
+static inline uint64_t
+panvk_va_alloc_app(struct util_vma_heap *first_heap, uint64_t first_size,
+                   uint64_t *first_peak, struct util_vma_heap *data_heap,
+                   struct panvk_data_heap *st, uint64_t size,
+                   uint64_t alignment, panvk_va_window_grow_fn grow,
+                   void *grow_data, uint32_t *out_windows_grown,
+                   enum panvk_va_heap_source *out_source)
+{
+   uint64_t address = panvk_data_va_alloc(data_heap, st, size, alignment, grow,
+                                          grow_data, out_windows_grown);
+
+   if (address) {
+      if (out_source)
+         *out_source = PANVK_VA_SOURCE_DATA;
+      return address;
+   }
+
+   address = util_vma_heap_alloc(first_heap, size, alignment);
+   if (address) {
+      const uint64_t used = first_size - first_heap->free_size;
+
+      if (first_peak && used > *first_peak)
+         *first_peak = used;
+   }
+   if (out_source)
+      *out_source = address ? PANVK_VA_SOURCE_FIRST : PANVK_VA_SOURCE_NONE;
+   return address;
+}
+
+/* 释放一段 GPU 地址的分账（panvk_as_free 在 as.lock 下调）。次序：
+ *   1. 按预留范围表判定：整段落在一条预留范围里就回预留池。按地址开的数据窗里
+ *      也有预留范围，所以这一步必须排在数据窗之前，否则预留池的段会被错还给数据堆；
+ *   2. 整段落在某个数据窗里，回数据堆（跨预留范围边界的段同样回数据堆：数据窗的
+ *      地址不能进首窗堆）；
+ *   3. 其余回首窗堆。
+ * 返回退回的那本账；*out_class（可为 NULL）交回预留范围表的判定，SPLIT 时调用方
+ * 写一行原因。表为空、没有数据窗时与只有首窗时逐条相同。 */
+static inline enum panvk_va_heap_source
+panvk_va_free_app(struct util_vma_heap *first_heap,
+                  struct util_vma_heap *pool_heap,
+                  const struct panvk_va_replay_table *table,
+                  struct util_vma_heap *data_heap,
+                  const struct panvk_data_heap *st, uint64_t address,
+                  uint64_t size, enum panvk_va_replay_class *out_class)
+{
+   const enum panvk_va_replay_class ledger =
+      panvk_va_replay_classify(table, address, size);
+
+   if (out_class)
+      *out_class = ledger;
+
+   if (ledger == PANVK_VA_REPLAY_CLASS_POOL) {
+      util_vma_heap_free(pool_heap, address, size);
+      return PANVK_VA_SOURCE_POOL;
+   }
+   if (panvk_data_va_contains(st, address, size)) {
+      util_vma_heap_free(data_heap, address, size);
+      return PANVK_VA_SOURCE_DATA;
+   }
+   util_vma_heap_free(first_heap, address, size);
+   return PANVK_VA_SOURCE_FIRST;
 }
 
 /* rk3588gpu-win：physical device 报的 memoryHeaps[0].size 上限 = 单设备实际最大
@@ -310,10 +471,12 @@ enum panvk_alloc_fail_kind {
    PANVK_ALLOC_FAIL_KIND_COUNT,
 };
 
-/* 出错时刻的 VA 堆状态。start/size/used/largest_free 是 as.heap——同窗内部
+/* 出错时刻的 VA 堆状态。start/size/used/peak/largest_free 是 as.heap——同窗内部
  * 堆（首 4 GiB 窗，内部对象与 WLS/TLS 都从它分配）；data_* 是 as.data_heap——
- * 独立数据堆（普通应用 vkAllocateMemory 用，按需扩窗），data_windows 是已申请
- * 的数据窗数。data_windows 与 data_size 都为 0 时诊断行不追加数据堆一段。 */
+ * 独立数据堆（应用数据用：Vulkan 的 vkAllocateMemory 与 D3D12 的应用堆，按需
+ * 扩窗），data_windows 是已申请的数据窗数。data_windows 与 data_size 都为 0 时
+ * 诊断行不追加数据堆一段。两个 used 都含按地址挪进预留池的段（它们不在堆的
+ * 空闲区里）。 */
 struct panvk_va_stats {
    uint64_t start;
    uint64_t size;
@@ -323,22 +486,26 @@ struct panvk_va_stats {
    uint64_t data_size;
    uint64_t data_largest_free;
    uint32_t data_windows;
+   uint64_t peak;
+   uint64_t data_peak;
 };
 
-/* 把独立数据堆的统计写进 *va（生产 path panvk_priv_bo.c 的 panvk_va_stats_now 与
- * 单测用同一份填法，四个 data_* 字段始终被赋值、不依赖调用方清零）。调用方持
- * as.lock。data_heap 为 NULL 时按空堆（已用量/空洞 0） */
+/* 把独立数据堆的统计写进 *va（生产 path panvk_device.h 的 panvk_as_stats 与单测
+ * 用同一份填法，data_* 字段始终被赋值、不依赖调用方清零）。调用方持 as.lock。
+ * data_heap 为 NULL 时按空堆（已用量/空洞 0）。最大空洞要遍历空洞链表，只在
+ * with_largest_free 为真时算，否则写 0。 */
 static inline void
-panvk_va_stats_fill_data(struct panvk_va_stats *va,
-                         const struct panvk_data_heap *data,
-                         struct util_vma_heap *data_heap)
+panvk_va_stats_fill_data_opt(struct panvk_va_stats *va,
+                             const struct panvk_data_heap *data,
+                             struct util_vma_heap *data_heap,
+                             bool with_largest_free)
 {
    uint64_t free_size = 0;
    uint64_t largest = 0;
 
    if (data && data_heap) {
       free_size = data_heap->free_size;
-      largest = free_size
+      largest = free_size && with_largest_free
                    ? util_vma_heap_get_max_free_continuous_size(data_heap)
                    : 0;
    }
@@ -346,6 +513,33 @@ panvk_va_stats_fill_data(struct panvk_va_stats *va,
    va->data_size = data ? data->size : 0;
    va->data_used = va->data_size >= free_size ? va->data_size - free_size : 0;
    va->data_largest_free = largest;
+   va->data_peak = data ? data->peak : 0;
+}
+
+/* 同上，最大空洞总是算（分配失败的诊断行用）。 */
+static inline void
+panvk_va_stats_fill_data(struct panvk_va_stats *va,
+                         const struct panvk_data_heap *data,
+                         struct util_vma_heap *data_heap)
+{
+   panvk_va_stats_fill_data_opt(va, data, data_heap, true);
+}
+
+/* 把首窗 as.heap 的统计写进 *va：区间 [start, start + size)、已用量
+ * （size - heap->free_size）、峰值与最大空洞（只在 with_largest_free 为真时算，
+ * 否则写 0）。调用方持 as.lock。 */
+static inline void
+panvk_va_stats_fill_first(struct panvk_va_stats *va, uint64_t start,
+                          uint64_t size, uint64_t peak,
+                          struct util_vma_heap *heap, bool with_largest_free)
+{
+   va->start = start;
+   va->size = size;
+   va->used = size >= heap->free_size ? size - heap->free_size : 0;
+   va->peak = peak;
+   va->largest_free = with_largest_free && heap->free_size
+                         ? util_vma_heap_get_max_free_continuous_size(heap)
+                         : 0;
 }
 
 static inline const char *

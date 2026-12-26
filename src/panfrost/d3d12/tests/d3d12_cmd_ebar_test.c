@@ -63,6 +63,7 @@
 #include <string.h>
 
 #include "d3d12_caps.h"
+#include "d3d12_cmd_backend.h"
 #include "d3d12_cmd_ebar.h"
 #include "d3d12_cmd_list.h"
 #include "d3d12_cmd_pass.h"
@@ -1444,6 +1445,7 @@ case_backend_failure(void)
 /* 假后端一张表的副本：图像查询按 AFBC 布局回答，子资源回答由 afbc_answer_mode
  * 选择缺省头部、分散区间、三维片距或未对齐偏移。 */
 static struct d3d12_device_backend afbc_backend;
+static struct d3d12_cmd_backend afbc_cmd;
 
 enum afbc_answer_mode {
    AFBC_ANSWER_DEFAULT = 0,
@@ -1973,7 +1975,7 @@ static HRESULT
 failing_fill_buffer(struct d3d12_device *dev, void *cmdbuf, void *buffer,
                     uint64_t offset, uint64_t size, uint32_t value)
 {
-   (void)d3d12_fake_backend_table()->cmd_fill_buffer(dev, cmdbuf, buffer,
+   (void)d3d12_fake_backend_table()->cmd->cmd_fill_buffer(dev, cmdbuf, buffer,
                                                      offset, size, value);
    return E_OUTOFMEMORY;
 }
@@ -2114,7 +2116,9 @@ case_discard_fill(void)
                               D3D12DDI_HEAP_FLAG_RT_DS_TEXTURES, false, 0) ==
          S_OK);
    begin_fill_recording((D3D12DDI_COMMAND_QUEUE_FLAGS)0x6);
-   afbc_backend.cmd_fill_buffer = failing_fill_buffer;
+   afbc_cmd = *afbc_backend.cmd;
+   afbc_cmd.cmd_fill_buffer = failing_fill_buffer;
+   afbc_backend.cmd = &afbc_cmd;
    d3d12_fake_rt_reset_records(&rt);
    cb_at = d3d12_fake_rt_cmdlist_count(&rt);
    barriers[0] = fill_discard_barrier(afbc_tex_res_mem,
@@ -2131,7 +2135,9 @@ case_discard_fill(void)
    CHECK(d3d12_cmd_list_state((struct d3d12_cmd_list *)list_mem) ==
          D3D12_CMD_LIST_STATE_ERROR);
    close_list(list_mem);
-   afbc_backend.cmd_fill_buffer = d3d12_fake_backend_table()->cmd_fill_buffer;
+   afbc_cmd = *afbc_backend.cmd;
+   afbc_cmd.cmd_fill_buffer = d3d12_fake_backend_table()->cmd->cmd_fill_buffer;
+   afbc_backend.cmd = &afbc_cmd;
    finish_fill_recording(afbc_tex_heap_mem, afbc_tex_res_mem);
 
    /* F7：按需建缓冲失败仅写原因；恢复后同一输入可以重试并成功。 */

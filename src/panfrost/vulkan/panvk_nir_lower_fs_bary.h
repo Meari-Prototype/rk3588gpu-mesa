@@ -39,7 +39,7 @@ uint64_t panvk_nir_fs_per_vertex_slots(const struct nir_shader *fs);
 bool panvk_nir_fs_reads_bary(const struct nir_shader *fs);
 
 /* rk3588gpu-win：片元段的两步降低，调用次序固定如下（与驱动的 I/O 降低次序对应，
- * panvk_vX_shader.c 的片元一支）：
+ * panvk_vX_shader_variants.c 的片元一支）：
  *
  *   1. panvk_nir_fs_per_vertex_slots / panvk_nir_fs_reads_bary：取两项输入。
  *   2. panvk_bary_assign_slots：分配槽表（主机侧）。

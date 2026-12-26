@@ -41,18 +41,12 @@
 
 
 /* 强制采样数（ForcedSampleCount）交到 panfrost 的光栅 CSO 上。gallium 的
- * pipe_rasterizer_state 没有这个字段，建完 CSO 后调 panfrost 的私有入口补记；
- * 声明照 Shader.cpp 对 panfrost_gs_set_rasterized_stream 的做法写在调用方
- *（panfrost 的 C 头没有 extern "C"，不引它）。该宏的实义是"DLL 链了 panfrost"；
- * 同一个 DLL 也可能建软件屏（screen_cookie 为空），软件屏的上下文不是 panfrost
- * 的，调用点按 screen_cookie 跳过。 */
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
-struct pipe_context;
-struct panfrost_rasterizer;
-extern "C" void panfrost_rasterizer_set_force_samples(
-   struct pipe_context *pctx, struct panfrost_rasterizer *rast,
-   unsigned force_samples);
-#endif
+ * pipe_rasterizer_state 没有这个字段，建完 CSO 后调 panfrost 的私有入口
+ * panfrost_rasterizer_set_force_samples 补记（声明在 pan_wddm_frontend.h，只在
+ * D3D10UMD_HAVE_PANFROST 档调）。同一个 DLL 也
+ * 可能建软件屏（screen_cookie 为空），软件屏的上下文不是 panfrost 的，调用点按
+ * screen_cookie 跳过。 */
+#include "gallium/drivers/panfrost/pan_wddm_frontend.h"
 
 /* 强制采样数不为 0 又绑了深度模板视图或开了深度测试是规格未定义的组合，照画
  * 并每进程写一行。函数定义在 OutputMerger.cpp（声明写在调用方，同
@@ -427,7 +421,7 @@ CreateRasterizerState11_1(
     * UmdPolicy.h 的 RasterizerUsesMultisampleVariant 决定（BindRasterizerState）。 */
    CastRasterizerState(hRasterizerState)->forced_sample_count = fsc;
 
-#if defined(D3D10UMD_HAVE_PANFROST_OFFER)
+#if defined(D3D10UMD_HAVE_PANFROST)
    /* 交给 panfrost 的光栅 CSO：两个变体都记同一个取值，绑哪一个由帧缓冲采样数与
     * 强制采样数决定。0 不调（CSO 建出来就是 0）。软件屏的 CSO 不是 panfrost 的
     * 结构，不调。 */

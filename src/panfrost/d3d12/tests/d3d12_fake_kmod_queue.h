@@ -17,8 +17,14 @@
  *   - Escape 应答 tiler heap 建毁与组状态（正常）；
  *   - Lock2 外面包一层，按 RKG_ALLOC_PRIV2.Size 给每块分配一块自己的内存，
  *     拆分配时释放；原表项仍然调用。
+ *   - 提交另把 RKG_SUB_PRIV 深拷贝进记录表（每项的子队列号、流地址与长度），
+ *     映射 GPU 虚拟地址外面也包一层，记下分配句柄、起点与页数，用例据此按
+ *     GPU 虚拟地址取回流所在分配的主机内存（d3d12_fake_kmod_queue_va_to_host），
+ *     解出每条子队列的流里等了谁。
  *
- * 硬件队列五项保持空：本模块只走关闭硬件调度的路径。
+ * 硬件队列五项保持空：本模块只走关闭硬件调度的路径。软件调度与硬件调度用的是
+ * 同一份流数组（csf/panvk_vX_gpu_queue.c 的 streams[]），哪几条子队列出流、流里
+ * 等谁在两条路上相同。
  *
  * 单线程用，不加锁。
  */
@@ -105,9 +111,33 @@ struct d3d12_fake_kmod_queue_marker_call {
    uint32_t history_buffers[D3D12_FAKE_KMOD_QUEUE_MARKER_BATCHES];
 };
 
+/* 一次传输提交的 RKG_SUB_PRIV（深拷贝）：私有数据不是 RKG_SUB_PRIV 时
+ * has_priv 为假、其余字段为 0。表满之后新增的不记，条数停在表容量。 */
+#define D3D12_FAKE_KMOD_QUEUE_SUBMIT_RECS 64
+#define D3D12_FAKE_KMOD_QUEUE_SUB_QUEUES 8
+
+struct d3d12_fake_kmod_queue_sub_stream {
+   uint8_t queue_index;  /* RKG_SUB_QUEUE.QueueIndex：子队列号 */
+   uint64_t stream_addr; /* RKG_SUB_QUEUE.StreamAddr：流的 GPU 虚拟地址 */
+   uint32_t stream_size; /* RKG_SUB_QUEUE.StreamSize：字节 */
+};
+
+struct d3d12_fake_kmod_queue_submit_rec {
+   uint64_t hcontext;
+   bool has_priv;
+   uint16_t flags;       /* RKG_SUB_PRIV.Flags */
+   uint32_t queue_count; /* RKG_SUB_PRIV.QueueCount */
+   struct d3d12_fake_kmod_queue_sub_stream
+      queues[D3D12_FAKE_KMOD_QUEUE_SUB_QUEUES];
+};
+
+/* 映射 GPU 虚拟地址的记录表上限：表满时丢最旧的一条（按地址查只关心最近的
+ * 映射），拆分配时去掉它的映射。 */
+#define D3D12_FAKE_KMOD_QUEUE_MAPS 512
+
 /* 把队列与同步的入口补进 xport，并把 create_allocation2、destroy_allocation2、
- * lock2 包一层。调用前 xport 里已有的这三项作为"原表项"保存下来仍然调用。
- * 同时清零计数、释放上一次留下的分配内存。 */
+ * lock2 与 map_gpu_virtual_address 包一层。调用前 xport 里已有的这四项作为
+ * "原表项"保存下来仍然调用。同时清零计数、释放上一次留下的分配内存。 */
 void
 d3d12_fake_kmod_queue_fill(struct pan_wddm_xport *xport);
 
@@ -153,5 +183,23 @@ int
 d3d12_fake_kmod_queue_marker_call_count(void);
 const struct d3d12_fake_kmod_queue_marker_call *
 d3d12_fake_kmod_queue_marker_call(int i);
+
+/* 提交的 RKG_SUB_PRIV 记录：条数与第 i 条；只清这张表的入口。用例在要核对的
+ * 一次提交之前清一次，前面各例的提交因此不占表。指针指向静态结构，下一次补表
+ * （reset）之后覆盖。 */
+int
+d3d12_fake_kmod_queue_submit_rec_count(void);
+const struct d3d12_fake_kmod_queue_submit_rec *
+d3d12_fake_kmod_queue_submit_rec(int i);
+void
+d3d12_fake_kmod_queue_submit_recs_reset(void);
+
+/* 按 GPU 虚拟地址取主机内存：从最近的一次映射往前找覆盖 va、且分配还有自己
+ * 内存的那一条，按它的分配句柄找到这块分配的内存（Lock2 交出的同一块），回 va
+ * 对应的主机指针，*out_avail 写
+ * 从这里到映射末尾（且不越过分配末尾）的字节数。找不到映射、映射的分配没有
+ * 自己的内存时回 NULL，*out_avail 写 0。out_avail 可以为空。 */
+const void *
+d3d12_fake_kmod_queue_va_to_host(uint64_t va, uint64_t *out_avail);
 
 #endif /* D3D12_FAKE_KMOD_QUEUE_H */

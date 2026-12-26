@@ -85,6 +85,9 @@
  *      pfnSetMarker 只写那一行后忽略。
  *  19. 丢弃原因行按列表各写一次：两张 0x1 列表各记 1023 个标记，各写一行"已满"，
  *      第二张再多记一次不再写；两张列表各写一行"高位不同"，同一张重复只计数。
+ *  20. 状态层的钩子表（d3d12_cmd_list_state.h）：Bundle 列表的后端失败让命令包
+ *      跟着进入出错态（bundle_fail）；直接列表录制中池先销毁，开着的渲染通道与
+ *      显式通道都回到关（pass_reset、rpass_reset），列表进入出错态。
  */
 // 文档：D12-CMD-LIST
 
@@ -94,12 +97,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "d3d12_cmd_bundle.h"
 #include "d3d12_cmd_dispatch.h"
 #include "d3d12_cmd_draw.h"
 #include "d3d12_cmd_list.h"
+#include "d3d12_cmd_pass.h"
 #include "d3d12_cmd_pool.h"
 #include "d3d12_cmd_predicate.h"
 #include "d3d12_cmd_root.h"
+#include "d3d12_cmd_rpass.h"
 #include "d3d12_caps.h"
 #include "d3d12_ddi_areas.h"
 #include "d3d12_descriptor_heap.h"
@@ -1586,6 +1592,79 @@ case_pool_destroyed_first(void)
    CHECK(!sink_contains("d3d12_cmd_pool_release_recording"));
    destroy_recorder(recorder_mem);
    destroy_pool(pool2_mem);
+}
+
+/* 状态层经钩子表调到录制模块（d3d12_cmd_list_state.h 的 struct
+ * d3d12_cmd_list_hooks，建列表时由 d3d12_cmd_list.c 装上）：
+ *   1. Bundle 列表录制中的后端失败经 d3d12_cmd_list_backend_failed 进入出错态，
+ *      命令包经 bundle_fail 一项跟着进入出错态；
+ *   2. 直接列表录制中池先销毁（d3d12_cmd_list_pool_destroyed）：开着的渲染通道
+ *      与显式通道经 pass_reset、rpass_reset 两项回到关，列表进入出错态。 */
+static void
+case_state_hooks(void)
+{
+   struct d3d12_cmd_list *list = (struct d3d12_cmd_list *)list_mem;
+   D3D12DDI_HCOMMANDLIST hList;
+   struct d3d12_cmd_pass *pass;
+   struct d3d12_cmd_rpass_state *rpass;
+
+   d3d12_fake_backend_reset();
+   sink_reset();
+   memset(pool_mem, 0, sizeof(pool_mem));
+   memset(recorder_mem, 0, sizeof(recorder_mem));
+   memset(list_mem, 0, sizeof(list_mem));
+   memset(&hList, 0, sizeof(hList));
+   hList.pDrvPrivate = list_mem;
+
+   /* 1. Bundle（case_create_types 的次序：建列表，建分配器与录制器、设为目标池、
+    * 复位进入录制）。 */
+   CHECK(create_list_at(list_mem, D3D12DDI_COMMAND_LIST_TYPE_BUNDLE,
+                        D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE, 0, 0, 1, &rt) == S_OK);
+   CHECK(create_pool_at(pool_mem) == S_OK);
+   CHECK(create_recorder_at(recorder_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   set_recorder_target(recorder_mem, pool_mem);
+   reset_list(list_mem, recorder_mem);
+   CHECK(d3d12_cmd_list_is_bundle(list));
+   CHECK(d3d12_cmd_list_state(list) == D3D12_CMD_LIST_STATE_RECORDING);
+   CHECK(d3d12_cmd_bundle_state(d3d12_cmd_list_bundle_rw(list)) ==
+         D3D12_CMD_BUNDLE_STATE_RECORDING);
+   d3d12_cmd_list_backend_failed(hList, E_FAIL);
+   CHECK(d3d12_cmd_list_state(list) == D3D12_CMD_LIST_STATE_ERROR);
+   CHECK(d3d12_cmd_bundle_state(d3d12_cmd_list_bundle_rw(list)) ==
+         D3D12_CMD_BUNDLE_STATE_ERROR);
+   close_list(list_mem);
+   destroy_list(list_mem);
+   destroy_recorder(recorder_mem);
+   destroy_pool(pool_mem);
+
+   /* 2. 直接列表：复位进入录制后把通道与显式通道置为开着，再销毁它所在的池。 */
+   memset(pool_mem, 0, sizeof(pool_mem));
+   memset(recorder_mem, 0, sizeof(recorder_mem));
+   memset(list_mem, 0, sizeof(list_mem));
+   CHECK(create_pool_at(pool_mem) == S_OK);
+   CHECK(create_recorder_at(recorder_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   set_recorder_target(recorder_mem, pool_mem);
+   CHECK(create_list(list_mem, D3D12DDI_COMMAND_QUEUE_FLAG_3D) == S_OK);
+   reset_list(list_mem, recorder_mem);
+   CHECK(d3d12_cmd_list_state(list) == D3D12_CMD_LIST_STATE_RECORDING);
+   pass = d3d12_cmd_list_pass_rw(list);
+   rpass = d3d12_cmd_list_rpass_rw(list);
+   CHECK(pass != NULL);
+   CHECK(rpass != NULL);
+   if (pass != NULL && rpass != NULL) {
+      pass->open = true;
+      rpass->active = true;
+      destroy_pool(pool_mem);
+      memset(pool_mem, 0xCD, sizeof(pool_mem));
+      CHECK(!pass->open);
+      CHECK(!rpass->active);
+      CHECK(d3d12_cmd_list_state(list) == D3D12_CMD_LIST_STATE_ERROR);
+   } else {
+      destroy_pool(pool_mem);
+   }
+   close_list(list_mem);
+   destroy_list(list_mem);
+   destroy_recorder(recorder_mem);
 }
 
 /* 录制入口的状态解析只有一份，拒绝行按入口名各写第一次：已关闭的列表上，
@@ -3092,6 +3171,7 @@ main(void)
    case_reset_failures();
    case_acquire_fail();
    case_pool_destroyed_first();
+   case_state_hooks();
    case_reject_lines_per_entry();
    case_error_reported_once();
    case_set_predication();

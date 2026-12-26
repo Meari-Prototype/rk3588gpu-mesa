@@ -67,15 +67,11 @@ typedef LONG NTSTATUS;
 #include "d3d12_log.h"
 #include "d3d12_policy.h"
 #include "d3d12_queue.h"
+#include "d3d12_queue_internal.h"
 #include "d3d12_video_cmd.h"
 #include "d3d12_video_exec.h"
 #include "d3d12_video_facts.h"
 #include "d3d12_video_list.h"
-
-/* 队列对象的视频段号取用入口（d3d12_queue.c 实现；声明不进队列头，由使用方给出）。
- * 每调一次取下一个段号，从 1 起。 */
-uint32_t
-d3d12_queue_next_video_segment(struct d3d12_queue *queue);
 
 /* 放行门固定放行、能力回答的两个实验开关取缺省（d3d12_video_list_test.c 同一
  * 写法）。 */

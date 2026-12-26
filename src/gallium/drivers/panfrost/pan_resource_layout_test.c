@@ -8,8 +8,8 @@
  * 单测（meson test，仅 x64 host）。
  *
  * 判定与驱动共用一份：pan_resource.c 的 panfrost_resource_get_param 与
- * panfrost_resource_create_gpu_va 调用它们。主机上建不了 panfrost 屏幕，这里的布局
- * 量按 panfrost 的 16x16 交错布局规则逐级算出（pan_mod.c 的
+ * pan_resource_wddm.c 的 panfrost_resource_create_gpu_va 调用它们。主机上建不了 panfrost
+ * 屏幕，这里的布局量按 panfrost 的 16x16 交错布局规则逐级算出（pan_mod.c 的
  * pan_mod_u_tiled_init_slice_layout：行距 = 微块字节数 × 一行微块数，向上取整到
  * row_align_B；切片 = 行距 × 微块行数，向上取整到 64；各级逐级相接；层距按
  * array_align_B 取整）：
@@ -366,7 +366,7 @@ test_block_offsets(void)
 }
 
 /* WDDM 共享的单级线性表面：行距 = 一行块的字节数按对齐值向上取整，行数是块行数
- * （pan_wddm_shared_linear_pitch，pan_resource.c 的 panfrost_wddm_shared_linear_layout
+ * （pan_wddm_shared_linear_pitch，pan_resource_wddm.c 的 panfrost_wddm_shared_linear_layout
  * 用它）。输入：开发板实测的可显示缓冲 1920×1080 与 1366×768 B8G8R8A8_UNORM（线性
  * 行距 7680 与 5632，内核的主表面行距同值）、R16G16B16A16_FLOAT 1920×1080（行距
  * 15360）、块压缩 BC1 与 BC3 的 256×256（改前按像素宽乘块字节、乘像素高，行距与行数

@@ -50,8 +50,10 @@ rkvenc_sources = files(
   'venc_jpeg.c',
   # H.264 的片头改写：把硬件按 POC 类型 0 写出的片 NAL 改成 POC 类型 2 的片 NAL。
   'venc_h264_poc2.c',
-  # D3D12 编码枚举到三个入口入参的换算与支持与否的判定。
-  'venc_d3d12.c',
+  # H.264 参考帧管理（中立入参）：参考标记与 L0 修改的规范化、L0 参考与描述符表的一致核对、一次编码器会话里长期参考的状态（模块文档 rk3588gpu-win/docs/video/encode/h264-regs/）。
+  'venc_h264_refs.c',
+  # HEVC 解码图像缓冲里可被参考的图：每帧参考的核对与推进（模块文档 rk3588gpu-win/docs/video/encode/hevc-regs/）。
+  'venc_h265_dpb.c',
   # ROI 配置块：按每 16×16 一个值生成编码核读的两块缓冲（H.264 按宏块、HEVC
   # 按 CTU 的 z 序）并给出大小（模块文档 rk3588gpu-win/docs/video/encode/h264-regs/ 与
   # hevc-regs/）。
@@ -204,8 +206,8 @@ if with_tests and host_machine.cpu_family() == 'x86_64'
   )
 
   # H.264 的外部参数集入口：参数集字段的核对与原因码、三组字段的两个寄存器、五个
-  # 帧的片头字段、两条路径的写表相同、不推进序列状态的结果判定（模块文档
-  # rk3588gpu-win/docs/video/encode/h264-regs/）。
+  # 帧的片头字段、两条路径的写表相同、不推进序列状态的结果判定、参考帧管理的中立
+  # 用例（模块文档 rk3588gpu-win/docs/video/encode/h264-regs/）。
   test('rkvenc_ext',
     executable(
       'venc_ext_test',

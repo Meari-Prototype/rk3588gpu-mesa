@@ -63,12 +63,6 @@
 
 #include "rk3588gpu_wddm.h"
 
-/* d3d12_device_panvk.c 的预设 kmod 设备入口（定义在那里，原型与定义由编译期
- * 核对：两处的签名不一致时本文件编译失败）。 */
-HRESULT
-d3d12_panvk_device_create_with_preset(struct d3d12_device *dev,
-                                      struct pan_kmod_dev *preset_kmod_device);
-
 /* ---- 前端内嵌堆的主机分配器 ------------------------------------------------
  *
  * 前端建根签名时，静态采样器集合要一块"GPU 内存"：d3d12_root_signature.c 经
@@ -444,12 +438,22 @@ d3d12_compile_device_create(const struct pan_wddm_offline_props *props,
    }
 
    /* 前端建内嵌堆（根签名静态采样器集合）用的分配器与后端表副本：分配在内嵌堆
-    * 自己的主机内存里，不碰 VidMm。其余项与用户态驱动相同。 */
+    * 自己的主机内存里，不碰 VidMm。其余项与用户态驱动相同。
+    *
+    * 整表复制会把主表后加的项一起带过来，所以 memory_import_ex 与 address_stats
+    * 要清空：编译设备的内嵌堆只在主机内存里，不经 PanVK 取址，也没有地址堆水位
+    * 可报。memory_import_ex 非空时 d3d12_heap_allocate 会绕过上面的
+    * compile_memory_import，把内嵌堆交给真的 PanVK 导入，compile_memory_map 随后
+    * 认不出这块内存，带静态采样器的根签名就建不出来。清空之后回到旧的两项导入
+    * （memory_import / memory_import_at）与首窗口径。主表再加项时，先想清楚编译
+    * 设备要不要继承它（d3d12_compile_device_test 核这两项为空）。 */
    cd->backend = d3d12_device_backend_panvk;
    cd->backend.memory_import = compile_memory_import;
    cd->backend.memory_map = compile_memory_map;
    cd->backend.memory_unmap = compile_memory_unmap;
    cd->backend.memory_free = compile_memory_free;
+   cd->backend.memory_import_ex = NULL;
+   cd->backend.address_stats = NULL;
    cd->dev.backend = &cd->backend;
    cd->dev.um_callbacks.pfnAllocateCb = compile_allocate_cb;
    cd->dev.um_callbacks.pfnDeallocateCb = compile_deallocate_cb;

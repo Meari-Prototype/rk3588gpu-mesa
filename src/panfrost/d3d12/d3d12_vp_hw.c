@@ -318,6 +318,19 @@ d3d12_vp_hw_note_iep2_reuse(struct d3d12_video_exec *ex)
       t->iep2_reuse++;
 }
 
+uint64_t
+d3d12_vp_hw_next_iep2_user_seq(struct d3d12_video_exec *ex)
+{
+   struct d3d12_vp_hw_totals *t;
+
+   if (ex == NULL || ex->queue == NULL)
+      return 0u;
+   t = d3d12_queue_vp_hw_totals_rw(ex->queue);
+   if (t == NULL)
+      return 0u;
+   return ++t->iep2_user_seq;
+}
+
 bool
 d3d12_vp_hw_queue_gone_register(d3d12_vp_hw_queue_gone_fn fn, void *user)
 {

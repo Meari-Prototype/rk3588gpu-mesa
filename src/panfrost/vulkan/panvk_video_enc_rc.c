@@ -12,10 +12,15 @@
  *
  *     会话的码率状态是 panvk_video_enc.h 的 struct panvk_video_enc_rc_state：前半是
  *     应用给的值，由录制一段复制进记录、由 CONTROL 记录的执行一段记进会话；后半是
- *     编码库的模型状态与执行一帧的进度，只有本文件读写。模型的存储按字节容量内嵌在
- *     那个结构里（PANVK_VIDEO_ENC_RC_MODEL_BYTES），因为本头不能带编码库的头，而会话
+ *     vcore 编码公共层的 struct vcore_enc_rc（模型状态）与 struct vcore_enc_rc_frame
+ *     （执行一帧的进度），只有本文件读写。两份结构按字节容量内嵌在那个结构里
+ *     （PANVK_VIDEO_ENC_RC_MODEL_BYTES），因为本头不能带编码库与 vcore 的头，而会话
  *     对象由 panvk_video_enc_session.c 一次分配、拆会话只 memset 那块状态（不释放
- *     额外分配）。本文件的编译期核对保证两个库结构装得下。
+ *     额外分配）。本文件的编译期核对保证两份结构装得下。
+ *
+ *     模型与本帧进度的推进（init / reinit、帧开始、重编最多一次、帧结束、丢帧）在
+ *     vcore 的 vcore_encode（rockchip/vcore/vcore_encode.h，与 D3D12 共用）；本文件
+ *     负责换算、线程判定、日志与整份回退。
  *
  *     换算的取值与拒绝次序与 D3D12 一侧的换算表（rk3588gpu-win/docs/video/d3d12-video/encoder/reference.md 的
  *     "码率参数的换算"）一致：QpDeltaIp 取 MPP 编码工具的缺省 2，QpInit 取自动。
@@ -57,6 +62,7 @@
 #include "util/u_atomic.h"
 
 #include "venc_rc.h"
+#include "rockchip/vcore/vcore_encode.h"
 
 #include "panvk_device.h"
 #include "panvk_video.h"
@@ -69,13 +75,21 @@
 /* I 帧比 P 帧低的 QP：MPP 编码工具的缺省值 2，与 D3D12 一侧相同。 */
 #define RC_QP_DELTA_IP 2u
 
-/* 模型状态在会话里的位置：开头是 VENC_RC_STATE，其后按 8 字节对齐放本帧的决定
- * VENC_RC_FRAME。容量对不上时在下面报错，那时先改 PANVK_VIDEO_ENC_RC_MODEL_BYTES。 */
-#define RC_FRAME_OFFSET ((sizeof(VENC_RC_STATE) + 7u) & ~(size_t)7u)
+/* 模型状态在会话里的位置：开头是 struct vcore_enc_rc，其后按 8 字节对齐放本帧的进度
+ * struct vcore_enc_rc_frame。容量对不上时在下面报错，那时先改
+ * PANVK_VIDEO_ENC_RC_MODEL_BYTES。 */
+#define RC_FRAME_OFFSET ((sizeof(struct vcore_enc_rc) + 7u) & ~(size_t)7u)
 
-static_assert(RC_FRAME_OFFSET + sizeof(VENC_RC_FRAME) <=
+static_assert(RC_FRAME_OFFSET + sizeof(struct vcore_enc_rc_frame) <=
                  PANVK_VIDEO_ENC_RC_MODEL_BYTES,
-              "PANVK_VIDEO_ENC_RC_MODEL_BYTES 装不下编码库的码率状态与本帧的决定");
+              "PANVK_VIDEO_ENC_RC_MODEL_BYTES 装不下 vcore 的码率模型与本帧的进度");
+/* 会话里的字节区按 uint64_t 对齐（8 字节）：两份结构的对齐都不能超过它。 */
+static_assert(_Alignof(struct vcore_enc_rc) <= 8u &&
+                 _Alignof(struct vcore_enc_rc_frame) <= 8u,
+              "vcore 的码率模型与本帧的进度要求超过 8 字节的对齐");
+/* 单测把会话里的字节区直接当 VENC_RC_STATE 读：模型状态必须在偏移 0。 */
+static_assert(offsetof(struct vcore_enc_rc, model) == 0,
+              "struct vcore_enc_rc 的模型状态不在偏移 0");
 
 /* 拒绝、忽略与失败的原因。同一原因只在进程里写第一次全文，此后只计数；不同的原因
  * 各占一项，避免一种原因的日志把另一种盖掉（与 panvk_video_enc_session.c 同一做法）。
@@ -195,16 +209,30 @@ rc_of(struct panvk_video_session *session)
    return panvk_video_enc_session_rc(session);
 }
 
-static VENC_RC_STATE *
+static struct vcore_enc_rc *
 rc_model(struct panvk_video_enc_rc_state *rc)
 {
-   return (VENC_RC_STATE *)(void *)rc->model;
+   return (struct vcore_enc_rc *)(void *)rc->model;
 }
 
-static VENC_RC_FRAME *
+static const struct vcore_enc_rc *
+rc_model_const(const struct panvk_video_enc_rc_state *rc)
+{
+   return (const struct vcore_enc_rc *)(const void *)rc->model;
+}
+
+static struct vcore_enc_rc_frame *
 rc_frame(struct panvk_video_enc_rc_state *rc)
 {
-   return (VENC_RC_FRAME *)(void *)((uint8_t *)rc->model + RC_FRAME_OFFSET);
+   return (struct vcore_enc_rc_frame *)(void *)((uint8_t *)rc->model +
+                                                RC_FRAME_OFFSET);
+}
+
+static const struct vcore_enc_rc_frame *
+rc_frame_const(const struct panvk_video_enc_rc_state *rc)
+{
+   return (const struct vcore_enc_rc_frame *)(const void *)(
+      (const uint8_t *)rc->model + RC_FRAME_OFFSET);
 }
 
 /* 会话的码率状态是否走库的模型：CBR、VBR 且模型写过初值。DEFAULT 与 DISABLED 不进
@@ -212,9 +240,21 @@ rc_frame(struct panvk_video_enc_rc_state *rc)
 static bool
 rc_has_model(const struct panvk_video_enc_rc_state *rc)
 {
-   return rc != NULL && rc->model_ready &&
+   return rc != NULL && vcore_enc_rc_configured(rc_model_const(rc)) &&
           (rc->mode == PANVK_VIDEO_ENC_RC_CBR ||
            rc->mode == PANVK_VIDEO_ENC_RC_VBR);
+}
+
+bool
+panvk_video_enc_rc_model_ready(const struct panvk_video_enc_rc_state *rc)
+{
+   return rc != NULL && vcore_enc_rc_configured(rc_model_const(rc));
+}
+
+bool
+panvk_video_enc_rc_frame_started(const struct panvk_video_enc_rc_state *rc)
+{
+   return rc != NULL && rc_frame_const(rc)->started;
 }
 
 /* 接点是否在工作线程上：队列绑定了工作线程之后判定，未绑定时不判定（见文件开头的
@@ -431,7 +471,6 @@ panvk_video_enc_rc_control(struct panvk_video_session *session,
    struct panvk_video_enc_rc_state *rc;
    struct panvk_video_enc_rc_state before;
    VENC_RC_ERROR err;
-   uint32_t code;
    bool want_model;
 
    if (session == NULL) {
@@ -475,31 +514,25 @@ panvk_video_enc_rc_control(struct panvk_video_session *session,
     * 不动状态，模型之外的清理是本函数的）。 */
    before = *rc;
    memcpy(rc, recorded, PANVK_VIDEO_ENC_RC_PARAMS_BYTES);
-   rc->model_ready = false;
-   rc->frame_valid = false;
-   rc->frame_reencoded = false;
+   vcore_enc_rc_frame_reset(rc_frame(rc));
 
    if (!want_model) {
+      /* 模型与本帧进度一起清零：configured、started 随之为假，本帧决定也清零。 */
       memset(rc->model, 0, sizeof(rc->model));
       return 0;
    }
 
    /* 此前有模型时是改码率：照 MPP 在旧模型上重建，保留 I 帧附加修正（见
-    * venc_rc_reinit）；此前没有模型时按新序列写初值。 */
-   err.Code = VENC_RC_OK;
-   err.Field = NULL;
-   err.Value = 0;
-   code = before.model_ready ? venc_rc_reinit(cfg, rc_model(rc), &err) :
-                               venc_rc_init(cfg, rc_model(rc), &err);
-   if (code != VENC_RC_OK) {
+    * venc_rc_reinit）；此前没有模型时按新序列写初值。vcore_enc_rc_configure 按模型的
+    * configured 选两者，被拒时模型不动。 */
+   if (vcore_enc_rc_configure(rc_model(rc), cfg, &err) != VCORE_ENC_RC_OK) {
       *rc = before;
       rc_refuse_lib(RC_REASON_CONTROL_INIT, "vkCmdControlVideoCodingKHR",
-                    session, &err, code,
+                    session, &err, err.Code,
                     "the rate control model and the frame the session was "
                     "encoding keep the state from the previous CONTROL record");
       return -EINVAL;
    }
-   rc->model_ready = true;
    return 0;
 }
 
@@ -512,7 +545,6 @@ panvk_video_enc_rc_frame_start(struct panvk_video_session *session,
 {
    struct panvk_video_enc_rc_state *rc;
    VENC_RC_ERROR err;
-   uint32_t code;
 
    if (qp == NULL) {
       rc_refuse(RC_REASON_NO_QP, "vkCmdEncodeVideoKHR", session, "qp", 0,
@@ -546,8 +578,7 @@ panvk_video_enc_rc_frame_start(struct panvk_video_session *session,
    }
 
    /* 上一帧的进度作废：本帧还没有结束，也没有重编过。 */
-   rc->frame_valid = false;
-   rc->frame_reencoded = false;
+   vcore_enc_rc_frame_reset(rc_frame(rc));
 
    if (rc->mode == PANVK_VIDEO_ENC_RC_DEFAULT) {
       if (rc->qp < 0 || rc->qp > (int32_t)VENC_RC_QP_MAX) {
@@ -580,19 +611,15 @@ panvk_video_enc_rc_frame_start(struct panvk_video_session *session,
       return -EINVAL;
    }
 
-   err.Code = VENC_RC_OK;
-   err.Field = NULL;
-   err.Value = 0;
-   code = venc_rc_frame_start(rc_model(rc), venc_frame_rc_type(frame_type),
-                              rc_frame(rc), &err);
-   if (code != VENC_RC_OK) {
+   if (vcore_enc_rc_frame_start(rc_model(rc), rc_frame(rc),
+                                venc_frame_rc_type(frame_type), &err) !=
+       VCORE_ENC_RC_OK) {
       rc_refuse_lib(RC_REASON_FRAME_START, "vkCmdEncodeVideoKHR", session, &err,
-                    code, "the rate control model rejects this frame");
+                    err.Code, "the rate control model rejects this frame");
       return -EINVAL;
    }
-   rc->frame_valid = true;
-   *qp = rc_frame(rc)->Qp;
-   *frame = rc_frame(rc);
+   *qp = rc_frame(rc)->decision.Qp;
+   *frame = &rc_frame(rc)->decision;
    return 0;
 }
 
@@ -604,9 +631,8 @@ panvk_video_enc_rc_frame_end(struct panvk_video_session *session,
                              uint32_t preceding_bytes)
 {
    struct panvk_video_enc_rc_state *rc;
-   VENC_RC_RESULT copy;
+   enum vcore_enc_rc_status status;
    VENC_RC_ERROR err;
-   uint32_t code;
 
    if (result == NULL) {
       rc_refuse(RC_REASON_NO_RESULT, "vkCmdEncodeVideoKHR", session, "result",
@@ -632,27 +658,20 @@ panvk_video_enc_rc_frame_end(struct panvk_video_session *session,
    if (!rc_has_model(rc))
       return 0;
 
-   if (!rc->frame_valid) {
+   /* 应用写在本帧之前的外部编码字节数按 8 位计入位数（一帧一位组的结果只算本帧写出
+    * 的部分，库的窗口要的是本帧带的全部位数）。无论通过与否本帧都结束。 */
+   status = vcore_enc_rc_frame_end(rc_model(rc), rc_frame(rc), result,
+                                   (uint64_t)preceding_bytes * 8u, &err);
+   if (status == VCORE_ENC_RC_NOT_STARTED) {
       rc_refuse(RC_REASON_FRAME_ORDER, "vkCmdEncodeVideoKHR", session, "frame",
-                rc_frame(rc)->FrameIndex,
+                rc_frame(rc)->decision.FrameIndex,
                 "the frame was not started, or it was already ended or skipped");
       return -EINVAL;
    }
-
-   /* 应用写在本帧之前的外部编码字节数按 8 位计入位数（一帧一位组的结果只算本帧写出
-    * 的部分，库的窗口要的是本帧带的全部位数）。 */
-   copy = *result;
-   copy.FrameBits += (uint64_t)preceding_bytes * 8u;
-
-   err.Code = VENC_RC_OK;
-   err.Field = NULL;
-   err.Value = 0;
-   code = venc_rc_frame_end(rc_model(rc), rc_frame(rc), &copy, &err);
-   rc->frame_valid = false;
-   if (code != VENC_RC_OK) {
+   if (status != VCORE_ENC_RC_OK) {
       rc_refuse_lib(RC_REASON_FRAME_END, "vkCmdEncodeVideoKHR", session, &err,
-                    code, "the rate control model keeps the state from before "
-                          "this frame");
+                    err.Code, "the rate control model keeps the state from before "
+                              "this frame");
       return -EINVAL;
    }
    return 0;
@@ -666,9 +685,8 @@ panvk_video_enc_rc_reencode(struct panvk_video_session *session,
                             uint32_t *qp)
 {
    struct panvk_video_enc_rc_state *rc;
+   enum vcore_enc_rc_status status;
    VENC_RC_ERROR err;
-   uint32_t need = 0u;
-   uint32_t code;
 
    if (result == NULL) {
       rc_refuse(RC_REASON_NO_REENCODE_RESULT, "vkCmdEncodeVideoKHR", session,
@@ -699,38 +717,33 @@ panvk_video_enc_rc_reencode(struct panvk_video_session *session,
    if (!rc_has_model(rc))
       return 0;
 
-   if (!rc->frame_valid) {
+   /* 判定次序在 vcore_enc_rc_reencode：本帧没开始、已重编过一次（重编最多两遍：第一遍
+    * 加一次重编，再判一次会让 QP 在同一个结果上叠加）、库拒绝、不需要重编、要重编。 */
+   status = vcore_enc_rc_reencode(rc_model(rc), rc_frame(rc), result, &err);
+   switch (status) {
+   case VCORE_ENC_RC_REENCODE:
+      /* 库已就地更新本帧的决定（Qp、Ratio、CurScaleQp），第二遍用新的帧 QP。 */
+      *qp = rc_frame(rc)->decision.Qp;
+      return 1;
+   case VCORE_ENC_RC_OK:
+      return 0;
+   case VCORE_ENC_RC_LIMIT:
+      rc_refuse(RC_REASON_REENCODE_LIMIT, "vkCmdEncodeVideoKHR", session,
+                "frame", rc_frame(rc)->decision.FrameIndex,
+                "the frame was already re-encoded once, the second pass stands");
+      return 0;
+   case VCORE_ENC_RC_REJECTED:
+      /* 判定被拒时保留第一遍：QP 不动，也不重编（与 D3D12 一侧相同）。 */
+      rc_refuse_lib(RC_REASON_REENCODE, "vkCmdEncodeVideoKHR", session, &err,
+                    err.Code, "the first pass stands");
+      return 0;
+   default:
+      /* NOT_STARTED（入参已核过，INPUT 走不到）。 */
       rc_refuse(RC_REASON_FRAME_ORDER, "vkCmdEncodeVideoKHR", session, "frame",
-                rc_frame(rc)->FrameIndex,
+                rc_frame(rc)->decision.FrameIndex,
                 "the frame was not started, or it was already ended or skipped");
       return -EINVAL;
    }
-
-   /* 重编最多两遍：第一遍加一次重编。再判一次会让 QP 在同一个结果上叠加。 */
-   if (rc->frame_reencoded) {
-      rc_refuse(RC_REASON_REENCODE_LIMIT, "vkCmdEncodeVideoKHR", session,
-                "frame", rc_frame(rc)->FrameIndex,
-                "the frame was already re-encoded once, the second pass stands");
-      return 0;
-   }
-
-   err.Code = VENC_RC_OK;
-   err.Field = NULL;
-   err.Value = 0;
-   code = venc_rc_reencode(rc_model(rc), rc_frame(rc), result, &need, &err);
-   if (code != VENC_RC_OK) {
-      /* 判定被拒时保留第一遍：QP 不动，也不重编（与 D3D12 一侧相同）。 */
-      rc_refuse_lib(RC_REASON_REENCODE, "vkCmdEncodeVideoKHR", session, &err,
-                    code, "the first pass stands");
-      return 0;
-   }
-   if (need == 0u)
-      return 0;
-
-   /* 库已就地更新本帧的决定（Qp、Ratio、CurScaleQp），第二遍用新的帧 QP。 */
-   rc->frame_reencoded = true;
-   *qp = rc_frame(rc)->Qp;
-   return 1;
 }
 
 /* ---- 失败的帧 ------------------------------------------------------ */
@@ -755,15 +768,14 @@ panvk_video_enc_rc_skip(struct panvk_video_session *session, const char *step)
       return -EINVAL;
    }
 
-   if (!rc_has_model(rc) || !rc->frame_valid)
+   if (!rc_has_model(rc) || !vcore_enc_rc_skip(rc_frame(rc)))
       return 0;
 
-   rc->frame_valid = false;
    if (rc_reason_first(RC_REASON_SKIP)) {
       mesa_logw("panvk: vkCmdEncodeVideoKHR: rate control skip (object=rate "
                 "control session %p frame %u; %s failed, the frame is not fed "
                 "into the rate control model)",
-                (void *)session, (unsigned)rc_frame(rc)->FrameIndex,
+                (void *)session, (unsigned)rc_frame(rc)->decision.FrameIndex,
                 step != NULL ? step : "the encode");
    }
    return 0;

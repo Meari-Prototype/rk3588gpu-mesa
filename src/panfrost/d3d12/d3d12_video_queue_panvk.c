@@ -71,27 +71,12 @@
 
 #include "d3d12_video_backend.h"
 
-/* 读物理设备的 kmod 一项（struct panvk_physical_device 的 kmod.dev）：
- * panvk_physical_device.h 不定义 PAN_ARCH 就报错。这里取 10，理由与
- * d3d12_video_res_panvk.c 相同：本文件编在未定义 PAN_ARCH 的那份库里，要读的字段
- * 在 v10、v12、v13 上相同。 */
-#ifndef PAN_ARCH
-#define PAN_ARCH 10
-#endif
-
-#include "panvk_physical_device.h"
-
 /* kmod 的视频一层（上下文与栅栏）、进程 VM 的分页点与区段。 */
 #include "lib/kmod/pan_wddm_fence.h"
 #include "lib/kmod/pan_wddm_kmod.h"
 #include "lib/kmod/pan_wddm_kmod_video_core.h"
 #include "lib/kmod/pan_wddm_kmod_video_paging.h"
 #include "lib/kmod/pan_wddm_xport.h"
-
-/* 暂存块的分配：PanVK 的内部主机可见缓冲（与内部着色器、查询池的内部分配同一
- * 做法）。panvk_priv_bo 的分配同时交出 CPU 映射与 GPU 地址。 */
-#include "panvk_device.h"
-#include "panvk_priv_bo.h"
 
 #include "util/os_time.h"
 #include "util/u_atomic.h"
@@ -130,7 +115,7 @@ struct d3d12_video_group {
    uint32_t fence_count;
    /* 建组时取到的 kmod 设备：执行器的五项用它发提交、等与信号，拆组之后不再
     * 使用。写表提交一行的限频位（第 1 位是提交失败）。暂存块经内部逻辑设备分配，
-    * 也在建组时记下。 */
+    * 也在建组时记下；逻辑设备只按指针保存，字段经 panvk_d3d12.h 的入口读。 */
    struct pan_kmod_dev *kmod;
    struct panvk_device *vk_dev;
    uint32_t submit_log_mask;
@@ -197,15 +182,6 @@ static const struct pan_wddm_kmod_video_core_log video_core_log = {
    .ctx = NULL,
    .lost_ctx = NULL,
 };
-
-/* 取物理设备持有的 kmod 设备。dev 为空或物理设备不在时返回 NULL。 */
-static struct pan_kmod_dev *
-video_group_kmod_dev(const struct d3d12_device *dev)
-{
-   if (dev == NULL || dev->physical_device == NULL)
-      return NULL;
-   return dev->physical_device->kmod.dev;
-}
 
 /* 拆掉已经建好的部分，次序与建立相反：W 专用队列 → 伴随队列 → 三条栅栏 →
  * 上下文逆序。skip_wait 为真时两处 CPU 等待都跳过（设备已移除或失败回退时不等到
@@ -460,7 +436,7 @@ d3d12_panvk_video_group_create(struct d3d12_device *dev,
       return E_INVALIDARG;
    }
 
-   kmod = video_group_kmod_dev(dev);
+   kmod = d3d12_panvk_kmod_device(dev);
    if (kmod == NULL) {
       d3d12_log_error("pfnCreateCommandQueue: cannot create the video context "
                       "group: hRTCommandQueue=%p, dev=%p has no kmod device "
@@ -564,7 +540,7 @@ d3d12_panvk_video_group_destroy(struct d3d12_device *dev, void *group_ptr,
    if (group == NULL)
       return;
 
-   kmod = video_group_kmod_dev(dev);
+   kmod = d3d12_panvk_kmod_device(dev);
    if (kmod == NULL) {
       /* 物理设备已经拆掉时 kmod 设备随之删除，栅栏与上下文无法再经它拆；
        * 写出原因后只释放本结构，不再调内核。 */
@@ -859,28 +835,31 @@ video_group_note_vm_paging(struct d3d12_video_group *group)
 {
    struct pan_wddm_fence fence = { 0 };
    uint64_t point = 0;
+   struct pan_kmod_dev *vk_kmod = NULL;
+   struct pan_kmod_vm *vm = NULL;
 
-   if (group->vk_dev == NULL || group->vk_dev->kmod.vm == NULL) {
+   /* 逻辑设备的 kmod 设备与进程 VM 经 panvk_d3d12.h 的入口读；vk_dev 为空时两项
+    * 都是 NULL。 */
+   panvk_d3d12_internal_device_kmod(group->vk_dev, &vk_kmod, &vm);
+   if (vm == NULL) {
       d3d12_log_once("d3d12_panvk_video_group_submit", "no vm",
                      "video group %p: the process VM is not available (vk "
                      "device %p, VM %p), the paging point is not noted and the "
                      "submit continues", (void *)group, (void *)group->vk_dev,
-                     group->vk_dev != NULL
-                        ? (void *)group->vk_dev->kmod.vm
-                        : NULL);
+                     (void *)vm);
       return;
    }
-   if (group->kmod != group->vk_dev->kmod.dev) {
+   if (group->kmod != vk_kmod) {
       d3d12_log_once("d3d12_panvk_video_group_submit", "vm device mismatch",
                      "video group %p: the kmod device %p is not the one of the "
                      "logical device %p (kmod device %p), the paging point is "
                      "not noted and the submit continues", (void *)group,
                      (void *)group->kmod, (void *)group->vk_dev,
-                     (void *)group->vk_dev->kmod.dev);
+                     (void *)vk_kmod);
       return;
    }
 
-   if (pan_wddm_kmod_vm_paging_point(group->vk_dev->kmod.vm, &fence, &point)) {
+   if (pan_wddm_kmod_vm_paging_point(vm, &fence, &point)) {
       pan_wddm_kmod_video_note_paging(group->kmod, &fence, point);
       p_atomic_inc(&group->vm_paging_noted);
    }
@@ -1347,7 +1326,9 @@ d3d12_panvk_video_scratch_create(void *group_ptr, uint64_t bytes,
                                  void **out_handle)
 {
    struct d3d12_video_group *group = group_ptr;
-   struct panvk_priv_bo *priv_bo = NULL;
+   void *bo = NULL;
+   void *host = NULL;
+   uint64_t gpu_va = 0;
    VkResult result;
 
    if (out_cpu != NULL)
@@ -1370,11 +1351,13 @@ d3d12_panvk_video_scratch_create(void *group_ptr, uint64_t bytes,
    }
 
    /* 内部主机可见缓冲：与内部着色器、查询池的内部分配同一做法（PanVK 的私有
-    * BO，同时交出 CPU 映射与 GPU 地址）。写回映射由设备支持时打开。 */
-   result = panvk_priv_bo_create_labeled(
-      group->vk_dev, bytes,
-      panvk_device_adjust_bo_flags(group->vk_dev, PAN_KMOD_BO_FLAG_WB_MMAP),
-      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "video deferred scratch", &priv_bo);
+    * BO，同时交出 CPU 映射与 GPU 地址），经 panvk_d3d12.h 的
+    * panvk_d3d12_internal_priv_bo_create 转给 panvk_priv_bo_create_labeled。写回
+    * 映射由设备支持时打开（标志由那个入口按设备调整）。 */
+   result = panvk_d3d12_internal_priv_bo_create(
+      group->vk_dev, bytes, PAN_KMOD_BO_FLAG_WB_MMAP,
+      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, "video deferred scratch", &bo, &host,
+      &gpu_va);
    if (result != VK_SUCCESS) {
       d3d12_log_error("video scratch create failed: group %p, bytes %llu, "
                       "panvk_priv_bo_create returned VkResult %d (HRESULT "
@@ -1383,21 +1366,21 @@ d3d12_panvk_video_scratch_create(void *group_ptr, uint64_t bytes,
                       (unsigned long)d3d12_panvk_hr(result));
       return d3d12_panvk_hr(result);
    }
-   if (priv_bo->addr.host == NULL) {
+   if (host == NULL) {
       d3d12_log_error("video scratch create failed: group %p, bytes %llu: the "
                       "internal buffer %p has no CPU mapping",
-                      (void *)group, (unsigned long long)bytes, (void *)priv_bo);
-      panvk_priv_bo_unref(priv_bo);
+                      (void *)group, (unsigned long long)bytes, bo);
+      panvk_d3d12_internal_priv_bo_unref(bo);
       return E_FAIL;
    }
 
-   *out_cpu = priv_bo->addr.host;
-   *out_gpu_va = priv_bo->addr.dev;
-   *out_handle = priv_bo;
+   *out_cpu = host;
+   *out_gpu_va = gpu_va;
+   *out_handle = bo;
    d3d12_log_verbose("video scratch created: group %p, handle %p, %llu bytes, "
-                     "CPU %p, GPU 0x%llx", (void *)group, (void *)priv_bo,
-                     (unsigned long long)bytes, priv_bo->addr.host,
-                     (unsigned long long)priv_bo->addr.dev);
+                     "CPU %p, GPU 0x%llx", (void *)group, bo,
+                     (unsigned long long)bytes, host,
+                     (unsigned long long)gpu_va);
    return S_OK;
 }
 
@@ -1405,8 +1388,7 @@ void
 d3d12_panvk_video_scratch_destroy(void *group_ptr, void *handle)
 {
    (void)group_ptr;
-   if (handle != NULL)
-      panvk_priv_bo_unref(handle);
+   panvk_d3d12_internal_priv_bo_unref(handle);
 }
 
 /* ---- W 专用队列的两项 ------------------------------------------------------ */
@@ -1548,7 +1530,7 @@ d3d12_panvk_video_v121_counts(struct d3d12_device *dev,
       return E_INVALIDARG;
    }
    memset(out, 0, sizeof *out);
-   kmod = video_group_kmod_dev(dev);
+   kmod = d3d12_panvk_kmod_device(dev);
    if (kmod == NULL) {
       d3d12_log_once("d3d12_panvk_video_v121_counts", "kmod",
                      "video v121 counts refused: device is %p, its physical "

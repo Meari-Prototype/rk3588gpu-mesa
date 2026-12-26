@@ -91,9 +91,33 @@ panvk_kmod_free(const struct pan_kmod_allocator *allocator, void *data)
    return vk_free(vkalloc, data);
 }
 
+/* rk3588gpu-win：设备级三池的 BO 缓存高水位。每池最多留 16 块 / 64 MiB；
+ * 0x17000 这类大块 16 块约 1.5 MiB，64 MiB 足以留住常见尺寸又不把显存与
+ * 地址空间吃光。 */
+#define PANVK_DEV_MEMPOOL_CACHE_MAX_BOS   16u
+#define PANVK_DEV_MEMPOOL_CACHE_MAX_BYTES (64ull * 1024 * 1024)
+
+/* 设备级无主池的缓存模式只在 PAN_WDDM 打开：无主池自己持引用的收块/借块协议
+ * 需要栅栏快照判定才安全，别的后端保持原来的行为（见 panvk_mempool.h）。 */
+#ifdef PAN_WDDM
+#define PANVK_DEV_MEMPOOL_CACHE_UNOWNED true
+#else
+#define PANVK_DEV_MEMPOOL_CACHE_UNOWNED false
+#endif
+
 static void
 panvk_device_init_mempools(struct panvk_device *dev)
 {
+   panvk_bo_pool_init(&dev->mempools.rw_bo_pool);
+   dev->mempools.rw_bo_pool.max_bos = PANVK_DEV_MEMPOOL_CACHE_MAX_BOS;
+   dev->mempools.rw_bo_pool.max_bytes = PANVK_DEV_MEMPOOL_CACHE_MAX_BYTES;
+   panvk_bo_pool_init(&dev->mempools.rw_nc_bo_pool);
+   dev->mempools.rw_nc_bo_pool.max_bos = PANVK_DEV_MEMPOOL_CACHE_MAX_BOS;
+   dev->mempools.rw_nc_bo_pool.max_bytes = PANVK_DEV_MEMPOOL_CACHE_MAX_BYTES;
+   panvk_bo_pool_init(&dev->mempools.exec_bo_pool);
+   dev->mempools.exec_bo_pool.max_bos = PANVK_DEV_MEMPOOL_CACHE_MAX_BOS;
+   dev->mempools.exec_bo_pool.max_bytes = PANVK_DEV_MEMPOOL_CACHE_MAX_BYTES;
+
    struct panvk_pool_properties rw_pool_props = {
       .create_flags =
          panvk_device_adjust_internal_bo_flags(dev, PAN_KMOD_BO_FLAG_WB_MMAP),
@@ -102,9 +126,11 @@ panvk_device_init_mempools(struct panvk_device *dev)
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
+      .cache_unowned = PANVK_DEV_MEMPOOL_CACHE_UNOWNED,
    };
 
-   panvk_pool_init(&dev->mempools.rw, dev, NULL, NULL, &rw_pool_props);
+   panvk_pool_init(&dev->mempools.rw, dev, &dev->mempools.rw_bo_pool, NULL,
+                   &rw_pool_props);
 
    struct panvk_pool_properties rw_nc_pool_props = {
       .create_flags =
@@ -114,9 +140,11 @@ panvk_device_init_mempools(struct panvk_device *dev)
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
+      .cache_unowned = PANVK_DEV_MEMPOOL_CACHE_UNOWNED,
    };
 
-   panvk_pool_init(&dev->mempools.rw_nc, dev, NULL, NULL, &rw_nc_pool_props);
+   panvk_pool_init(&dev->mempools.rw_nc, dev, &dev->mempools.rw_nc_bo_pool,
+                   NULL, &rw_nc_pool_props);
 
    struct panvk_pool_properties exec_pool_props = {
       .create_flags = panvk_device_adjust_internal_bo_flags(
@@ -126,9 +154,11 @@ panvk_device_init_mempools(struct panvk_device *dev)
       .owns_bos = false,
       .needs_locking = true,
       .prealloc = false,
+      .cache_unowned = PANVK_DEV_MEMPOOL_CACHE_UNOWNED,
    };
 
-   panvk_pool_init(&dev->mempools.exec, dev, NULL, NULL, &exec_pool_props);
+   panvk_pool_init(&dev->mempools.exec, dev, &dev->mempools.exec_bo_pool, NULL,
+                   &exec_pool_props);
 }
 
 static void
@@ -137,408 +167,15 @@ panvk_device_cleanup_mempools(struct panvk_device *dev)
    panvk_pool_cleanup(&dev->mempools.rw);
    panvk_pool_cleanup(&dev->mempools.rw_nc);
    panvk_pool_cleanup(&dev->mempools.exec);
+   panvk_bo_pool_cleanup(&dev->mempools.rw_bo_pool);
+   panvk_bo_pool_cleanup(&dev->mempools.rw_nc_bo_pool);
+   panvk_bo_pool_cleanup(&dev->mempools.exec_bo_pool);
 }
 
 /* rk3588gpu-win：设备级 poly heap 已删。每条 GPU 队列各持一块
  * （csf/panvk_vX_gpu_queue.c 的 init_queue_poly_heap，建队列时分配），多条队列
  * 并发画几何、细分或多边形模式时互不覆盖；原因写进
  * rk3588gpu-win/docs/vulkan/gs-tess-so/geometry/design.md 的"设计选择"。 */
-
-/* rk3588gpu-win：直通几何着色器的设备级缓存。表与锁在建设备时建；销毁顺序与
- * 其它着色器相同（先释放命令缓冲用的显存池再销毁表里的着色器不行，所以调用方
- * 要在 panvk_device_cleanup_mempools 之前调这里）。 */
-static void
-panvk_device_destroy_passthrough_gs(struct panvk_device *dev)
-{
-   if (dev->passthrough_gs.ht != NULL) {
-      hash_table_foreach(dev->passthrough_gs.ht, ent)
-         vk_shader_destroy(&dev->vk, ent->data, &dev->vk.alloc);
-
-      _mesa_hash_table_destroy(dev->passthrough_gs.ht, NULL);
-      dev->passthrough_gs.ht = NULL;
-   }
-
-   simple_mtx_destroy(&dev->passthrough_gs.lock);
-}
-
-static VkResult
-panvk_device_init_passthrough_gs(struct panvk_device *dev)
-{
-   /* 锁先建：表无法创建时错误路径会无条件销毁锁。 */
-   simple_mtx_init(&dev->passthrough_gs.lock, mtx_plain);
-
-   dev->passthrough_gs.ht = _mesa_hash_table_create(
-      NULL, panvk_passthrough_gs_key_hash, panvk_passthrough_gs_key_equal);
-   if (dev->passthrough_gs.ht == NULL)
-      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   return VK_SUCCESS;
-}
-
-/* rk3588gpu-win：多边形模式几何着色器的设备级缓存，用法与直通几何着色器
- * 的同一套（表与锁在建设备时建，销毁顺序同上）。 */
-static void
-panvk_device_destroy_polygon_mode_gs(struct panvk_device *dev)
-{
-   if (dev->polygon_mode_gs.ht != NULL) {
-      hash_table_foreach(dev->polygon_mode_gs.ht, ent)
-         vk_shader_destroy(&dev->vk, ent->data, &dev->vk.alloc);
-
-      _mesa_hash_table_destroy(dev->polygon_mode_gs.ht, NULL);
-      dev->polygon_mode_gs.ht = NULL;
-   }
-
-   simple_mtx_destroy(&dev->polygon_mode_gs.lock);
-}
-
-static VkResult
-panvk_device_init_polygon_mode_gs(struct panvk_device *dev)
-{
-   simple_mtx_init(&dev->polygon_mode_gs.lock, mtx_plain);
-
-   dev->polygon_mode_gs.ht = _mesa_hash_table_create(
-      NULL, panvk_polygon_mode_gs_key_hash, panvk_polygon_mode_gs_key_equal);
-   if (dev->polygon_mode_gs.ht == NULL)
-      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-
-   return VK_SUCCESS;
-}
-
-/* rk3588gpu-win：网格准备内核的缓存（生成见 panvk_nir_mesh_setup.h）。没有要分配的东西，
- * 锁与两个字段在这里初始化，内核第一次用到时才生成并编译。销毁时机与其它内部着色
- * 器的缓存相同：在清显存池之前（二进制在 exec 池里）。 */
-static void
-panvk_device_destroy_mesh_setup(struct panvk_device *dev)
-{
-   if (dev->mesh_setup.setup != NULL) {
-      vk_shader_destroy(&dev->vk, &dev->mesh_setup.setup->vk, &dev->vk.alloc);
-      dev->mesh_setup.setup = NULL;
-   }
-
-   simple_mtx_destroy(&dev->mesh_setup.lock);
-}
-
-static void
-panvk_device_init_mesh_setup(struct panvk_device *dev)
-{
-   simple_mtx_init(&dev->mesh_setup.lock, mtx_plain);
-   dev->mesh_setup.setup = NULL;
-   dev->mesh_setup.result = VK_SUCCESS;
-}
-
-VkResult
-panvk_per_arch(get_passthrough_gs)(
-   struct panvk_device *dev, const struct panvk_passthrough_gs_key *key,
-   struct panvk_shader **shader_out)
-{
-   struct hash_entry *ent;
-   VkResult result;
-
-   simple_mtx_lock(&dev->passthrough_gs.lock);
-
-   ent = _mesa_hash_table_search(dev->passthrough_gs.ht, key);
-   if (ent != NULL) {
-      *shader_out = ent->data;
-      simple_mtx_unlock(&dev->passthrough_gs.lock);
-      return VK_SUCCESS;
-   }
-
-   /* 第一次遇到：生成 NIR，走与应用几何着色器相同的编译路径
-    * （panvk_compile_shader 的 GEOMETRY 分支：描述符降低、poly 拆四段、各段编译）。
-    * 直通几何着色器不碰描述符，所以鲁棒性全关、没有集合布局。 */
-   const struct vk_pipeline_robustness_state rs = {
-      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-   };
-   const struct nir_shader_compiler_options *nir_options =
-      dev->vk.shader_ops->get_nir_options(dev->vk.physical,
-                                         MESA_SHADER_GEOMETRY, &rs);
-
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, nir_options, PANVK_PASSTHROUGH_GS_NAME);
-   panvk_nir_passthrough_gs(&b, key);
-
-   /* vk_shader 的编译入口默认调用方已经预处理过 NIR（管道建立时由
-    * vk_shader_to_nir 做），这里自己补一次。 */
-   dev->vk.shader_ops->preprocess_nir(dev->vk.physical, b.shader, &rs);
-
-   /* 直通几何着色器不读视图号；给一个空的渲染通道状态，避免降视图号的那条
-    * 解引用 state->rp。 */
-   const struct vk_render_pass_state rp = {0};
-   const struct vk_graphics_pipeline_state state = {.rp = &rp};
-   struct vk_shader_compile_info info = {
-      .stage = MESA_SHADER_GEOMETRY,
-      .nir = b.shader,
-      .robustness = &rs,
-   };
-   struct vk_shader *shader = NULL;
-
-   result = panvk_per_arch(compile_internal_gs)(
-      dev, &info, &state, PANVK_INTERNAL_GS_PASSTHROUGH, key, &shader);
-   if (result != VK_SUCCESS) {
-      simple_mtx_unlock(&dev->passthrough_gs.lock);
-      return result;
-   }
-
-   struct panvk_shader *gs = container_of(shader, struct panvk_shader, vk);
-
-   /* 绑的时候按这个标志把内部生成的与应用的几何着色器分开：内部的不算应用
-    * 几何着色器，几何统计不累加（照 hk 的 api_gs）。 */
-   gs->is_passthrough = true;
-
-   /* 键是栈上的，拷一份放进表里；表按自己的 ralloc 上下文释放它。重心坐标两项
-    * 不为缺省时键带尾部，拷的字节数按 total_size 算（见 panvk_passthrough_gs.h）。 */
-   void *key_copy = ralloc_memdup(
-      dev->passthrough_gs.ht, key, panvk_passthrough_gs_key_total_size(key));
-
-   if (key_copy == NULL ||
-       _mesa_hash_table_insert(dev->passthrough_gs.ht, key_copy, gs) == NULL) {
-      vk_shader_destroy(&dev->vk, shader, &dev->vk.alloc);
-      simple_mtx_unlock(&dev->passthrough_gs.lock);
-      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   *shader_out = gs;
-   simple_mtx_unlock(&dev->passthrough_gs.lock);
-   return VK_SUCCESS;
-}
-
-/* 多边形模式的换法读的图形 sysval 偏移，说明见 panvk_device.h。 */
-void
-panvk_per_arch(polygon_mode_gs_layout)(
-   struct panvk_polygon_mode_gs_layout *layout)
-{
-#if PAN_ARCH >= 10
-   /* 生成器读的图形 sysval 偏移：与绘制准备写的是同一处（结构体的 offsetof）。
-    * v6/v7 没有这些字段也没有多边形模式选路（能力不报），layout 给全 0 让代码
-    * 编得过，走不到这里。 */
-   *layout = (struct panvk_polygon_mode_gs_layout){
-      .sysval_base = SYSVALS_PUSH_CONST_BASE,
-      .cull_mode_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                             polygon_mode.cull_mode),
-      .front_ccw_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                             polygon_mode.front_ccw),
-      .viewport_addr_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                                 viewport_array.addr),
-      .viewport_count_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                                  viewport_array.count),
-      .viewport_scale_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                                  viewport.scale.x),
-      .viewport_offset_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                                   viewport.offset.x),
-      .viewport_entry_stride = PANVK_VIEWPORT_ARRAY_ENTRY_SIZE,
-      .depth_bias_offset = (uint32_t)offsetof(struct panvk_graphics_sysvals,
-                                              polygon_mode_depth_bias.constant),
-      .depth_ndc_min_offset = (uint32_t)offsetof(
-         struct panvk_graphics_sysvals, polygon_mode_depth_bias.ndc_min),
-      .swapped_flags_offset = (uint32_t)offsetof(
-         struct panvk_graphics_sysvals, polygon_mode_restart.swapped_flags),
-   };
-
-   /* 生成器按 struct panvk_polygon_mode_depth_bias 的次序、每字 4 字节读这四个
-    * 字，sysval 里的四个字段要排成同一次序。 */
-   static_assert(offsetof(struct panvk_graphics_sysvals,
-                          polygon_mode_depth_bias.slope) ==
-                    offsetof(struct panvk_graphics_sysvals,
-                             polygon_mode_depth_bias.constant) +
-                       offsetof(struct panvk_polygon_mode_depth_bias, slope),
-                 "depth bias sysval: slope");
-   static_assert(offsetof(struct panvk_graphics_sysvals,
-                          polygon_mode_depth_bias.clamp) ==
-                    offsetof(struct panvk_graphics_sysvals,
-                             polygon_mode_depth_bias.constant) +
-                       offsetof(struct panvk_polygon_mode_depth_bias, clamp),
-                 "depth bias sysval: clamp");
-   static_assert(offsetof(struct panvk_graphics_sysvals,
-                          polygon_mode_depth_bias.float_r) ==
-                    offsetof(struct panvk_graphics_sysvals,
-                             polygon_mode_depth_bias.constant) +
-                       offsetof(struct panvk_polygon_mode_depth_bias, float_r),
-                 "depth bias sysval: float_r");
-#else
-   *layout = (struct panvk_polygon_mode_gs_layout){0};
-#endif
-}
-
-/* rk3588gpu-win：按 key 取多边形模式几何着色器，第一次遇到时编译并放进
- * 设备级缓存。流程与 get_passthrough_gs 相同，差别四处：生成函数换成
- * panvk_nir_polygon_mode_gs（它读图形 sysval，偏移由这里的 layout 传入）；
- * 编译入参的种类是 PANVK_INTERNAL_GS_POLYGON_MODE（编译入口按它选拆段选项）；
- * 标志多一个 is_polygon_mode（选路与朝向开关按它认）；键随流输出信息变长，按
- * panvk_polygon_mode_gs_key_alloc_size 拷。 */
-VkResult
-panvk_per_arch(get_polygon_mode_gs)(
-   struct panvk_device *dev, const struct panvk_polygon_mode_gs_key *key,
-   struct panvk_shader **shader_out)
-{
-   struct hash_entry *ent;
-   VkResult result;
-
-   simple_mtx_lock(&dev->polygon_mode_gs.lock);
-
-   ent = _mesa_hash_table_search(dev->polygon_mode_gs.ht, key);
-   if (ent != NULL) {
-      *shader_out = ent->data;
-      simple_mtx_unlock(&dev->polygon_mode_gs.lock);
-      return VK_SUCCESS;
-   }
-
-   const struct vk_pipeline_robustness_state rs = {
-      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-   };
-   const struct nir_shader_compiler_options *nir_options =
-      dev->vk.shader_ops->get_nir_options(dev->vk.physical,
-                                         MESA_SHADER_GEOMETRY, &rs);
-
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, nir_options, PANVK_POLYGON_MODE_GS_NAME);
-
-   struct panvk_polygon_mode_gs_layout layout;
-
-   panvk_per_arch(polygon_mode_gs_layout)(&layout);
-
-   panvk_nir_polygon_mode_gs(&b, key, &layout);
-
-   /* vk_shader 的编译入口默认调用方已经预处理过 NIR（管道建立时由
-    * vk_shader_to_nir 做），这里自己补一次。 */
-   dev->vk.shader_ops->preprocess_nir(dev->vk.physical, b.shader, &rs);
-
-   /* 不读视图号；给一个空的渲染通道状态，避免降视图号的那条解引用 state->rp。 */
-   const struct vk_render_pass_state rp = {0};
-   const struct vk_graphics_pipeline_state state = {.rp = &rp};
-   struct vk_shader_compile_info info = {
-      .stage = MESA_SHADER_GEOMETRY,
-      .nir = b.shader,
-      .robustness = &rs,
-   };
-   struct vk_shader *shader = NULL;
-
-   result = panvk_per_arch(compile_internal_gs)(
-      dev, &info, &state, PANVK_INTERNAL_GS_POLYGON_MODE, NULL, &shader);
-   if (result != VK_SUCCESS) {
-      simple_mtx_unlock(&dev->polygon_mode_gs.lock);
-      return result;
-   }
-
-   struct panvk_shader *gs = container_of(shader, struct panvk_shader, vk);
-
-   /* 内部生成的几何着色器不算应用几何着色器（几何统计不累加，照 hk 的
-    * api_gs）；is_polygon_mode 让选路与朝向开关认出它。 */
-   gs->is_passthrough = true;
-   gs->is_polygon_mode = true;
-
-   /* 键是栈上的，拷一份放进表里；表按自己的 ralloc 上下文释放它。 */
-   void *key_copy = ralloc_memdup(
-      dev->polygon_mode_gs.ht, key,
-      panvk_polygon_mode_gs_key_alloc_size(key->xfb_info.output_count));
-
-   if (key_copy == NULL ||
-       _mesa_hash_table_insert(dev->polygon_mode_gs.ht, key_copy, gs) == NULL) {
-      vk_shader_destroy(&dev->vk, shader, &dev->vk.alloc);
-      simple_mtx_unlock(&dev->polygon_mode_gs.lock);
-      return panvk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
-   }
-
-   *shader_out = gs;
-   simple_mtx_unlock(&dev->polygon_mode_gs.lock);
-   return VK_SUCCESS;
-}
-
-/* rk3588gpu-win：准备内核的 sysval 回调。内核只读 heap 描述符单元的地址，取值与网格的
- * 主段、光栅段同一处（panvk_vX_shader.c 的 panvk_mesh_load_sysval）：图形 sysval 的
- * mesh.heap_cell，编完之后着色器只读这一个推常量字。 */
-static nir_def *
-panvk_mesh_setup_sysval(nir_builder *b, enum panvk_mesh_sysval sysval,
-                        unsigned bit_size, UNUSED void *data)
-{
-   assert(sysval == PANVK_MESH_SYSVAL_HEAP_CELL);
-
-   return load_sysval(b, graphics, bit_size, mesh.heap_cell);
-}
-
-VkResult
-panvk_per_arch(get_mesh_setup_shader)(struct panvk_device *dev,
-                                      struct panvk_shader **shader_out)
-{
-   VkResult result;
-
-   simple_mtx_lock(&dev->mesh_setup.lock);
-
-   /* 编过一次就复用。失败的结果也留着：编译失败不随绘制变，每次绘制重编只会重复
-    * 耗时与日志。第一次失败写一行原因（设备指针与返回值），之后直接返回同一个结果；
-    * 每次绘制由调用方丢弃并写自己的原因。 */
-   if (dev->mesh_setup.setup != NULL) {
-      *shader_out = dev->mesh_setup.setup;
-      simple_mtx_unlock(&dev->mesh_setup.lock);
-      return VK_SUCCESS;
-   }
-
-   if (dev->mesh_setup.result != VK_SUCCESS) {
-      result = dev->mesh_setup.result;
-      simple_mtx_unlock(&dev->mesh_setup.lock);
-      return result;
-   }
-
-   /* 准备内核不碰描述符与图形状态，鲁棒性全关、没有集合布局，照内部直通几何着色器
-    * （get_passthrough_gs）。 */
-   const struct vk_pipeline_robustness_state rs = {
-      .images = VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT,
-      .storage_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .uniform_buffers = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-      .vertex_inputs = VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT,
-   };
-   const struct nir_shader_compiler_options *nir_options =
-      dev->vk.shader_ops->get_nir_options(dev->vk.physical, MESA_SHADER_COMPUTE,
-                                         &rs);
-   const struct panvk_mesh_sysval_loader loader = {
-      .load = panvk_mesh_setup_sysval,
-   };
-   nir_shader *nir = panvk_nir_build_mesh_setup(nir_options, &loader);
-
-   if (nir == NULL) {
-      dev->mesh_setup.result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      simple_mtx_unlock(&dev->mesh_setup.lock);
-      mesa_loge("panvk: mesh setup kernel: device %p: building the NIR ran out "
-                "of host memory; mesh draws are discarded",
-                (void *)dev);
-      return VK_ERROR_OUT_OF_HOST_MEMORY;
-   }
-
-   /* vk_shader 的编译入口默认调用方已经预处理过 NIR（管道建立时由
-    * vk_shader_to_nir 做），这里自己补一次。 */
-   dev->vk.shader_ops->preprocess_nir(dev->vk.physical, nir, &rs);
-
-   struct vk_shader_compile_info info = {
-      .stage = MESA_SHADER_COMPUTE,
-      .nir = nir,
-      .robustness = &rs,
-   };
-   struct vk_shader *shader = NULL;
-
-   /* 没有图形管线的编译：state 为 NULL（内核不读图形状态），已启用的特性取设备的那
-    * 一份。编译入口会接管并释放 NIR。 */
-   result = dev->vk.shader_ops->compile(&dev->vk, 1, &info, NULL,
-                                       &dev->vk.enabled_features,
-                                       &dev->vk.alloc, &shader);
-   if (result != VK_SUCCESS) {
-      dev->mesh_setup.result = result;
-      simple_mtx_unlock(&dev->mesh_setup.lock);
-      mesa_loge("panvk: mesh setup kernel: device %p: compiling the compute "
-                "variant failed with %" PRIi32 "; mesh draws are discarded",
-                (void *)dev, (int32_t)result);
-      return result;
-   }
-
-   dev->mesh_setup.setup = container_of(shader, struct panvk_shader, vk);
-   *shader_out = dev->mesh_setup.setup;
-   simple_mtx_unlock(&dev->mesh_setup.lock);
-   return VK_SUCCESS;
-}
 
 static VkResult
 panvk_meta_cmd_bind_map_buffer(struct vk_command_buffer *cmd,
@@ -971,6 +608,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->vk.check_status = panvk_device_check_status;
    device->vk.get_timestamp = panvk_device_get_timestamp;
 #ifdef PAN_WDDM
+   /* rk3588gpu-win：私有 BO 延迟释放表（引用计数归零时按各队列已提交的栅栏点
+    * 等完成才销毁，见 panvk_priv_bo_retire.h）。上面的 vk_device_init 把整个结构
+    * memset 过，这里再初始化两把锁与链表。队列快照函数按每架构编号取。 */
+   panvk_retire_init(&device->retire);
+#endif
+#ifdef PAN_WDDM
    /* rk3588gpu-win：vk_drm_syncobj.c 在 Windows 不编（dep_libdrm 落 null_dep，
     * syncobj payload 拷贝没有实现。置 NULL——vk_device_copy_semaphore_
     * payloads 对 NULL 回 VK_ERROR_FEATURE_NOT_PRESENT（vk_device.c:642），其
@@ -1090,11 +733,15 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    device->as.replay = (struct panvk_va_replay_table){0};
    device->as.start = user_va_start;
    device->as.size = user_va_size;
-   /* rk3588gpu-win：独立数据 VA 堆（普通应用 vkAllocateMemory 用）建成空堆，
-    * 首次分配时向 kmod 按需申请 4 GiB 数据窗（panvk_as_alloc_data）；首窗
-    * as.heap 留给内部同窗对象。data_heap 与 as.heap 区间互不重叠 */
+   /* rk3588gpu-win：独立数据 VA 堆（应用数据用：vkAllocateMemory 与 D3D12 的
+    * 应用堆）建成空堆，首次分配时向 kmod 按需申请 4 GiB 数据窗
+    * （panvk_as_alloc_data）；首窗 as.heap 留给内部同窗对象。data_heap 与
+    * as.heap 区间互不重叠。扩窗能力在这里取一次：kmod 第一次回答时要向 VidMm
+    * 预留再放掉一个窗，不能放到 as.lock 里问 */
    util_vma_heap_init(&device->as.data_heap, 0, 0);
    device->as.data = (struct panvk_data_heap){0};
+   device->as.data_can_grow =
+      pan_kmod_dev_can_add_va_windows(device->kmod.dev);
 
    /* rk3588gpu-win：长派发拆分的开关在这里读一次。进程内各设备共用同一份环境，读到的值
     * 写进设备，录制派发时只读设备。三种不生效的情形（RK_VK_SPLIT=0、v10 以外、
@@ -1136,17 +783,17 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 
    /* rk3588gpu-win：直通几何着色器的缓存表。放在这里，后面的错误路径都可以
     * 无条件销毁（在此之前出错时显存池还没建，不走 err_free_priv_bos）。 */
-   result = panvk_device_init_passthrough_gs(device);
+   result = panvk_per_arch(device_init_passthrough_gs)(device);
    if (result != VK_SUCCESS)
       goto err_free_priv_bos;
 
    /* rk3588gpu-win：多边形模式几何着色器的缓存表，同上。 */
-   result = panvk_device_init_polygon_mode_gs(device);
+   result = panvk_per_arch(device_init_polygon_mode_gs)(device);
    if (result != VK_SUCCESS)
       goto err_free_priv_bos;
 
    /* rk3588gpu-win：网格准备内核的缓存（只有一个着色器，第一次用到时才编）。 */
-   panvk_device_init_mesh_setup(device);
+   panvk_per_arch(device_init_mesh_setup)(device);
 
 #if PAN_ARCH >= 10
    /* The only reason this is a heap allocation is that PANVK_SUBQUEUE_COUNT
@@ -1334,6 +981,10 @@ err_finish_queues:
    /* 装过层时先拆：下一层的表要放掉（没装过时什么都不做） */
    panvk_video_layer_uninstall(&device->vk);
 #endif
+#ifdef PAN_WDDM
+   /* rk3588gpu-win：队列拆掉之前先清延迟释放表（此后 unref 的 BO 直接销毁） */
+   panvk_priv_bo_retire_drain(device);
+#endif
    for (unsigned i = 0; i < PANVK_QUEUE_FAMILY_COUNT; i++) {
       struct panvk_device_queue_family *qf = &device->queue_families[i];
 
@@ -1374,12 +1025,17 @@ err_free_priv_bos:
    panvk_priv_bo_unref(device->indirect_varying_buffer);
    panvk_priv_bo_unref(device->tiler_heap);
    /* rk3588gpu-win：缓存里的着色器用的是显存池，要在清池之前销毁。 */
-   panvk_device_destroy_passthrough_gs(device);
-   panvk_device_destroy_polygon_mode_gs(device);
-   panvk_device_destroy_mesh_setup(device);
+   panvk_per_arch(device_destroy_passthrough_gs)(device);
+   panvk_per_arch(device_destroy_polygon_mode_gs)(device);
+   panvk_per_arch(device_destroy_mesh_setup)(device);
    panvk_priv_bo_unref(device->poly_sink);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);
+#ifdef PAN_WDDM
+   /* rk3588gpu-win：私有 BO 延迟释放表的最后一步（全部 BO 已 unref、VM 还没拆），
+    * 写一行整局汇总。 */
+   panvk_priv_bo_retire_fini(device);
+#endif
    pan_kmod_vm_destroy(device->kmod.vm);
    util_vma_heap_finish(&device->as.heap);
    /* 第二本账：预留池里的空洞与表一起放掉 */
@@ -1495,6 +1151,13 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
 
    panvk_per_arch(utrace_context_fini)(device);
 
+#ifdef PAN_WDDM
+   /* rk3588gpu-win：队列拆掉之后它的 internal_sync 一并销毁，私有 BO 延迟释放表
+    * 不能再按队列栅栏等。这里先置空快照函数，表里剩下的条目全部当场销毁；此后
+    * 拆除里 unref 的 BO 也直接销毁（设备正在拆，GPU 已停或已移除）。 */
+   panvk_priv_bo_retire_drain(device);
+#endif
+
    for (unsigned i = 0; i < PANVK_QUEUE_FAMILY_COUNT; i++) {
       struct panvk_device_queue_family *qf = &device->queue_families[i];
 
@@ -1532,12 +1195,17 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    panvk_priv_bo_unref(device->tiler_heap);
    panvk_priv_bo_unref(device->sample_positions);
    /* rk3588gpu-win：缓存里的着色器用的是显存池，要在清池之前销毁。 */
-   panvk_device_destroy_passthrough_gs(device);
-   panvk_device_destroy_polygon_mode_gs(device);
-   panvk_device_destroy_mesh_setup(device);
+   panvk_per_arch(device_destroy_passthrough_gs)(device);
+   panvk_per_arch(device_destroy_polygon_mode_gs)(device);
+   panvk_per_arch(device_destroy_mesh_setup)(device);
    panvk_priv_bo_unref(device->poly_sink);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);
+#ifdef PAN_WDDM
+   /* rk3588gpu-win：私有 BO 延迟释放表的最后一步（全部 BO 已 unref、VM 还没拆），
+    * 写一行整局汇总。 */
+   panvk_priv_bo_retire_fini(device);
+#endif
    pan_kmod_vm_destroy(device->kmod.vm);
    util_vma_heap_finish(&device->as.heap);
    /* 第二本账：预留池里的空洞与表一起放掉 */

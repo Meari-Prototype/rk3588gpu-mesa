@@ -188,7 +188,9 @@ const D3D12DDIARG_CREATERESOURCE_0109 *
 d3d12_resource_desc(const struct d3d12_resource *resource);
 
 /* 分配大小（缓冲的 Width 或纹理的分配大小，按放置对齐向上取整）、放置偏移与
- * GPU 地址。resource 为空或没有建出时返回 0。 */
+ * GPU 地址。resource 为空或没有建出时返回 0。分配大小可能小于取整值：页大小的
+ * 堆上截到堆的剩余部分，跨适配器堆的覆盖缓冲取 Width；但总不小于 Width，且
+ * offset + size 不超过堆的大小，调用方只把它当范围上下限用。 */
 UINT64
 d3d12_resource_size(const struct d3d12_resource *resource);
 

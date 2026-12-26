@@ -9,7 +9,7 @@
  * 过拷贝模板的普通上下文上执行 Blt 类呈现（Escape 0xC41），模板流 CALL 的计算
  * 着色器与描述符要在本进程的 GPU 地址空间里。本文件做两件事：
  *   - 建：先由两个前端共用的 pan_present_kit_compile
- *     （src/panfrost/lib/kmod/pan_present_kit.c）核架构与 CSIF 并编译三个变体，
+ *     （src/panfrost/present_kit/pan_present_kit.c）核架构与 CSIF 并编译三个变体，
  *     成功后才在内部逻辑设备上申请一块可执行、CPU 可写的内部 BO（16 KiB），由
  *     pan_present_kit_layout 写进代码、描述符与三段模板流，再写回 CPU 缓存。BO 由
  *     kmod 驻留（D3D12 的回调传输不启用驻留老化），随设备拆除释放；拆除时设备上
@@ -20,7 +20,7 @@
  *     当成已登记）。内核对同一上下文的再次登记覆盖旧副本。
  *
  * D3D 用户态驱动（D3D9 与 D3D10/11）用同一份共用代码，分配与登记经它自己的
- * D3DDDI 回调（src/gallium/frontends/d3d10umd/PresentKit.cpp）。
+ * D3DDDI 回调（src/gallium/frontends/d3d10umd/common/PresentKit.cpp）。
  *
  * 本文件只被 D3D12 驱动编译（src/panfrost/d3d12/meson.build 的一份静态库），
  * Vulkan 驱动那一档的编译单元与产物不因本文件改变。
@@ -38,7 +38,7 @@
 #include "panvk_device.h"
 #include "panvk_priv_bo.h"
 
-#include "lib/kmod/pan_present_kit.h"
+#include "present_kit/pan_present_kit.h"
 #include "lib/kmod/pan_wddm_kmod.h"
 #include "lib/kmod/panthor_kmod.h"
 #include "drm-uapi/panthor_drm.h"

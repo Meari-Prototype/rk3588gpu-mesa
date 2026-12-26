@@ -9,7 +9,8 @@
  * 覆盖：
  *   1. 建拆：编译设备能建（离线传输、kmod 设备、内部实例、物理设备、逻辑设备、
  *      四套内部绑定布局与前端设备对象），拆掉之后离线传输的未归还分配数为 0、
- *      前端主机分配表为空；重复 20 次都成立。
+ *      前端主机分配表为空；重复 20 次都成立。后端表副本不继承 memory_import_ex
+ *      与 address_stats（内嵌堆只在主机内存里）。
  *   2. 计算管线状态：d3d12_shader_compile_test 的计算语料各配它的根签名，分别在
  *      编译设备与假 kmod 设备上经 pfnCreatePipelineState 建成，两边
  *      panvk_d3d12_shader_serialize 的字节逐字节相同。
@@ -782,7 +783,7 @@ gfx_compile_on(struct d3d12_device *dev, const struct gfx_group *g,
       g->domain_size, g->domain_spirv != NULL ? entry : NULL,
       g->geometry_spirv, g->geometry_size,
       g->geometry_spirv != NULL ? entry : NULL, ps_spirv, ps_size,
-      g->ps >= 0 ? entry : NULL, &layouts, 0, &state, NULL, 0, NULL, 0, NULL,
+      g->ps >= 0 ? entry : NULL, &layouts, 0, &state, NULL, 0, NULL, 0, NULL, false,
       vs, NULL, NULL, hs, ds, gs, ps, &info);
 }
 
@@ -1270,6 +1271,18 @@ main(void)
             "the shader capabilities match the internal device");
       CHECK(ref.gpu_id == 0xa8670005u && ref.shader_present == 0x50005u,
             "the reference device reports the board GPU id and core mask");
+      /* 编译设备整表复制 d3d12_device_backend_panvk，再换掉内嵌堆用的几项。
+       * memory_import_ex 若被继承，d3d12_heap_allocate 会把内嵌堆交给真的 PanVK
+       * 导入，绕过编译设备的主机内存分配器（静态采样器的根签名随后建不出）。 */
+      CHECK(dev != NULL && dev->backend != NULL &&
+               dev->backend->memory_import_ex == NULL &&
+               dev->backend->address_stats == NULL,
+            "the compile device table leaves memory_import_ex and "
+            "address_stats empty, so embedded heaps stay in host memory");
+      CHECK(dev != NULL && dev->backend != NULL &&
+               dev->backend->memory_import != NULL &&
+               dev->backend->memory_map != NULL,
+            "the compile device keeps its own embedded heap import and map");
    }
 
    case_compute_pso(cd, &ref);

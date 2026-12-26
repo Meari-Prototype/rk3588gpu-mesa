@@ -3986,10 +3986,10 @@ test_app_gs_index_range(void)
          "index range: line variant status %d value %" PRIu64
          ", want index value 5368709128",
          (int)st, value);
-   CHECK(panvk_gs_rast_vertices64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 10, prims, 3) ==
+   CHECK(pan_gs_rast_vertices64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 10, prims, 3) ==
             4026531870ull,
          "index range: line variant index count %" PRIu64 ", want 4026531870",
-         panvk_gs_rast_vertices64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 10, prims, 3));
+         pan_gs_rast_vertices64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 10, prims, 3));
 
    st = panvk_gs_direct_draw_rast_fits(POLY_GS_SHAPE_DYNAMIC_INDEXED, 10, 8,
                                        MESA_PRIM_TRIANGLES, vertices, 0, 1,
@@ -3997,11 +3997,11 @@ test_app_gs_index_range(void)
    CHECK(st == PANVK_GS_DIRECT_OK,
          "index range: one instance status %d value %" PRIu64 ", want ok",
          (int)st, value);
-   CHECK(panvk_gs_index_value_end64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 8, prims, 1) ==
+   CHECK(pan_gs_index_value_end64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 8, prims, 1) ==
             1073741832ull,
          "index range: one instance index value end %" PRIu64
          ", want 1073741832",
-         panvk_gs_index_value_end64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 8, prims, 1));
+         pan_gs_index_value_end64(POLY_GS_SHAPE_DYNAMIC_INDEXED, 8, prims, 1));
 
    st = panvk_gs_direct_draw_rast_fits(POLY_GS_SHAPE_DYNAMIC_INDEXED, 40, 8,
                                        MESA_PRIM_TRIANGLES, vertices, 0, 3,
